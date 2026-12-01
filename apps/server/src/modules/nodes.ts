@@ -16,6 +16,7 @@ interface NodeRow {
   icon: string | null;
   current_file_id: string | null;
   current_version: number;
+  note_revision?: number;
   is_pinned: number;
   is_deleted: number;
   deleted_at?: string | null;
@@ -37,12 +38,94 @@ function mapNode(row: NodeRow): NodeMeta {
     icon: row.icon,
     currentFileId: row.current_file_id,
     currentVersion: row.current_version,
+    noteRevision: row.note_revision ?? 0,
     isPinned: Boolean(row.is_pinned),
     isDeleted: Boolean(row.is_deleted),
     deletedAt: row.deleted_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+
+function readIdempotencyKey(req: { headers: Record<string, unknown> }): string | null {
+  const raw = req.headers['idempotency-key'] ?? req.headers['Idempotency-Key'];
+  const val = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : null;
+}
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + stableStringify(obj[k])).join(',') + '}';
+}
+
+function hashPayload(method: string, targetId: string | null, payload: unknown): string {
+  return crypto
+    .createHash('sha256')
+    .update(`${method}:${targetId ?? ''}:${stableStringify(payload)}`)
+    .digest('hex');
+}
+
+interface ReceiptLookup {
+  hit: boolean;
+  conflict?: boolean;
+  statusCode?: number;
+  response?: unknown;
+}
+
+function lookupOperationReceipt(
+  userId: string,
+  opId: string | null,
+  method: string,
+  targetId: string | null,
+  payloadHash: string
+): ReceiptLookup {
+  if (!opId) return { hit: false };
+  const row = db
+    .prepare(
+      `SELECT method, target_id, payload_hash, status_code, response_json
+       FROM operation_receipts
+       WHERE user_id = ? AND op_id = ?`
+    )
+    .get(userId, opId) as
+    | {
+        method: string;
+        target_id: string | null;
+        payload_hash: string;
+        status_code: number;
+        response_json: string;
+      }
+    | undefined;
+  if (!row) return { hit: false };
+  if (row.method !== method || (row.target_id ?? null) !== (targetId ?? null) || row.payload_hash !== payloadHash) {
+    return { hit: true, conflict: true };
+  }
+  return {
+    hit: true,
+    statusCode: row.status_code,
+    response: JSON.parse(row.response_json),
+  };
+}
+
+function saveOperationReceipt(
+  userId: string,
+  opId: string | null,
+  method: string,
+  targetId: string | null,
+  payloadHash: string,
+  statusCode: number,
+  responseBody: unknown
+): void {
+  if (!opId) return;
+  db.prepare(
+    `INSERT OR IGNORE INTO operation_receipts (user_id, op_id, method, target_id, payload_hash, status_code, response_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(userId, opId, method, targetId, payloadHash, statusCode, JSON.stringify(responseBody));
 }
 
 interface NoteVersionRow {
@@ -196,7 +279,7 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     const rows = db
       .prepare(
         `SELECT id, parent_id, path, rank, title, node_type, section, icon,
-                current_file_id, current_version, is_pinned, is_deleted, deleted_at, created_at, updated_at
+                current_file_id, current_version, note_revision, is_pinned, is_deleted, deleted_at, created_at, updated_at
          FROM nodes
          WHERE user_id = ? AND is_deleted = ?
          ${orderSql}`
@@ -227,53 +310,77 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? '参数错误' });
     }
     const { parentId = null, title, nodeType, section: reqSection, prevRank, nextRank, contentHtml = '', plainText = '' } = parsed.data;
+    const opId = readIdempotencyKey(req);
+    const pHash = hashPayload('POST', parentId, parsed.data);
+
+    const existingReceipt = lookupOperationReceipt(auth.userId, opId, 'POST', parentId, pHash);
+    if (existingReceipt.hit) {
+      if (existingReceipt.conflict) {
+        return reply.code(409).send({ code: 'OP_KEY_REUSED', error: 'Idempotency-Key 已被用于不同请求' });
+      }
+      return reply.code(existingReceipt.statusCode ?? 200).send(existingReceipt.response);
+    }
 
     let parentPath = '/root/';
     let resolvedSection: WorkspaceSection =
       reqSection ?? (nodeType === 'docx' || nodeType === 'xlsx' || nodeType === 'pdf' ? 'docs' : 'notes');
     if (parentId) {
       const parent = db
-        .prepare('SELECT path, section FROM nodes WHERE id = ? AND user_id = ?')
-        .get(parentId, auth.userId) as { path: string; section: WorkspaceSection } | undefined;
-      if (!parent) return reply.code(404).send({ error: '父节点不存在' });
+        .prepare('SELECT path, section, is_deleted FROM nodes WHERE id = ? AND user_id = ?')
+        .get(parentId, auth.userId) as { path: string; section: WorkspaceSection; is_deleted: number } | undefined;
+      if (!parent || parent.is_deleted !== 0) {
+        return reply.code(404).send({ code: 'NODE_UNAVAILABLE', error: '父节点不存在或已移入回收站' });
+      }
       parentPath = parent.path;
       resolvedSection = reqSection ?? (parent.section === 'docs' ? 'docs' : 'notes');
     }
 
+    const initialRevision = nodeType === 'note' || nodeType === 'markdown' ? (contentHtml.trim() ? 1 : 0) : 0;
     const newId = crypto.randomUUID();
     const newPath = `${parentPath}${newId}/`;
-    let rank: string;
-    if (prevRank !== undefined || nextRank !== undefined) {
-      rank = rankBetween(prevRank, nextRank);
-    } else {
-      const lastSibling = (parentId
-        ? db
-            .prepare(
-              'SELECT rank FROM nodes WHERE user_id = ? AND parent_id = ? AND is_deleted = 0 ORDER BY rank DESC LIMIT 1'
-            )
-            .get(auth.userId, parentId)
-        : db
-            .prepare(
-              'SELECT rank FROM nodes WHERE user_id = ? AND parent_id IS NULL AND is_deleted = 0 ORDER BY rank DESC LIMIT 1'
-            )
-            .get(auth.userId)) as { rank: string } | undefined;
-      rank = rankBetween(lastSibling?.rank ?? null, null);
-    }
 
-    db.prepare(
-      `INSERT INTO nodes (id, user_id, parent_id, path, rank, title, node_type, section, content_html, plain_text)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(newId, auth.userId, parentId, newPath, rank, title, nodeType, resolvedSection, contentHtml, plainText);
+    const responseBody = db.transaction(() => {
+      let rank: string;
+      if (prevRank !== undefined || nextRank !== undefined) {
+        rank = rankBetween(prevRank, nextRank);
+      } else {
+        const lastSibling = (parentId
+          ? db
+              .prepare(
+                'SELECT rank FROM nodes WHERE user_id = ? AND parent_id = ? AND is_deleted = 0 ORDER BY rank DESC LIMIT 1'
+              )
+              .get(auth.userId, parentId)
+          : db
+              .prepare(
+                'SELECT rank FROM nodes WHERE user_id = ? AND parent_id IS NULL AND is_deleted = 0 ORDER BY rank DESC LIMIT 1'
+              )
+              .get(auth.userId)) as { rank: string } | undefined;
+        rank = rankBetween(lastSibling?.rank ?? null, null);
+      }
 
-    const created = db
-      .prepare(
-        `SELECT id, parent_id, path, rank, title, node_type, section, icon,
-                current_file_id, current_version, is_pinned, is_deleted, created_at, updated_at
-         FROM nodes WHERE id = ?`
-      )
-      .get(newId) as NodeRow;
+      db.prepare(
+        `INSERT INTO nodes (id, user_id, parent_id, path, rank, title, node_type, section, content_html, plain_text, note_revision)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(newId, auth.userId, parentId, newPath, rank, title, nodeType, resolvedSection, contentHtml, plainText, initialRevision);
 
-    return { node: mapNode(created) };
+      const created = db
+        .prepare(
+          `SELECT id, parent_id, path, rank, title, node_type, section, icon,
+                  current_file_id, current_version, note_revision, is_pinned, is_deleted, created_at, updated_at
+           FROM nodes WHERE id = ?`
+        )
+        .get(newId) as NodeRow;
+
+      const body = {
+        node: mapNode(created),
+        noteRevision: created.note_revision ?? initialRevision,
+        ...(opId ? { opId } : {}),
+      };
+      saveOperationReceipt(auth.userId, opId, 'POST', parentId, pHash, 200, body);
+      return body;
+    })();
+
+    return responseBody;
   });
 
   app.get('/api/v1/nodes/:id', async (req, reply) => {
@@ -283,7 +390,7 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     const row = db
       .prepare(
         `SELECT id, parent_id, path, rank, title, node_type, section, icon,
-                current_file_id, current_version, is_pinned, is_deleted,
+                current_file_id, current_version, note_revision, is_pinned, is_deleted,
                 content_html, plain_text, created_at, updated_at
          FROM nodes WHERE id = ? AND user_id = ?`
       )
@@ -302,6 +409,7 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     plainText: z.string().optional(),
     isPinned: z.boolean().optional(),
     saveVersion: z.enum(['auto', 'manual']).optional(),
+    baseRevision: z.number().int().min(0).optional(),
   });
 
   app.patch('/api/v1/nodes/:id', async (req, reply) => {
@@ -311,24 +419,56 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     const parsed = updateSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: '更新参数错误' });
 
-    const { title, contentHtml, plainText, isPinned, saveVersion } = parsed.data;
+    const { title, contentHtml, plainText, isPinned, saveVersion, baseRevision } = parsed.data;
+    const opId = readIdempotencyKey(req);
+    const pHash = hashPayload('PATCH', id, parsed.data);
+
+    const existingReceipt = lookupOperationReceipt(auth.userId, opId, 'PATCH', id, pHash);
+    if (existingReceipt.hit) {
+      if (existingReceipt.conflict) {
+        return reply.code(409).send({ code: 'OP_KEY_REUSED', error: 'Idempotency-Key 已被用于不同请求' });
+      }
+      return reply.code(existingReceipt.statusCode ?? 200).send(existingReceipt.response);
+    }
+
     const existing = db
       .prepare(
-        `SELECT id, title, node_type, content_html, plain_text
+        `SELECT id, title, node_type, content_html, plain_text, note_revision, is_deleted
          FROM nodes WHERE id = ? AND user_id = ?`
       )
       .get(id, auth.userId) as
-      | { id: string; title: string; node_type: NodeType; content_html: string; plain_text: string }
+      | {
+          id: string;
+          title: string;
+          node_type: NodeType;
+          content_html: string;
+          plain_text: string;
+          note_revision: number;
+          is_deleted: number;
+        }
       | undefined;
-    if (!existing) return reply.code(404).send({ error: '节点不存在' });
+
+    if (!existing || existing.is_deleted !== 0) {
+      return reply.code(404).send({ code: 'NODE_UNAVAILABLE', error: '节点不存在或已移入回收站' });
+    }
 
     const nextTitle = title ?? existing.title;
     const nextHtml = contentHtml ?? existing.content_html;
     const nextPlain = plainText ?? existing.plain_text;
     const isNoteNode = existing.node_type === 'note' || existing.node_type === 'markdown';
+    const isContentMutation = isNoteNode && (title !== undefined || contentHtml !== undefined || plainText !== undefined);
 
-    db.transaction(() => {
-      // 首次同步已有内容的旧笔记前，先留存修改前的基线快照以便回滚
+    if (isContentMutation && baseRevision !== undefined && baseRevision !== existing.note_revision) {
+      return reply.code(409).send({
+        code: 'NOTE_REVISION_CONFLICT',
+        currentRevision: existing.note_revision,
+        error: '云端已存在更新的笔记版本，请处理冲突后再同步',
+      });
+    }
+
+    const nextRevision = isContentMutation ? existing.note_revision + 1 : existing.note_revision;
+
+    const responseBody = db.transaction(() => {
       if (isNoteNode && (contentHtml !== undefined || saveVersion !== undefined)) {
         const verCount = db
           .prepare('SELECT COUNT(1) AS cnt FROM note_versions WHERE node_id = ? AND user_id = ?')
@@ -348,6 +488,7 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
              content_html = COALESCE(?, content_html),
              plain_text = COALESCE(?, plain_text),
              is_pinned = COALESCE(?, is_pinned),
+             note_revision = ?,
              updated_at = datetime('now')
          WHERE id = ? AND user_id = ?`
       ).run(
@@ -355,6 +496,7 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
         contentHtml ?? null,
         plainText ?? null,
         isPinned === undefined ? null : isPinned ? 1 : 0,
+        nextRevision,
         id,
         auth.userId
       );
@@ -362,16 +504,25 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
       if (isNoteNode && (contentHtml !== undefined || saveVersion !== undefined)) {
         recordNoteVersion(id, auth.userId, nextTitle, nextHtml, nextPlain, saveVersion ?? 'auto');
       }
+
+      const updated = db
+        .prepare(
+          `SELECT id, parent_id, path, rank, title, node_type, section, icon,
+                  current_file_id, current_version, note_revision, is_pinned, is_deleted, created_at, updated_at
+           FROM nodes WHERE id = ?`
+        )
+        .get(id) as NodeRow;
+
+      const body = {
+        node: mapNode(updated),
+        ...(isContentMutation ? { noteRevision: updated.note_revision ?? nextRevision } : {}),
+        ...(opId ? { opId } : {}),
+      };
+      saveOperationReceipt(auth.userId, opId, 'PATCH', id, pHash, 200, body);
+      return body;
     })();
 
-    const updated = db
-      .prepare(
-        `SELECT id, parent_id, path, rank, title, node_type, section, icon,
-                current_file_id, current_version, is_pinned, is_deleted, created_at, updated_at
-         FROM nodes WHERE id = ?`
-      )
-      .get(id) as NodeRow;
-    return { node: mapNode(updated) };
+    return responseBody;
   });
 
   // 笔记历史版本列表（仅保留最近 30 天）
@@ -421,6 +572,11 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     const auth = await requireAuth(req, reply);
     if (!auth) return;
     const { id, versionId } = req.params as { id: string; versionId: string };
+    const reqBody = (req.body ?? {}) as { baseRevision?: unknown };
+    const baseRevision =
+      typeof reqBody.baseRevision === 'number' && Number.isInteger(reqBody.baseRevision) && reqBody.baseRevision >= 0
+        ? reqBody.baseRevision
+        : undefined;
 
     const target = db
       .prepare(
@@ -432,21 +588,32 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     if (!target) return reply.code(404).send({ error: '历史版本不存在或已超过30天保留期' });
 
     const current = db
-      .prepare('SELECT id, title, content_html, plain_text FROM nodes WHERE id = ? AND user_id = ?')
+      .prepare('SELECT id, title, content_html, plain_text, note_revision, is_deleted FROM nodes WHERE id = ? AND user_id = ?')
       .get(id, auth.userId) as
-      | { id: string; title: string; content_html: string; plain_text: string }
+      | { id: string; title: string; content_html: string; plain_text: string; note_revision: number; is_deleted: number }
       | undefined;
-    if (!current) return reply.code(404).send({ error: '节点不存在' });
+    if (!current || current.is_deleted !== 0) {
+      return reply.code(404).send({ code: 'NODE_UNAVAILABLE', error: '节点不存在或已移入回收站' });
+    }
 
+    if (baseRevision !== undefined && baseRevision !== current.note_revision) {
+      return reply.code(409).send({
+        code: 'NOTE_REVISION_CONFLICT',
+        currentRevision: current.note_revision,
+        error: '云端已存在更新的笔记版本，无法直接恢复历史版本',
+      });
+    }
+
+    const nextRevision = current.note_revision + 1;
     db.transaction(() => {
       if (current.content_html !== target.content_html || current.title !== target.title) {
         recordNoteVersion(id, auth.userId, current.title, current.content_html, current.plain_text, 'before_restore');
       }
       db.prepare(
         `UPDATE nodes
-         SET title = ?, content_html = ?, plain_text = ?, updated_at = datetime('now')
+         SET title = ?, content_html = ?, plain_text = ?, note_revision = ?, updated_at = datetime('now')
          WHERE id = ? AND user_id = ?`
-      ).run(target.title, target.content_html, target.plain_text, id, auth.userId);
+      ).run(target.title, target.content_html, target.plain_text, nextRevision, id, auth.userId);
 
       recordNoteVersion(id, auth.userId, target.title, target.content_html, target.plain_text, 'manual');
     })();
@@ -454,13 +621,14 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     const updated = db
       .prepare(
         `SELECT id, parent_id, path, rank, title, node_type, section, icon,
-                current_file_id, current_version, is_pinned, is_deleted, created_at, updated_at
+                current_file_id, current_version, note_revision, is_pinned, is_deleted, created_at, updated_at
          FROM nodes WHERE id = ?`
       )
       .get(id) as NodeRow;
 
     return {
       node: mapNode(updated),
+      noteRevision: updated.note_revision ?? nextRevision,
       contentHtml: target.content_html,
       plainText: target.plain_text,
       restoredFromVersion: target.version,
@@ -482,6 +650,15 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     if (!parsed.success) return reply.code(400).send({ error: '移动参数错误' });
 
     const { newParentId, prevRank, nextRank } = parsed.data;
+    const opId = readIdempotencyKey(req);
+    const pHash = hashPayload('MOVE', id, parsed.data);
+    const existingReceipt = lookupOperationReceipt(auth.userId, opId, 'MOVE', id, pHash);
+    if (existingReceipt.hit) {
+      if (existingReceipt.conflict) {
+        return reply.code(409).send({ code: 'OP_KEY_REUSED', error: 'Idempotency-Key 已被用于不同请求' });
+      }
+      return reply.code(existingReceipt.statusCode ?? 200).send(existingReceipt.response);
+    }
     const newRank = rankBetween(prevRank ?? null, nextRank ?? null);
 
     try {
@@ -516,7 +693,9 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
       });
 
       tx();
-      return { ok: true, rank: newRank };
+      const body = { ok: true, rank: newRank, ...(opId ? { opId } : {}) };
+      saveOperationReceipt(auth.userId, opId, 'MOVE', id, pHash, 200, body);
+      return body;
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (msg === 'NOT_FOUND') return reply.code(404).send({ error: '待移动节点不存在' });
@@ -530,16 +709,32 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     const auth = await requireAuth(req, reply);
     if (!auth) return;
     const { id } = req.params as { id: string };
+    const opId = readIdempotencyKey(req);
+    const pHash = hashPayload('DELETE', id, {});
+    const existingReceipt = lookupOperationReceipt(auth.userId, opId, 'DELETE', id, pHash);
+    if (existingReceipt.hit) {
+      if (existingReceipt.conflict) {
+        return reply.code(409).send({ code: 'OP_KEY_REUSED', error: 'Idempotency-Key 已被用于不同请求' });
+      }
+      return reply.code(existingReceipt.statusCode ?? 200).send(existingReceipt.response);
+    }
+
     const cur = db
       .prepare('SELECT path FROM nodes WHERE id = ? AND user_id = ?')
       .get(id, auth.userId) as { path: string } | undefined;
-    if (!cur) return reply.code(404).send({ error: '节点不存在' });
+    if (!cur) return reply.code(404).send({ code: 'NODE_UNAVAILABLE', error: '节点不存在' });
 
-    db.prepare(
-      `UPDATE nodes SET is_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now')
-       WHERE user_id = ? AND path LIKE ?`
-    ).run(auth.userId, `${cur.path}%`);
-    return { ok: true };
+    const body = db.transaction(() => {
+      db.prepare(
+        `UPDATE nodes SET is_deleted = 1, deleted_at = datetime('now'), updated_at = datetime('now')
+         WHERE user_id = ? AND path LIKE ?`
+      ).run(auth.userId, `${cur.path}%`);
+      const resBody = { ok: true, ...(opId ? { opId } : {}) };
+      saveOperationReceipt(auth.userId, opId, 'DELETE', id, pHash, 200, resBody);
+      return resBody;
+    })();
+
+    return body;
   });
 
   app.post('/api/v1/nodes/:id/restore', async (req, reply) => {

@@ -1,0 +1,381 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { FastifyInstance } from 'fastify';
+
+// 在导入 config/db/app 前设置隔离临时目录
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'yunshu-test-'));
+process.env.DATA_DIR = tmpRoot;
+process.env.SQLITE_PATH = path.join(tmpRoot, 'yunshu.db');
+process.env.JWT_SECRET = 'yunshu-test-secret';
+process.env.ALLOW_REGISTRATION = 'true';
+
+let app: FastifyInstance;
+let token: string;
+let userId: string;
+
+test.before(async () => {
+  const { buildApp } = await import('../src/app');
+  app = await buildApp({ logger: false });
+
+  const regRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/register',
+    payload: {
+      email: 'tester@yunshu.local',
+      password: 'password123',
+      displayName: '测试用户',
+    },
+  });
+  assert.equal(regRes.statusCode, 200, regRes.body);
+  const regJson = regRes.json() as { token: string; user: { id: string } };
+  token = regJson.token;
+  userId = regJson.user.id;
+  assert.ok(token);
+  assert.ok(userId);
+});
+
+test.after(async () => {
+  if (app) {
+    await app.close();
+  }
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+});
+
+function authHeaders(extra?: Record<string, string>) {
+  return {
+    authorization: `Bearer ${token}`,
+    ...(extra ?? {}),
+  };
+}
+
+test('A2: /api/health 返回稳定的 instanceId 与 capabilities', async () => {
+  const res1 = await app.inject({ method: 'GET', url: '/api/health' });
+  assert.equal(res1.statusCode, 200);
+  const body1 = res1.json() as {
+    status: string;
+    instanceId: string;
+    capabilities: string[];
+  };
+  assert.equal(body1.status, 'ok');
+  assert.ok(body1.instanceId && body1.instanceId.length >= 8);
+  assert.ok(body1.capabilities.includes('durableSyncV1'));
+  assert.ok(body1.capabilities.includes('inboxV1'));
+
+  const res2 = await app.inject({ method: 'GET', url: '/api/health' });
+  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.json().instanceId, body1.instanceId);
+});
+
+test('A2: 节点写接口支持 Idempotency-Key 幂等重放与 409 OP_KEY_REUSED 保护', async () => {
+  const opKey = '11111111-1111-4111-8111-111111111111';
+  const payload = {
+    nodeType: 'note',
+    section: 'notes',
+    title: '幂等测试笔记',
+    contentHtml: '<p>初始内容</p>',
+  };
+
+  const res1 = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders({ 'idempotency-key': opKey }),
+    payload,
+  });
+  assert.equal(res1.statusCode, 200, res1.body);
+  const node1 = res1.json().node as { id: string; noteRevision: number };
+  assert.ok(node1.id);
+  assert.equal(node1.noteRevision, 1);
+
+  // 同 key 同载荷重放：返回同一节点，不重复创建
+  const res2 = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders({ 'idempotency-key': opKey }),
+    payload,
+  });
+  assert.equal(res2.statusCode, 200, res2.body);
+  assert.equal(res2.json().node.id, node1.id);
+
+  // 同 key 不同载荷：返回 409 OP_KEY_REUSED
+  const resConflict = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders({ 'idempotency-key': opKey }),
+    payload: { ...payload, title: '被篡改的标题' },
+  });
+  assert.equal(resConflict.statusCode, 409, resConflict.body);
+  assert.equal(resConflict.json().code, 'OP_KEY_REUSED');
+});
+
+test('A3: noteRevision 条件写、冲突 409、软删 404 与历史恢复兼容', async () => {
+  const createRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: {
+      nodeType: 'note',
+      section: 'notes',
+      title: '冲突测试笔记',
+      contentHtml: '<p>第一版</p>',
+    },
+  });
+  assert.equal(createRes.statusCode, 200, createRes.body);
+  const noteId = createRes.json().node.id as string;
+  assert.equal(createRes.json().node.noteRevision, 1);
+
+  // 正常携带 baseRevision=1 更新，revision 递增为 2
+  const patchOk = await app.inject({
+    method: 'PATCH',
+    url: `/api/v1/nodes/${noteId}`,
+    headers: authHeaders({ 'idempotency-key': '22222222-2222-4222-8222-222222222221' }),
+    payload: {
+      title: '冲突测试笔记-v2',
+      contentHtml: '<p>第二版</p>',
+      baseRevision: 1,
+    },
+  });
+  assert.equal(patchOk.statusCode, 200, patchOk.body);
+  assert.equal(patchOk.json().node.noteRevision, 2);
+
+  // 携带过期 baseRevision=1 更新，返回 409 NOTE_REVISION_CONFLICT 并带回当前 revision
+  const patchConflict = await app.inject({
+    method: 'PATCH',
+    url: `/api/v1/nodes/${noteId}`,
+    headers: authHeaders({ 'idempotency-key': '22222222-2222-4222-8222-222222222222' }),
+    payload: {
+      title: '过期端提交',
+      contentHtml: '<p>过期内容</p>',
+      baseRevision: 1,
+    },
+  });
+  assert.equal(patchConflict.statusCode, 409, patchConflict.body);
+  const conflictBody = patchConflict.json() as {
+    code: string;
+    currentRevision: number;
+  };
+  assert.equal(conflictBody.code, 'NOTE_REVISION_CONFLICT');
+  assert.equal(conflictBody.currentRevision, 2);
+
+  // 旧客户端不传 baseRevision 仍可兼容写入，revision 递增为 3
+  const legacyPatch = await app.inject({
+    method: 'PATCH',
+    url: `/api/v1/nodes/${noteId}`,
+    headers: authHeaders(),
+    payload: {
+      contentHtml: '<p>第三版（旧客户端兼容）</p>',
+    },
+  });
+  assert.equal(legacyPatch.statusCode, 200, legacyPatch.body);
+  assert.equal(legacyPatch.json().node.noteRevision, 3);
+
+  // 查询历史版本并测试恢复时 baseRevision 校验
+  const versionsRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/nodes/${noteId}/note-versions`,
+    headers: authHeaders(),
+  });
+  assert.equal(versionsRes.statusCode, 200, versionsRes.body);
+  const versions = versionsRes.json().versions as Array<{ id: string }>;
+  assert.ok(versions.length >= 1);
+
+  const restoreConflict = await app.inject({
+    method: 'POST',
+    url: `/api/v1/nodes/${noteId}/note-versions/${versions[0].id}/restore`,
+    headers: authHeaders(),
+    payload: { baseRevision: 1 },
+  });
+  assert.equal(restoreConflict.statusCode, 409, restoreConflict.body);
+  assert.equal(restoreConflict.json().code, 'NOTE_REVISION_CONFLICT');
+
+  const restoreOk = await app.inject({
+    method: 'POST',
+    url: `/api/v1/nodes/${noteId}/note-versions/${versions[0].id}/restore`,
+    headers: authHeaders(),
+    payload: { baseRevision: 3 },
+  });
+  assert.equal(restoreOk.statusCode, 200, restoreOk.body);
+  assert.equal(restoreOk.json().node.noteRevision, 4);
+
+  // 软删后再次 PATCH 应返回 404 NODE_UNAVAILABLE
+  const delRes = await app.inject({
+    method: 'DELETE',
+    url: `/api/v1/nodes/${noteId}`,
+    headers: authHeaders({ 'idempotency-key': '22222222-2222-4222-8222-222222222223' }),
+  });
+  assert.equal(delRes.statusCode, 200);
+
+  const patchDeleted = await app.inject({
+    method: 'PATCH',
+    url: `/api/v1/nodes/${noteId}`,
+    headers: authHeaders(),
+    payload: { contentHtml: '<p>已删节点写入</p>', baseRevision: 4 },
+  });
+  assert.equal(patchDeleted.statusCode, 404, patchDeleted.body);
+  assert.equal(patchDeleted.json().code, 'NODE_UNAVAILABLE');
+});
+
+test('C1: 收件箱入库幂等、64 KiB 限制、HTML 转义、游标分页与事务归档', async () => {
+  const cap1 = '33333333-3333-4333-8333-333333333331';
+  const rawText = '第一行 <script>alert(1)</script>\r\n第二行 & "引号"';
+
+  const create1 = await app.inject({
+    method: 'POST',
+    url: '/api/v1/inbox/items',
+    headers: authHeaders(),
+    payload: { captureId: cap1, text: rawText },
+  });
+  assert.equal(create1.statusCode, 200, create1.body);
+  const item1 = create1.json().item as {
+    id: string;
+    text: string;
+    archivedAt: string | null;
+    archivedNodeId: string | null;
+  };
+  assert.equal(item1.archivedAt, null);
+  assert.equal(item1.archivedNodeId, null);
+  assert.equal(item1.text, '第一行 <script>alert(1)</script>\n第二行 & "引号"');
+
+  // 相同 captureId + 相同文本幂等返回同一条
+  const replay1 = await app.inject({
+    method: 'POST',
+    url: '/api/v1/inbox/items',
+    headers: authHeaders(),
+    payload: { captureId: cap1, text: rawText },
+  });
+  assert.equal(replay1.statusCode, 200, replay1.body);
+  assert.equal(replay1.json().item.id, item1.id);
+
+  // 相同 captureId + 不同文本返回 409 CAPTURE_ID_REUSED
+  const reuseConflict = await app.inject({
+    method: 'POST',
+    url: '/api/v1/inbox/items',
+    headers: authHeaders(),
+    payload: { captureId: cap1, text: '不同内容' },
+  });
+  assert.equal(reuseConflict.statusCode, 409, reuseConflict.body);
+  assert.equal(reuseConflict.json().code, 'CAPTURE_ID_REUSED');
+
+  // 超过 64 KiB 拒绝
+  const tooLarge = await app.inject({
+    method: 'POST',
+    url: '/api/v1/inbox/items',
+    headers: authHeaders(),
+    payload: {
+      captureId: '33333333-3333-4333-8333-333333333332',
+      text: 'a'.repeat(65 * 1024),
+    },
+  });
+  assert.equal(tooLarge.statusCode, 400);
+
+  // 再插入两条以测试游标分页
+  for (const [idx, capId] of [
+    '33333333-3333-4333-8333-333333333333',
+    '33333333-3333-4333-8333-333333333334',
+  ].entries()) {
+    const r = await app.inject({
+      method: 'POST',
+      url: '/api/v1/inbox/items',
+      headers: authHeaders(),
+      payload: { captureId: capId, text: `分页条目 ${idx + 2}` },
+    });
+    assert.equal(r.statusCode, 200);
+  }
+
+  const page1 = await app.inject({
+    method: 'GET',
+    url: '/api/v1/inbox/items?status=pending&limit=2',
+    headers: authHeaders(),
+  });
+  assert.equal(page1.statusCode, 200);
+  const p1Json = page1.json() as { items: Array<{ id: string }>; nextCursor: string | null };
+  assert.equal(p1Json.items.length, 2);
+  assert.ok(p1Json.nextCursor);
+
+  const page2 = await app.inject({
+    method: 'GET',
+    url: `/api/v1/inbox/items?status=pending&limit=2&cursor=${encodeURIComponent(p1Json.nextCursor!)}`,
+    headers: authHeaders(),
+  });
+  assert.equal(page2.statusCode, 200);
+  const p2Json = page2.json() as { items: Array<{ id: string }>; nextCursor: string | null };
+  assert.equal(p2Json.items.length, 1);
+  assert.equal(p2Json.nextCursor, null);
+  assert.ok(!p1Json.items.some((x) => x.id === p2Json.items[0].id));
+
+  // 创建文档区目录，验证归档到 docs 目录返回 409 INVALID_ARCHIVE_TARGET
+  const docsFolderRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: { nodeType: 'folder', section: 'docs', title: '文档目录' },
+  });
+  assert.equal(docsFolderRes.statusCode, 200, docsFolderRes.body);
+  const docsFolderId = docsFolderRes.json().node.id as string;
+
+  const invalidArchive = await app.inject({
+    method: 'POST',
+    url: `/api/v1/inbox/items/${item1.id}/archive`,
+    headers: authHeaders(),
+    payload: { parentId: docsFolderId },
+  });
+  assert.equal(invalidArchive.statusCode, 409, invalidArchive.body);
+  assert.equal(invalidArchive.json().code, 'INVALID_ARCHIVE_TARGET');
+
+  // 正常归档到笔记区根目录
+  const archiveOk = await app.inject({
+    method: 'POST',
+    url: `/api/v1/inbox/items/${item1.id}/archive`,
+    headers: authHeaders(),
+    payload: { parentId: null },
+  });
+  assert.equal(archiveOk.statusCode, 200, archiveOk.body);
+  const archivedJson = archiveOk.json() as {
+    archivedNodeId: string;
+    nodeAvailable: boolean;
+  };
+  assert.ok(archivedJson.archivedNodeId);
+  assert.equal(archivedJson.nodeAvailable, true);
+
+  // 读取归档后笔记详情，确认 HTML 已安全转义
+  const noteDetailRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/nodes/${archivedJson.archivedNodeId}`,
+    headers: authHeaders(),
+  });
+  assert.equal(noteDetailRes.statusCode, 200, noteDetailRes.body);
+  const contentHtml = (noteDetailRes.json().contentHtml ?? noteDetailRes.json().node?.contentHtml) as string;
+  assert.ok(contentHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  assert.ok(!contentHtml.includes('<script>'));
+
+  // 重复归档同一条目幂等返回同一节点
+  const archiveReplay = await app.inject({
+    method: 'POST',
+    url: `/api/v1/inbox/items/${item1.id}/archive`,
+    headers: authHeaders(),
+    payload: { parentId: null },
+  });
+  assert.equal(archiveReplay.statusCode, 200, archiveReplay.body);
+  assert.equal(archiveReplay.json().archivedNodeId, archivedJson.archivedNodeId);
+  assert.equal(archiveReplay.json().nodeAvailable, true);
+
+  // 删除归档生成的笔记后，再次归档同一条目返回 nodeAvailable: false 且不复活原笔记
+  const delArchived = await app.inject({
+    method: 'DELETE',
+    url: `/api/v1/nodes/${archivedJson.archivedNodeId}`,
+    headers: authHeaders(),
+  });
+  assert.equal(delArchived.statusCode, 200);
+
+  const archiveAfterDelete = await app.inject({
+    method: 'POST',
+    url: `/api/v1/inbox/items/${item1.id}/archive`,
+    headers: authHeaders(),
+    payload: { parentId: null },
+  });
+  assert.equal(archiveAfterDelete.statusCode, 200, archiveAfterDelete.body);
+  assert.equal(archiveAfterDelete.json().archivedNodeId, archivedJson.archivedNodeId);
+  assert.equal(archiveAfterDelete.json().nodeAvailable, false);
+});

@@ -28,6 +28,7 @@ export interface NodeMeta {
   icon?: string | null;
   currentFileId?: string | null;
   currentVersion: number;
+  noteRevision?: number;
   isPinned: boolean;
   isDeleted: boolean;
   deletedAt?: string | null;
@@ -204,4 +205,36 @@ export function buildNodeTree(items: NodeMeta[]): NodeTreeItem[] {
 
   sortRec(roots);
   return roots;
+}
+
+export interface ServerHealthInfo {
+  status: string;
+  service: string;
+  storage?: string;
+  instanceId?: string;
+  capabilities?: string[];
+}
+
+export interface InboxItem {
+  id: string;
+  captureId: string;
+  text: string;
+  createdAt: string;
+  archivedAt: string | null;
+  archivedNodeId: string | null;
+}
+
+export interface InboxListResponse {
+  items: InboxItem[];
+  nextCursor: string | null;
+}
+
+export interface ArchiveInboxResponse {
+  archivedNodeId: string;
+  nodeAvailable: boolean;
+}
+
+export interface RecentEntry {
+  nodeId: string;
+  openedAt: string;
 }

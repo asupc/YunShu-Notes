@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import type { NodeMeta } from '@yunshu/shared';
 import { api, isOfflineError } from '../lib/api';
-import { getPendingUpdateForNode, isTempNodeId, loadCachedNoteContent, saveCachedNoteContent } from '../lib/offlineCache';
+import { isTempNodeId } from '../lib/offlineCache';
+import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import {
   createBlockId,
   exportCanvasToMarkdown,
@@ -69,9 +70,15 @@ function blocksEqual(a: CanvasBlock[], b: CanvasBlock[]): boolean {
 export const NoteEditor: React.FC<Props> = ({ node }) => {
   const loadTree = useAppStore((s) => s.loadTree);
   const isOffline = useAppStore((s) => s.isOffline);
+  const authExpired = useAppStore((s) => s.authExpired);
+  const needsServerUpgrade = useAppStore((s) => s.needsServerUpgrade);
+  const durableOps = useAppStore((s) => s.durableOps);
   const markSyncedNow = useAppStore((s) => s.markSyncedNow);
   const markOffline = useAppStore((s) => s.markOffline);
-  const applyLocalUpdateNode = useAppStore((s) => s.applyLocalUpdateNode);
+  const saveNoteDraft = useAppStore((s) => s.saveNoteDraft);
+  const replayDurableQueue = useAppStore((s) => s.replayDurableQueue);
+  const registerEditorFlusher = useAppStore((s) => s.registerEditorFlusher);
+  const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
   const showTip = useAppStore((s) => s.showTip);
 
   const [title, setTitle] = useState(node.title);
@@ -79,7 +86,9 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   const [loadedNodeId, setLoadedNodeId] = useState<string | null>(null);
   const [activeBlockId, setActiveBlockId] = useState<string | null>(null);
   const [autoFocusBlockId, setAutoFocusBlockId] = useState<string | null>(null);
-  const [saveState, setSaveState] = useState<'synced' | 'saving' | 'offline_saved'>('synced');
+  const [saveState, setSaveState] = useState<'synced' | 'saving_local' | 'saved_local' | 'local_error'>('synced');
+  const baseRevisionRef = useRef<number | undefined>(node.noteRevision);
+  const pendingLocalWriteRef = useRef<Promise<boolean> | null>(null);
   const [uploadingImg, setUploadingImg] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [externalSyncToken, setExternalSyncToken] = useState(0);
@@ -122,8 +131,9 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       targetNodeId: string,
       blocksToSave: CanvasBlock[],
       saveVersion: 'auto' | 'manual' = 'auto',
-      includeTitle?: string
-    ) => {
+      includeTitle?: string,
+      triggerReplayNow = false
+    ): Promise<boolean> => {
       // 同步时自动清理没有任何内容的空文本框（若全部为空则保留 1 个以便继续输入）
       const nonEmpty = blocksToSave.filter((b) => !isBlockHtmlEmpty(b.html));
       const cleanedBlocks = nonEmpty.length > 0 ? nonEmpty : blocksToSave.slice(0, 1);
@@ -140,62 +150,62 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       const { contentHtml, plainText } = serializeCanvasBlocks(cleanedBlocks);
       const effectiveTitle = includeTitle || latestTitleRef.current.trim() || node.title;
 
-      // 先落盘到本地缓存，确保随时断网或重启都不丢数据
-      saveCachedNoteContent(targetNodeId, {
-        title: effectiveTitle,
-        contentHtml,
-        plainText,
-        updatedAt: new Date().toISOString(),
-      });
+      setSaveState('saving_local');
+      const writePromise = (async () => {
+        try {
+          await saveNoteDraft({
+            nodeId: targetNodeId,
+            title: effectiveTitle,
+            contentHtml,
+            plainText,
+            baseRevision: baseRevisionRef.current,
+            saveVersion,
+          });
+          setSaveState('saved_local');
+          return true;
+        } catch (err) {
+          setSaveState('local_error');
+          showTip(err instanceof Error ? `本地保存失败：${err.message}` : '本地保存失败，请导出草稿', 'error');
+          return false;
+        }
+      })();
+      pendingLocalWriteRef.current = writePromise;
+      const ok = await writePromise;
+      if (!ok) return false;
 
-      const payload = {
-        ...(includeTitle ? { title: includeTitle } : {}),
-        contentHtml,
-        plainText,
-        saveVersion,
-      };
-
-      if (useAppStore.getState().isOffline || isTempNodeId(targetNodeId)) {
-        applyLocalUpdateNode(targetNodeId, payload, true);
-        setSaveState('offline_saved');
-        return;
-      }
-
-      try {
-        await api.updateNode(targetNodeId, payload);
-        setSaveState('synced');
-        markSyncedNow();
-      } catch (err) {
-        if (isOfflineError(err)) {
-          applyLocalUpdateNode(targetNodeId, payload, true);
-          markOffline('无法连接服务端，修改已保存到本地，将在恢复后自动同步');
-          setSaveState('offline_saved');
-        } else {
-          showTip(err instanceof Error ? err.message : '保存笔记失败', 'error');
+      if (triggerReplayNow) {
+        const { remaining } = await replayDurableQueue({ silent: true });
+        if (remaining === 0) {
+          setSaveState('synced');
         }
       }
+      return true;
     },
-    [applyLocalUpdateNode, markOffline, markSyncedNow, node.title, showTip]
+    [node.title, replayDurableQueue, saveNoteDraft, showTip]
   );
 
+  // 只防抖发网请求，不等待网络防抖计时器才开始落盘：每次编辑立即写入 IndexedDB 草稿与待发操作
   const scheduleSave = useCallback(
     (nextBlocks: CanvasBlock[], immediate = false, saveVersion: 'auto' | 'manual' = 'auto') => {
       latestBlocksRef.current = nextBlocks;
-      setSaveState('saving');
+      void persistBlocks(node.id, nextBlocks, saveVersion, undefined, immediate);
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      if (immediate) {
-        void persistBlocks(node.id, nextBlocks, saveVersion);
-      } else {
+      if (!immediate) {
         saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
-          void persistBlocks(node.id, latestBlocksRef.current, saveVersion);
+          void replayDurableQueue({ silent: true }).then(() => {
+            const hasOpsForMe = useAppStore
+              .getState()
+              .durableOps.some((o) => o.nodeId === node.id);
+            if (!hasOpsForMe) setSaveState('synced');
+          });
         }, 800);
       }
     },
-    [node.id, persistBlocks]
+    [node.id, persistBlocks, replayDurableQueue]
   );
 
   // 加载笔记内容并自动还原为自由画布文本块
@@ -219,39 +229,50 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     }
 
     let cancelled = false;
+    baseRevisionRef.current = node.noteRevision;
     void (async () => {
       const viewportW = canvasScrollRef.current?.clientWidth || 860;
       const defaultBlockW = Math.max(300, Math.min(820, viewportW - 64));
-      const cached = loadCachedNoteContent(node.id);
-      const pending = getPendingUpdateForNode(node.id);
+      const wk = useAppStore.getState().workspaceKey;
+      const draft = wk ? await loadDraft(wk, node.id).catch(() => null) : null;
+      const hasPendingOps = useAppStore.getState().durableOps.some((o) => o.nodeId === node.id);
 
-      let resolvedHtml = cached?.contentHtml ?? '';
-      let resolvedTitle = cached?.title ?? node.title;
+      let resolvedHtml = draft?.contentHtml ?? '';
+      let resolvedTitle = draft?.title ?? node.title;
       let loadedOffline = false;
 
       if (isTempNodeId(node.id) || useAppStore.getState().isOffline) {
         loadedOffline = true;
+        if (draft?.baseRevision !== undefined) baseRevisionRef.current = draft.baseRevision;
       } else {
         try {
           const detail = await api.getNode(node.id);
           if (cancelled) return;
-          resolvedHtml = detail.contentHtml || '';
-          resolvedTitle = detail.node.title || node.title;
-          // 无本地待同步改动时，用服务端最新内容刷新本地缓存
-          if (!pending) {
-            saveCachedNoteContent(node.id, {
-              title: resolvedTitle,
-              contentHtml: resolvedHtml,
-              plainText: detail.plainText || '',
-              updatedAt: detail.node.updatedAt || new Date().toISOString(),
-            });
+          const serverRev = detail.node.noteRevision ?? 0;
+          if (!hasPendingOps) {
+            resolvedHtml = detail.contentHtml || '';
+            resolvedTitle = detail.node.title || node.title;
+            baseRevisionRef.current = serverRev;
+            if (wk) {
+              await saveDraftClean(wk, node.id, {
+                title: resolvedTitle,
+                contentHtml: resolvedHtml,
+                plainText: detail.plainText || '',
+                baseRevision: serverRev,
+              }).catch(() => {});
+            }
+          } else if (draft) {
+            // 有未同步草稿时优先保留本地草稿，不拿远端 GET 覆盖
+            resolvedHtml = draft.contentHtml;
+            resolvedTitle = draft.title;
+            baseRevisionRef.current = draft.baseRevision ?? serverRev;
           }
         } catch (err) {
           if (cancelled) return;
           if (isOfflineError(err)) {
             loadedOffline = true;
             markOffline('服务端暂不可达，正在使用本地缓存离线编辑');
-            if (!cached) {
+            if (!draft) {
               showTip('该笔记尚未缓存到本地，暂为空白（连接恢复后将自动同步）');
             }
           } else {
@@ -262,10 +283,6 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       }
 
       if (cancelled) return;
-      // 若本地存在尚未同步的离线修改，优先展示本地最新修改防止覆盖
-      if (pending?.contentHtml !== undefined) resolvedHtml = pending.contentHtml;
-      if (pending?.title !== undefined) resolvedTitle = pending.title;
-
       const parsed = parseCanvasHtml(resolvedHtml, defaultBlockW);
       setTitle(resolvedTitle);
       setBlocks(parsed);
@@ -273,7 +290,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       lastCommittedSnapshotRef.current = cloneBlocks(parsed);
       setActiveBlockId(parsed[0]?.id ?? null);
       setLoadedNodeId(node.id);
-      setSaveState(loadedOffline || pending ? 'offline_saved' : 'synced');
+      setSaveState(loadedOffline || hasPendingOps ? 'saved_local' : 'synced');
       setToolbarTick((t) => t + 1);
     })();
 
@@ -290,25 +307,28 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     };
   }, [node.id]);
 
-  // 响应顶栏「手动同步」按钮（明确记录为 manual 版本）
+  // 注册可等待的 flushCurrentEditor() 契约：切笔记、返回首页、手动同步前先确认本地事务提交
   useEffect(() => {
-    const onManualSync = async () => {
-      if (loadedNodeId !== node.id) return;
+    registerEditorFlusher(async () => {
+      if (loadedNodeId !== node.id) return true;
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      setSaveState('saving');
-      await persistBlocks(
+      if (pendingLocalWriteRef.current) {
+        const ok = await pendingLocalWriteRef.current;
+        if (!ok) return false;
+      }
+      return persistBlocks(
         node.id,
         latestBlocksRef.current,
         'manual',
-        latestTitleRef.current.trim() || node.title
+        latestTitleRef.current.trim() || node.title,
+        false
       );
-    };
-    window.addEventListener('yunshu:manual-sync', onManualSync);
-    return () => window.removeEventListener('yunshu:manual-sync', onManualSync);
-  }, [loadedNodeId, node.id, node.title, persistBlocks]);
+    });
+    return () => registerEditorFlusher(null);
+  }, [loadedNodeId, node.id, node.title, persistBlocks, registerEditorFlusher]);
 
   const getActiveEditor = useCallback((): Editor | null => {
     if (activeBlockId) {
@@ -595,28 +615,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   const handleTitleBlur = async () => {
     const trimmed = title.trim();
     if (!trimmed || trimmed === node.title) return;
-    const { contentHtml, plainText } = serializeCanvasBlocks(latestBlocksRef.current);
-    saveCachedNoteContent(node.id, {
-      title: trimmed,
-      contentHtml,
-      plainText,
-      updatedAt: new Date().toISOString(),
-    });
-    if (useAppStore.getState().isOffline || isTempNodeId(node.id)) {
-      applyLocalUpdateNode(node.id, { title: trimmed }, true);
-      setSaveState('offline_saved');
-      return;
-    }
-    try {
-      await api.updateNode(node.id, { title: trimmed });
-      await loadTree();
-    } catch (err) {
-      if (isOfflineError(err)) {
-        applyLocalUpdateNode(node.id, { title: trimmed }, true);
-        markOffline('无法连接服务端，标题修改已保存到本地');
-        setSaveState('offline_saved');
-      }
-    }
+    await persistBlocks(node.id, latestBlocksRef.current, 'auto', trimmed, true);
   };
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -889,21 +888,46 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
 
         <div className="flex items-center gap-2 text-xs shrink-0">
           {uploadingImg && <span className="text-blue-600 dark:text-blue-400">图片上传中...</span>}
-          <span
-            className={`px-2 py-0.5 rounded-full font-medium whitespace-nowrap ${
-              saveState === 'synced' && !isOffline
-                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                : saveState === 'offline_saved' || isOffline
-                ? 'bg-amber-50 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300'
-                : 'bg-amber-50 text-amber-700'
-            }`}
-          >
-            {saveState === 'saving'
-              ? '○ 保存中...'
-              : saveState === 'offline_saved' || isOffline
-              ? '● 已本地保存'
-              : '● 已同步'}
-          </span>
+          {(() => {
+            const nodeOps = durableOps.filter((o) => o.nodeId === node.id);
+            const hasConflict = nodeOps.some((o) => o.status === 'conflict');
+            const hasFailed = nodeOps.some((o) => o.status === 'failed' || o.status === 'blocked');
+            const hasPending = nodeOps.length > 0;
+            let text = '● 已同步';
+            let cls = 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300';
+            if (saveState === 'local_error') {
+              text = '● 本地保存失败';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (saveState === 'saving_local') {
+              text = '○ 正在保存到本机...';
+              cls = 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300';
+            } else if (hasConflict) {
+              text = '● 存在冲突';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (hasFailed) {
+              text = '● 同步失败';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (authExpired) {
+              text = '● 等待登录';
+              cls = 'bg-amber-50 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300';
+            } else if (needsServerUpgrade) {
+              text = '● 需升级服务端';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (hasPending || saveState === 'saved_local' || isOffline) {
+              text = '● 已保存在本机，待同步';
+              cls = 'bg-amber-50 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300';
+            }
+            return (
+              <button
+                type="button"
+                onClick={() => setSyncDrawerOpen(true)}
+                className={`px-2 py-0.5 rounded-full font-medium whitespace-nowrap ${cls}`}
+                title="点击打开同步中心查看详情"
+              >
+                {text}
+              </button>
+            );
+          })()}
           <button
             type="button"
             onClick={() => setHistoryOpen(true)}
@@ -983,6 +1007,8 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         open={historyOpen}
         nodeId={node.id}
         currentTitle={title || node.title}
+        baseRevision={baseRevisionRef.current}
+        hasPendingDraft={durableOps.some((o) => o.nodeId === node.id)}
         onClose={() => setHistoryOpen(false)}
         onRestored={(res) => void handleVersionRestored(res)}
       />

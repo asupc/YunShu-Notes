@@ -1,0 +1,35 @@
+import Fastify, { type FastifyInstance } from 'fastify';
+import cors from '@fastify/cors';
+import jwt from '@fastify/jwt';
+import { config } from './config';
+import { getInstanceId } from './db';
+import { registerAuthRoutes } from './modules/auth';
+import { registerFileRoutes } from './modules/files';
+import { registerInboxRoutes } from './modules/inbox';
+import { registerMigrationRoutes } from './modules/migration';
+import { registerNodeRoutes } from './modules/nodes';
+import { registerOnlyOfficeRoutes } from './modules/onlyoffice';
+
+export async function buildApp(options?: { logger?: boolean }): Promise<FastifyInstance> {
+  const app = Fastify({ logger: options?.logger ?? true });
+
+  await app.register(cors, { origin: true, credentials: true });
+  await app.register(jwt, { secret: config.jwtSecret });
+
+  app.get('/api/health', async () => ({
+    status: 'ok',
+    service: 'yunshu-server',
+    storage: 'sqlite+local-disk',
+    instanceId: getInstanceId(),
+    capabilities: ['durableSyncV1', 'inboxV1'],
+  }));
+
+  await registerAuthRoutes(app);
+  await registerNodeRoutes(app);
+  await registerFileRoutes(app);
+  await registerInboxRoutes(app);
+  await registerMigrationRoutes(app);
+  await registerOnlyOfficeRoutes(app);
+
+  return app;
+}

@@ -623,10 +623,12 @@ if [ "$BUILD_KIND" = "release" ]; then
     GRADLE_APP_FILE=src-tauri/gen/android/app/build.gradle.kts \
     GRADLE_ROOT_FILE=src-tauri/gen/android/build.gradle.kts \
     ANDROID_MAIN_DIR=src-tauri/gen/android/app/src/main \
+    ANDROID_OVERRIDES_DIR=/tmp/app/apps/tauri-app/android-overrides \
     MAVEN_MIRROR="$MAVEN_MIRROR" \
     node /tmp/patch-gradle.js
 else
     ANDROID_MAIN_DIR=src-tauri/gen/android/app/src/main \
+    ANDROID_OVERRIDES_DIR=/tmp/app/apps/tauri-app/android-overrides \
     node /tmp/patch-gradle.js
 fi
 
@@ -943,6 +945,7 @@ function patchAndroidOfficeOpener(mainDir) {
             '    override fun onWebViewCreate(webView: WebView) {',
             '        super.onWebViewCreate(webView)',
             '        webView.addJavascriptInterface(YunShuOfficeBridge(this), "YunShuAndroid")',
+            '        webView.addJavascriptInterface(YunShuShareBridge(this), "YunShuShareBridge")',
             '    }',
             '}',
             '',
@@ -1031,12 +1034,125 @@ function patchAndroidOfficeOpener(mainDir) {
     }
 }
 
+function patchAndroidShareReceiver(mainDir, overridesDir) {
+    const path = require('path');
+    const requiredFiles = ['ShareCaptureDb.kt', 'ShareReceiverActivity.kt', 'YunShuShareBridge.kt'];
+    if (!overridesDir || !fs.existsSync(overridesDir)) {
+        console.error('错误：未找到 Android 原生分享覆写目录：' + overridesDir);
+        process.exit(1);
+    }
+    for (const fileName of requiredFiles) {
+        const srcFile = path.join(overridesDir, fileName);
+        if (!fs.existsSync(srcFile)) {
+            console.error('错误：缺少 Android 原生分享覆写文件：' + srcFile);
+            process.exit(1);
+        }
+    }
+
+    const javaRoot = path.join(mainDir, 'java');
+    function findMainActivity(dir) {
+        if (!fs.existsSync(dir)) return null;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                const found = findMainActivity(full);
+                if (found) return found;
+            } else if (entry.name === 'MainActivity.kt') {
+                return full;
+            }
+        }
+        return null;
+    }
+
+    const mainActFile = findMainActivity(javaRoot);
+    if (!mainActFile) {
+        console.error('错误：未找到 MainActivity.kt，无法注入 Android 系统分享接收器：' + javaRoot);
+        process.exit(1);
+    }
+
+    const mainActSrc = fs.readFileSync(mainActFile, 'utf8');
+    if (mainActSrc.indexOf('"YunShuAndroid"') === -1 || mainActSrc.indexOf('"YunShuShareBridge"') === -1) {
+        console.error('错误：MainActivity.kt 缺少 YunShuAndroid 或 YunShuShareBridge 桥接注册');
+        process.exit(1);
+    }
+
+    const pkgMatch = mainActSrc.match(/^package\s+([^\r\n]+)/m);
+    const pkgLine = pkgMatch ? pkgMatch[0] : 'package com.yunshu.notes';
+    const pkgDir = path.dirname(mainActFile);
+
+    for (const fileName of requiredFiles) {
+        const raw = fs.readFileSync(path.join(overridesDir, fileName), 'utf8').replace(/\r\n/g, '\n');
+        const nextContent = raw.replace(/^package\s+[^\n]+/m, pkgLine);
+        const destFile = path.join(pkgDir, fileName);
+        if (!fs.existsSync(destFile) || fs.readFileSync(destFile, 'utf8') !== nextContent) {
+            fs.writeFileSync(destFile, nextContent);
+            console.log('==> 已同步 Android 原生分享覆写文件：' + destFile);
+        }
+    }
+
+    const manifestFile = path.join(mainDir, 'AndroidManifest.xml');
+    if (!fs.existsSync(manifestFile)) {
+        console.error('错误：未找到 AndroidManifest.xml：' + manifestFile);
+        process.exit(1);
+    }
+
+    let manifest = fs.readFileSync(manifestFile, 'utf8');
+    const originalManifest = manifest;
+    if (manifest.indexOf('</application>') === -1) {
+        console.error('错误：AndroidManifest.xml 缺少 </application> 闭合标签');
+        process.exit(1);
+    }
+
+    if (manifest.indexOf('android:name=".ShareReceiverActivity"') === -1) {
+        const shareActivityXml = [
+            '        <activity',
+            '            android:name=".ShareReceiverActivity"',
+            '            android:exported="true"',
+            '            android:label="保存到云树收件箱"',
+            '            android:launchMode="singleTask"',
+            '            android:excludeFromRecents="true"',
+            '            android:theme="@android:style/Theme.Translucent.NoTitleBar">',
+            '            <intent-filter>',
+            '                <action android:name="android.intent.action.SEND" />',
+            '                <category android:name="android.intent.category.DEFAULT" />',
+            '                <data android:mimeType="text/plain" />',
+            '            </intent-filter>',
+            '        </activity>',
+            '    </application>'
+        ].join('\n');
+        if (manifest.indexOf('    </application>') !== -1) {
+            manifest = manifest.replace('    </application>', shareActivityXml);
+        } else {
+            manifest = manifest.replace('</application>', shareActivityXml);
+        }
+    }
+
+    const activityMatches = manifest.match(/android:name="\.ShareReceiverActivity"/g) || [];
+    if (activityMatches.length !== 1) {
+        console.error('错误：AndroidManifest.xml 中 ShareReceiverActivity 声明数量异常：' + activityMatches.length);
+        process.exit(1);
+    }
+    if (manifest.indexOf('android.intent.action.SEND') === -1 || manifest.indexOf('text/plain') === -1) {
+        console.error('错误：AndroidManifest.xml 缺少纯文本 ACTION_SEND intent-filter');
+        process.exit(1);
+    }
+
+    if (manifest !== originalManifest) {
+        fs.writeFileSync(manifestFile, manifest);
+        console.log('==> 已注入 Android ShareReceiverActivity 声明：' + manifestFile);
+    }
+}
+
 const appFile = process.env.GRADLE_APP_FILE;
 const rootFile = process.env.GRADLE_ROOT_FILE;
 const mainDir = process.env.ANDROID_MAIN_DIR;
+const overridesDir = process.env.ANDROID_OVERRIDES_DIR;
 if (appFile) patchAppGradle(appFile);
 if (rootFile && fs.existsSync(rootFile)) patchRootGradle(rootFile);
-if (mainDir && fs.existsSync(mainDir)) patchAndroidOfficeOpener(mainDir);
+if (mainDir && fs.existsSync(mainDir)) {
+    patchAndroidOfficeOpener(mainDir);
+    patchAndroidShareReceiver(mainDir, overridesDir);
+}
 '@
 
 $patchScriptPath = Join-Path $stageDir 'patch-gradle.js'

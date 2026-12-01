@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
@@ -92,6 +93,39 @@ CREATE TABLE IF NOT EXISTS note_versions (
 CREATE INDEX IF NOT EXISTS idx_note_versions_node_created ON note_versions (node_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_note_versions_node_ver ON note_versions (node_id, version DESC);
 
+CREATE TABLE IF NOT EXISTS app_meta (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operation_receipts (
+  user_id       TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  op_id         TEXT NOT NULL,
+  method        TEXT NOT NULL,
+  target_id     TEXT,
+  payload_hash  TEXT NOT NULL,
+  status_code   INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, op_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_operation_receipts_created ON operation_receipts (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS inbox_items (
+  id               TEXT PRIMARY KEY,
+  user_id          TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  capture_id       TEXT NOT NULL,
+  text             TEXT NOT NULL,
+  created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+  archived_at      TEXT,
+  archived_node_id TEXT,
+  UNIQUE (user_id, capture_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_inbox_items_list ON inbox_items (user_id, archived_at, created_at DESC, id DESC);
+
+
 CREATE TABLE IF NOT EXISTS import_jobs (
   id              TEXT PRIMARY KEY,
   user_id         TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -134,3 +168,22 @@ if (!nodeCols.some((c) => c.name === 'section')) {
       )
   `);
 }
+
+// 平滑迁移：为 nodes 补充 note_revision 并发控制列（仅 note/markdown 使用）
+const nodeColsRev = db.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>;
+if (!nodeColsRev.some((c) => c.name === 'note_revision')) {
+  db.exec(`ALTER TABLE nodes ADD COLUMN note_revision INTEGER NOT NULL DEFAULT 0`);
+  db.exec(`UPDATE nodes SET note_revision = 1 WHERE node_type IN ('note','markdown') AND length(trim(content_html)) > 0`);
+}
+
+// 初始化并持久化服务端实例 ID（用于客户端工作区作用域隔离）
+export function getInstanceId(): string {
+  const row = db.prepare("SELECT value FROM app_meta WHERE key = 'instance_id'").get() as { value: string } | undefined;
+  if (row?.value) return row.value;
+  const newId = crypto.randomUUID();
+  db.prepare("INSERT OR IGNORE INTO app_meta (key, value) VALUES ('instance_id', ?)").run(newId);
+  const finalRow = db.prepare("SELECT value FROM app_meta WHERE key = 'instance_id'").get() as { value: string };
+  return finalRow.value;
+}
+
+getInstanceId();

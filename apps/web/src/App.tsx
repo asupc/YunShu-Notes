@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Menu, PanelLeft, RefreshCw } from 'lucide-react';
+import { Home, Menu, PanelLeft, RefreshCw } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { NoteEditor } from './components/NoteEditor';
 import { FolderGridView } from './components/FolderGridView';
 import { OfficePreview } from './components/OfficePreview';
 import { SearchModal } from './components/SearchModal';
+import { InboxDrawer } from './components/InboxDrawer';
+import { SyncCenterDrawer } from './components/SyncCenterDrawer';
 import { TrashDrawer } from './components/TrashDrawer';
+import { WorkspaceHome } from './components/WorkspaceHome';
 import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
@@ -78,14 +81,21 @@ export const App: React.FC = () => {
   const mobileDrawerOpen = useAppStore((s) => s.mobileDrawerOpen);
   const syncing = useAppStore((s) => s.syncing);
   const isOffline = useAppStore((s) => s.isOffline);
+  const authExpired = useAppStore((s) => s.authExpired);
+  const needsServerUpgrade = useAppStore((s) => s.needsServerUpgrade);
+  const durableOps = useAppStore((s) => s.durableOps);
   const pendingCount = useAppStore((s) => s.pendingCount);
+  const lastWriteConfirmedAt = useAppStore((s) => s.lastWriteConfirmedAt);
   const lastSyncedAt = useAppStore((s) => s.lastSyncedAt);
-  const syncError = useAppStore((s) => s.syncError);
   const statusTip = useAppStore((s) => s.statusTip);
+  const homeVisible = useAppStore((s) => s.homeVisible);
 
   const initAuth = useAppStore((s) => s.initAuth);
   const manualSync = useAppStore((s) => s.manualSync);
   const tryReconnect = useAppStore((s) => s.tryReconnect);
+  const flushCurrentEditor = useAppStore((s) => s.flushCurrentEditor);
+  const openWorkspaceHome = useAppStore((s) => s.openWorkspaceHome);
+  const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const setMobileDrawerOpen = useAppStore((s) => s.setMobileDrawerOpen);
   const setSearchOpen = useAppStore((s) => s.setSearchOpen);
@@ -120,13 +130,18 @@ export const App: React.FC = () => {
     const onOnline = () => {
       void tryReconnect(false);
     };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') void tryReconnect(true);
+    };
     window.addEventListener('online', onOnline);
+    document.addEventListener('visibilitychange', onVisible);
     const timer = window.setInterval(() => {
       void tryReconnect(true);
     }, 15000);
 
     return () => {
       window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
       window.clearInterval(timer);
     };
   }, [user, isOffline, pendingCount, tryReconnect]);
@@ -274,39 +289,68 @@ export const App: React.FC = () => {
               {activeNode && <span className="text-slate-300 shrink-0">/</span>}
             </>
           )}
+          <button
+            type="button"
+            onClick={() => {
+              void flushCurrentEditor().then((ok) => {
+                if (ok) openWorkspaceHome();
+              });
+            }}
+            className="inline-flex items-center gap-1 px-1.5 py-1 rounded hover:bg-slate-200 dark:hover:bg-neutral-900 text-xs text-slate-600 dark:text-slate-300 shrink-0"
+            title="返回工作区首页（继续上次 / 最近打开 / 置顶）"
+          >
+            <Home className="w-3.5 h-3.5" />
+            <span className="hidden md:inline">首页</span>
+          </button>
+          {activeNode && <span className="text-slate-300 dark:text-neutral-700 shrink-0">/</span>}
           {activeNode ? (
             <span className="text-xs font-medium text-slate-700 dark:text-slate-200 truncate">{activeNode.title}</span>
           ) : (
-            isTauriRuntime() && <span className="text-xs text-slate-400">全部笔记</span>
+            <span className="text-xs text-slate-400 truncate">工作区首页</span>
           )}
           <div ref={setHeaderMetaSlot} className="flex items-center gap-1.5 shrink-0" />
         </div>
 
         <div className="flex items-center gap-2 shrink-0 text-xs">
           <div ref={setHeaderActionsSlot} className="flex items-center gap-1.5 shrink-0" />
-          {isOffline ? (
-            <span
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 whitespace-nowrap"
-              title="服务端暂不可达，每 15 秒自动重连并在恢复后同步本地修改"
-            >
-              ● 离线模式{pendingCount > 0 ? `（${pendingCount} 项待同步）` : ''}
-            </span>
-          ) : (
-            <span
-              className={`hidden sm:inline whitespace-nowrap ${
-                syncError ? 'text-red-600' : 'text-slate-500 dark:text-slate-400'
-              }`}
-              title={lastSyncedAt ? `上次同步时间：${new Date(lastSyncedAt).toLocaleString('zh-CN')}` : '尚未同步'}
-            >
-              {syncing
-                ? '同步中...'
-                : pendingCount > 0
-                ? `待同步：${pendingCount} 项`
-                : syncError
-                ? '同步失败'
-                : `上次同步：${formatSyncTime(lastSyncedAt)}`}
-            </span>
-          )}
+          {(() => {
+            const hasConflict = durableOps.some((o) => o.status === 'conflict');
+            const hasFailed = durableOps.some((o) => o.status === 'failed' || o.status === 'blocked');
+            let label = `已同步 ${formatSyncTime(lastWriteConfirmedAt || lastSyncedAt)}`;
+            let cls = 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-neutral-900';
+            if (authExpired) {
+              label = '● 等待登录';
+              cls = 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800';
+            } else if (needsServerUpgrade) {
+              label = '● 需升级服务端';
+              cls = 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800';
+            } else if (hasConflict) {
+              label = `● 存在冲突（${pendingCount}）`;
+              cls = 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800';
+            } else if (hasFailed) {
+              label = `● 同步失败（${pendingCount}）`;
+              cls = 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800';
+            } else if (isOffline) {
+              label = pendingCount > 0 ? `● 离线（${pendingCount} 项待同步）` : '● 离线';
+              cls = 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800';
+            } else if (syncing) {
+              label = '○ 同步中...';
+              cls = 'text-blue-600 dark:text-blue-400';
+            } else if (pendingCount > 0) {
+              label = `● 已保存在本机，待同步（${pendingCount}）`;
+              cls = 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800';
+            }
+            return (
+              <button
+                type="button"
+                onClick={() => setSyncDrawerOpen(true)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md whitespace-nowrap transition-colors ${cls}`}
+                title="点击打开同步中心查看详情、处理冲突或重试"
+              >
+                {label}
+              </button>
+            );
+          })()}
 
           <button
             type="button"
@@ -366,17 +410,8 @@ export const App: React.FC = () => {
 
         <main className={`flex-1 min-w-0 flex overflow-hidden ${isResizingSidebar ? 'pointer-events-none select-none' : ''}`}>
           <EditorErrorBoundary resetKey={activeNode?.id ?? ''}>
-            {!activeNode ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center p-6 text-slate-400">
-                <div className="text-lg font-semibold text-slate-700 dark:text-slate-200 mb-2">
-                  欢迎回到云树笔记
-                </div>
-                <p className="text-xs max-w-md leading-relaxed">
-                  {isSplitLayout
-                    ? '在左侧无限层级目录树中选择任意笔记、Markdown 或 Word/Excel 文档，或按 Ctrl+K 全局搜索。'
-                    : '点击左上角菜单按钮或从屏幕左边缘向右滑动打开目录树。'}
-                </p>
-              </div>
+            {!activeNode || homeVisible ? (
+              <WorkspaceHome />
             ) : activeNode.nodeType === 'folder' ? (
               <FolderGridView folder={activeNode} />
             ) : isOfficeFile ? (
@@ -390,6 +425,8 @@ export const App: React.FC = () => {
 
       <SearchModal />
       <TrashDrawer />
+      <SyncCenterDrawer />
+      <InboxDrawer />
 
       {/* 全局底部统一 Tips 提示条 */}
       {statusTip && (

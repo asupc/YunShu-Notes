@@ -14,7 +14,8 @@
     "build:shared": "npm run build --workspace=@yunshu/shared",
     "build:server": "npm run build --workspace=@yunshu/server",
     "build:web": "npm run build --workspace=@yunshu/web",
-    "build": "npm run build:shared && npm run build:server && npm run build:web"
+    "build": "npm run build:shared && npm run build:server && npm run build:web",
+    "test": "npm run build:shared && npm run test --workspace=@yunshu/server"
   },
   "devDependencies": {
     "typescript": "^5.6.3"

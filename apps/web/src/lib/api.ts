@@ -10,6 +10,10 @@ import type {
   NoteVersionDetail,
   NoteVersionSummary,
   SearchHit,
+  ArchiveInboxResponse,
+  InboxItem,
+  InboxListResponse,
+  ServerHealthInfo,
   UserProfile,
   WorkspaceSection,
 } from '@yunshu/shared';
@@ -96,6 +100,8 @@ export type ApiError = Error & {
   status?: number;
   payload?: unknown;
   isNetworkError?: boolean;
+  code?: string;
+  retryAfterSec?: number;
 };
 
 export function isOfflineError(err: unknown): boolean {
@@ -111,19 +117,27 @@ export function isOfflineError(err: unknown): boolean {
   return typeof navigator !== 'undefined' && navigator.onLine === false;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getToken();
+export interface RequestOptions extends RequestInit {
+  idempotencyKey?: string;
+  apiBaseOverride?: string;
+  tokenOverride?: string | null;
+}
+
+async function request<T>(path: string, init?: RequestOptions): Promise<T> {
+  const token = init?.tokenOverride !== undefined ? init.tokenOverride : getToken();
+  const base = init?.apiBaseOverride !== undefined ? init.apiBaseOverride : getApiBase();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(init?.headers as Record<string, string> | undefined),
   };
   if (token) headers.Authorization = `Bearer ${token}`;
+  if (init?.idempotencyKey) headers['Idempotency-Key'] = init.idempotencyKey;
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 12000);
   let res: Response;
   try {
-    res = await fetch(`${getApiBase()}${path}`, {
+    res = await fetch(`${base}${path}`, {
       ...init,
       headers,
       signal: init?.signal ?? controller.signal,
@@ -145,6 +159,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const err = new Error((data as { error?: string }).error ?? `请求失败（HTTP ${res.status}）`) as ApiError;
     err.status = res.status;
     err.payload = data;
+    err.code = (data as { code?: string }).code;
+    const retryAfter = res.headers.get('retry-after');
+    if (retryAfter) {
+      const sec = Number.parseInt(retryAfter, 10);
+      if (Number.isFinite(sec) && sec > 0) err.retryAfterSec = sec;
+    }
     if (res.status >= 500) err.isNetworkError = true;
     throw err;
   }
@@ -172,22 +192,28 @@ export const api = {
       body: JSON.stringify({ email, password }),
     }),
 
-  me: () => request<UserProfile>('/api/v1/auth/me'),
+  health: (apiBaseOverride?: string) => request<ServerHealthInfo>('/api/health', { apiBaseOverride, tokenOverride: null }),
+
+  me: (opts?: RequestOptions) => request<UserProfile>('/api/v1/auth/me', opts),
 
   getTree: (deleted = false) =>
     request<{ nodes: NodeMeta[]; serverTime: string }>(`/api/v1/nodes/tree?deleted=${deleted}`),
 
-  createNode: (payload: {
-    parentId?: string | null;
-    title: string;
-    nodeType: NodeType;
-    section?: WorkspaceSection;
-    contentHtml?: string;
-    plainText?: string;
-  }) =>
-    request<{ node: NodeMeta }>('/api/v1/nodes', {
+  createNode: (
+    payload: {
+      parentId?: string | null;
+      title: string;
+      nodeType: NodeType;
+      section?: WorkspaceSection;
+      contentHtml?: string;
+      plainText?: string;
+    },
+    opts?: RequestOptions
+  ) =>
+    request<{ node: NodeMeta; noteRevision?: number; opId?: string }>('/api/v1/nodes', {
       method: 'POST',
       body: JSON.stringify(payload),
+      ...opts,
     }),
 
   getNode: (id: string) =>
@@ -201,11 +227,14 @@ export const api = {
       plainText?: string;
       isPinned?: boolean;
       saveVersion?: 'auto' | 'manual';
-    }
+      baseRevision?: number;
+    },
+    opts?: RequestOptions
   ) =>
-    request<{ node: NodeMeta }>(`/api/v1/nodes/${id}`, {
+    request<{ node: NodeMeta; noteRevision?: number; opId?: string }>(`/api/v1/nodes/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+      ...opts,
     }),
 
   listNoteVersions: (nodeId: string) =>
@@ -216,27 +245,52 @@ export const api = {
   getNoteVersion: (nodeId: string, versionId: string) =>
     request<{ version: NoteVersionDetail }>(`/api/v1/nodes/${nodeId}/note-versions/${versionId}`),
 
-  restoreNoteVersion: (nodeId: string, versionId: string) =>
+  restoreNoteVersion: (nodeId: string, versionId: string, baseRevision?: number) =>
     request<{
       node: NodeMeta;
+      noteRevision?: number;
       contentHtml: string;
       plainText: string;
       restoredFromVersion: number;
     }>(`/api/v1/nodes/${nodeId}/note-versions/${versionId}/restore`, {
       method: 'POST',
-      body: JSON.stringify({}),
+      body: JSON.stringify(baseRevision !== undefined ? { baseRevision } : {}),
+    }),
+
+  // 收件箱 API（C1/C3）
+  createInboxItem: (payload: { captureId: string; text: string }, opts?: RequestOptions) =>
+    request<{ item: InboxItem }>('/api/v1/inbox/items', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      ...opts,
+    }),
+
+  listInboxItems: (params?: { state?: 'pending' | 'archived'; limit?: number; cursor?: string }) => {
+    const sp = new URLSearchParams();
+    sp.set('state', params?.state ?? 'pending');
+    if (params?.limit) sp.set('limit', String(params.limit));
+    if (params?.cursor) sp.set('cursor', params.cursor);
+    return request<InboxListResponse>(`/api/v1/inbox/items?${sp.toString()}`);
+  },
+
+  archiveInboxItem: (id: string, parentId: string | null) =>
+    request<ArchiveInboxResponse>(`/api/v1/inbox/items/${id}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ parentId }),
     }),
 
   moveNode: (
     id: string,
-    payload: { newParentId: string | null; prevRank?: string | null; nextRank?: string | null }
+    payload: { newParentId: string | null; prevRank?: string | null; nextRank?: string | null },
+    opts?: RequestOptions
   ) =>
-    request<{ ok: boolean; rank: string }>(`/api/v1/nodes/${id}/move`, {
+    request<{ ok: boolean; rank: string; opId?: string }>(`/api/v1/nodes/${id}/move`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+      ...opts,
     }),
 
-  deleteNode: (id: string) => request<{ ok: boolean }>(`/api/v1/nodes/${id}`, { method: 'DELETE' }),
+  deleteNode: (id: string, opts?: RequestOptions) => request<{ ok: boolean; opId?: string }>(`/api/v1/nodes/${id}`, { method: 'DELETE', ...opts }),
 
   restoreNode: (id: string) =>
     request<{ ok: boolean; movedToRoot?: boolean }>(`/api/v1/nodes/${id}/restore`, {

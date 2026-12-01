@@ -9,6 +9,8 @@ interface NoteHistoryDrawerProps {
   open: boolean;
   nodeId: string;
   currentTitle: string;
+  baseRevision?: number;
+  hasPendingDraft?: boolean;
   onClose: () => void;
   onRestored: (payload: { title: string; contentHtml: string; restoredFromVersion: number }) => void;
 }
@@ -65,6 +67,8 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
   open,
   nodeId,
   currentTitle,
+  baseRevision,
+  hasPendingDraft = false,
   onClose,
   onRestored,
 }) => {
@@ -151,7 +155,7 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
 
   const handleConfirmRestore = async () => {
     if (!detail) return;
-    const res = await api.restoreNoteVersion(nodeId, detail.id);
+    const res = await api.restoreNoteVersion(nodeId, detail.id, baseRevision);
     setConfirmRestoreOpen(false);
     onRestored({
       title: res.node.title,
@@ -274,6 +278,8 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
                   </div>
                   <button
                     type="button"
+                    disabled={hasPendingDraft}
+                    title={hasPendingDraft ? '请先在同步中心处理当前笔记未同步的本地草稿后再恢复历史版本' : '恢复到此历史版本'}
                     onClick={() => setConfirmRestoreOpen(true)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold shrink-0"
                   >

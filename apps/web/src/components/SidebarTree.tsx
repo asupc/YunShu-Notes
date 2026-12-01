@@ -12,6 +12,7 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  Inbox,
   LogOut,
   Moon,
   Pin,
@@ -22,8 +23,7 @@ import {
   Upload,
 } from 'lucide-react';
 import type { NodeMeta, NodeTreeItem, NodeType, WorkspaceSection } from '@yunshu/shared';
-import { api, isOfflineError, sha256File } from '../lib/api';
-import { isTempNodeId } from '../lib/offlineCache';
+import { api, sha256File } from '../lib/api';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
 import { ConfirmDialog, MoveNodeDialog, RenameDialog, type MoveFolderOption } from './AppDialog';
@@ -92,13 +92,17 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const setTheme = useAppStore((s) => s.setTheme);
   const setSearchOpen = useAppStore((s) => s.setSearchOpen);
   const setTrashOpen = useAppStore((s) => s.setTrashOpen);
-  const setUser = useAppStore((s) => s.setUser);
+  const logout = useAppStore((s) => s.logout);
   const showTip = useAppStore((s) => s.showTip);
-  const markOffline = useAppStore((s) => s.markOffline);
-  const applyLocalCreateNode = useAppStore((s) => s.applyLocalCreateNode);
-  const applyLocalUpdateNode = useAppStore((s) => s.applyLocalUpdateNode);
-  const applyLocalMoveNode = useAppStore((s) => s.applyLocalMoveNode);
-  const applyLocalDeleteNode = useAppStore((s) => s.applyLocalDeleteNode);
+  const flushCurrentEditor = useAppStore((s) => s.flushCurrentEditor);
+  const createNodeDurable = useAppStore((s) => s.createNodeDurable);
+  const updateNodeMetaDurable = useAppStore((s) => s.updateNodeMetaDurable);
+  const moveNodeDurable = useAppStore((s) => s.moveNodeDurable);
+  const deleteNodeDurable = useAppStore((s) => s.deleteNodeDurable);
+  const setInboxOpen = useAppStore((s) => s.setInboxOpen);
+  const inboxPendingCount = useAppStore((s) => s.inboxPendingCount);
+  const locateNodeId = useAppStore((s) => s.locateNodeId);
+  const clearLocateNode = useAppStore((s) => s.clearLocateNode);
 
   // 内部节点拖拽（基于 Pointer Events，兼容 Windows WebView2 / 浏览器 / 安卓触控）
   const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
@@ -189,6 +193,16 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
     };
   }, [contextMenu]);
 
+  useEffect(() => {
+    if (!locateNodeId) return;
+    const t = window.setTimeout(() => {
+      const row = treeScrollRef.current?.querySelector(`[data-drop-node-id="${locateNodeId}"]`) as HTMLElement | null;
+      if (row) row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      window.setTimeout(() => clearLocateNode(), 1800);
+    }, 80);
+    return () => window.clearTimeout(t);
+  }, [locateNodeId, clearLocateNode]);
+
   const executeMoveNode = useCallback(
     async (sourceNode: NodeMeta, newParentId: string | null) => {
       if (sourceNode.parentId === newParentId) return;
@@ -198,32 +212,16 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         showTip('不能将目录移动到自身或子目录下', 'error');
         return;
       }
-      if (useAppStore.getState().isOffline || isTempNodeId(sourceNode.id) || isTempNodeId(newParentId)) {
-        applyLocalMoveNode(sourceNode.id, newParentId);
-        if (newParentId && !useAppStore.getState().expandedIds[newParentId]) {
-          toggleExpand(newParentId);
-        }
-        return;
-      }
       try {
-        await api.moveNode(sourceNode.id, { newParentId });
+        await moveNodeDurable(sourceNode.id, newParentId);
         if (newParentId && !useAppStore.getState().expandedIds[newParentId]) {
           toggleExpand(newParentId);
         }
-        await loadTree();
       } catch (err) {
-        if (isOfflineError(err)) {
-          applyLocalMoveNode(sourceNode.id, newParentId);
-          if (newParentId && !useAppStore.getState().expandedIds[newParentId]) {
-            toggleExpand(newParentId);
-          }
-          markOffline('服务端暂不可达，目录调整已保存在本地');
-        } else {
-          showTip(err instanceof Error ? err.message : '移动节点失败', 'error');
-        }
+        showTip(err instanceof Error ? err.message : '移动节点失败', 'error');
       }
     },
-    [loadTree, showTip, toggleExpand]
+    [moveNodeDurable, showTip, toggleExpand]
   );
 
   // 根据指针坐标解析当前悬停的投放目标（零闪烁、兼容 WebView2 / 触控）
@@ -448,41 +446,17 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
     const parentId = explicitParentId ?? null;
     const defaultTitle =
       nodeType === 'folder' ? '新建目录' : nodeType === 'markdown' ? '未命名 Markdown' : '未命名笔记';
-    if (useAppStore.getState().isOffline || isTempNodeId(parentId)) {
-      const created = applyLocalCreateNode({
-        parentId,
-        title: defaultTitle,
-        nodeType,
-        section: targetSection,
-      });
-      if (parentId && !expandedIds[parentId]) toggleExpand(parentId);
-      selectNode(created.id);
-      return;
-    }
     try {
-      const res = await api.createNode({
+      const created = await createNodeDurable({
         parentId,
         title: defaultTitle,
         nodeType,
         section: targetSection,
       });
-      await loadTree();
       if (parentId && !expandedIds[parentId]) toggleExpand(parentId);
-      selectNode(res.node.id);
+      selectNode(created.id, { recordRecent: nodeType !== 'folder' });
     } catch (err) {
-      if (isOfflineError(err)) {
-        const created = applyLocalCreateNode({
-          parentId,
-          title: defaultTitle,
-          nodeType,
-          section: targetSection,
-        });
-        markOffline('服务端暂不可达，已离线创建，恢复后将自动同步');
-        if (parentId && !expandedIds[parentId]) toggleExpand(parentId);
-        selectNode(created.id);
-      } else {
-        showTip(err instanceof Error ? err.message : '新建失败', 'error');
-      }
+      showTip(err instanceof Error ? err.message : '新建失败', 'error');
     }
   };
 
@@ -580,20 +554,10 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const handleConfirmRename = async (nextTitle: string) => {
     if (!renameTarget) return;
     if (nextTitle !== renameTarget.title) {
-      if (useAppStore.getState().isOffline || isTempNodeId(renameTarget.id)) {
-        applyLocalUpdateNode(renameTarget.id, { title: nextTitle }, true);
-      } else {
-        try {
-          await api.updateNode(renameTarget.id, { title: nextTitle });
-          await loadTree();
-        } catch (err) {
-          if (isOfflineError(err)) {
-            applyLocalUpdateNode(renameTarget.id, { title: nextTitle }, true);
-            markOffline('服务端暂不可达，重命名已保存在本地');
-          } else {
-            showTip(err instanceof Error ? err.message : '重命名失败', 'error');
-          }
-        }
+      try {
+        await updateNodeMetaDurable(renameTarget.id, { title: nextTitle });
+      } catch (err) {
+        showTip(err instanceof Error ? err.message : '重命名失败', 'error');
       }
     }
     setRenameTarget(null);
@@ -603,38 +567,18 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
     if (!deleteTarget) return;
     const idToDelete = deleteTarget.id;
     setDeleteTarget(null);
-    if (useAppStore.getState().isOffline || isTempNodeId(idToDelete)) {
-      applyLocalDeleteNode(idToDelete);
-      return;
-    }
     try {
-      await api.deleteNode(idToDelete);
-      if (activeNodeId === idToDelete) selectNode(null);
-      await loadTree();
+      await deleteNodeDurable(idToDelete);
     } catch (err) {
-      if (isOfflineError(err)) {
-        applyLocalDeleteNode(idToDelete);
-        markOffline('服务端暂不可达，删除操作已记录到本地');
-      } else {
-        showTip(err instanceof Error ? err.message : '删除失败', 'error');
-      }
+      showTip(err instanceof Error ? err.message : '删除失败', 'error');
     }
   };
 
   const handleTogglePin = async (item: NodeTreeItem) => {
-    const nextPinned = !item.isPinned;
-    if (useAppStore.getState().isOffline || isTempNodeId(item.id)) {
-      applyLocalUpdateNode(item.id, { isPinned: nextPinned }, true);
-      return;
-    }
     try {
-      await api.updateNode(item.id, { isPinned: nextPinned });
-      await loadTree();
+      await updateNodeMetaDurable(item.id, { isPinned: !item.isPinned });
     } catch (err) {
-      if (isOfflineError(err)) {
-        applyLocalUpdateNode(item.id, { isPinned: nextPinned }, true);
-        markOffline('服务端暂不可达，置顶状态已保存在本地');
-      }
+      showTip(err instanceof Error ? err.message : '置顶操作失败', 'error');
     }
   };
 
@@ -687,6 +631,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
     const isMoveDropTarget = pointerDrag?.highlightNodeId === item.id;
     const isMoveInvalid = isMoveDropTarget && pointerDrag?.status === 'invalid';
     const isFileDropTarget = fileDropNodeId === item.id;
+    const isLocated = locateNodeId === item.id;
     const hasChildren = item.children.length > 0;
 
     return (
@@ -712,7 +657,10 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           onContextMenu={(e) => openContextMenu(e, item)}
           onClick={() => {
             if (justDraggedRef.current) return;
-            selectNode(item.id);
+            if (item.id === activeNodeId) return;
+            void flushCurrentEditor().then((ok) => {
+              if (ok) selectNode(item.id, { recordRecent: item.nodeType !== 'folder' });
+            });
           }}
           style={{ paddingLeft: `${depth * 16 + 10}px` }}
           className={`group relative flex items-center gap-1.5 ${
@@ -728,7 +676,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
               ? 'ring-2 ring-emerald-500 bg-emerald-50 dark:bg-emerald-950/50'
               : isMoveInvalid
               ? 'ring-2 ring-red-500 bg-red-50 dark:bg-red-950/50'
-              : isMoveDropTarget
+              : isMoveDropTarget || isLocated
               ? 'ring-2 ring-blue-500 bg-blue-50 dark:bg-blue-950/50'
               : ''
           }`}
@@ -891,6 +839,19 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         <span className="text-[11px] text-slate-400">右键管理 · 拖拽改目录</span>
 
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setInboxOpen(true)}
+            className="relative p-1.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-900"
+            title="分享收件箱"
+          >
+            <Inbox className="w-3.5 h-3.5" />
+            {inboxPendingCount > 0 && (
+              <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-blue-600 text-white text-[9px] font-bold flex items-center justify-center">
+                {inboxPendingCount > 99 ? '99' : inboxPendingCount}
+              </span>
+            )}
+          </button>
           <button
             type="button"
             onClick={() => setTrashOpen(true)}
@@ -1162,7 +1123,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         danger
         onConfirm={() => {
           setLogoutConfirmOpen(false);
-          setUser(null);
+          logout();
         }}
         onCancel={() => setLogoutConfirmOpen(false)}
       />

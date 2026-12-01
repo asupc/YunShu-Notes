@@ -6,30 +6,35 @@ import {
   type NodeTreeItem,
   type NodeType,
   type OfficeSyncState,
+  type RecentEntry,
   type UserProfile,
   type WorkspaceSection,
 } from '@yunshu/shared';
-import { api, getToken, isOfflineError, setToken, type ApiError } from '../lib/api';
+import { api, getApiBase, getToken, isOfflineError, setToken, type ApiError } from '../lib/api';
+import { createTempNodeId, isTempNodeId } from '../lib/offlineCache';
 import {
-  clearAllOfflineCache,
-  createTempNodeId,
-  enqueueCreateOp,
-  enqueueDeleteOp,
-  enqueueMoveOp,
-  enqueueUpdateOp,
-  loadCachedNoteContent,
-  loadCachedNodes,
-  loadCachedUser,
-  loadPendingOps,
-  removeCachedNoteContent,
-  saveCachedNoteContent,
-  saveCachedNodes,
-  saveCachedUser,
-  savePendingOps,
-  type PendingOp,
-} from '../lib/offlineCache';
+  ackDurableOperation,
+  buildWorkspaceKey,
+  deleteDurableOperation,
+  enqueueDurableOperation,
+  getLastVerifiedWorkspaceKey,
+  inspectLegacyLocalStorageOfflineData,
+  listDurableOperations,
+  listRecentOpens,
+  loadWorkspaceMeta,
+  makeDurableOpId,
+  pruneInvalidRecents,
+  recordRecentOpen,
+  resetSendingOpsOnStartup,
+  saveDraftAndEnqueueUpdate,
+  saveWorkspaceMeta,
+  setLastVerifiedWorkspaceKey,
+  updateDurableOperation,
+  type DurableOperation,
+  type LegacyOfflineSnapshot,
+} from '../lib/syncDb';
 
-const LAST_ACTIVE_NODE_KEY = 'yunshu_last_active_node_id';
+const LAST_ACTIVE_PREFIX = 'yunshu_last_active_';
 const EXPANDED_IDS_KEY = 'yunshu_expanded_ids';
 const ACTIVE_TAB_KEY = 'yunshu_active_tab';
 
@@ -52,7 +57,26 @@ function saveExpandedIds(map: Record<string, boolean>): void {
   try {
     localStorage.setItem(EXPANDED_IDS_KEY, JSON.stringify(map));
   } catch {
-    // ignore storage quota errors
+    /* ignore */
+  }
+}
+
+function getScopedLastActive(workspaceKey: string | null): string | null {
+  if (!workspaceKey) return null;
+  try {
+    return localStorage.getItem(`${LAST_ACTIVE_PREFIX}${workspaceKey}`);
+  } catch {
+    return null;
+  }
+}
+
+function setScopedLastActive(workspaceKey: string | null, nodeId: string | null): void {
+  if (!workspaceKey) return;
+  try {
+    if (nodeId) localStorage.setItem(`${LAST_ACTIVE_PREFIX}${workspaceKey}`, nodeId);
+    else localStorage.removeItem(`${LAST_ACTIVE_PREFIX}${workspaceKey}`);
+  } catch {
+    /* ignore */
   }
 }
 
@@ -85,55 +109,156 @@ function rebuildTrees(nodes: NodeMeta[]) {
   };
 }
 
+/** 将当前作用域未同步的本地创建/更新/移动/删除叠加到远端节点列表上，避免拉树后临时节点或未同步标题消失 */
+function overlayPendingOpsOnNodes(remoteNodes: NodeMeta[], ops: DurableOperation[]): NodeMeta[] {
+  let list = remoteNodes.map((n) => ({ ...n }));
+  for (const op of ops) {
+    if (op.type === 'create') {
+      if (list.some((n) => n.id === op.nodeId)) continue;
+      const parentId = op.payload.parentId ?? null;
+      const parent = parentId ? list.find((n) => n.id === parentId) : null;
+      const parentPath = parent ? parent.path : '/root/';
+      const section = op.payload.section ?? 'notes';
+      const siblings = list.filter((n) => n.parentId === parentId && n.section === section);
+      const lastRank = siblings.length > 0 ? siblings[siblings.length - 1].rank : null;
+      const nowIso = new Date(op.createdAt).toISOString();
+      list.push({
+        id: op.nodeId,
+        parentId,
+        path: `${parentPath}${op.nodeId}/`,
+        rank: rankBetween(lastRank, null),
+        title: op.payload.title || op.nodeTitle,
+        nodeType: op.payload.nodeType ?? 'note',
+        section,
+        currentVersion: 1,
+        noteRevision: 0,
+        isPinned: false,
+        isDeleted: false,
+        createdAt: nowIso,
+        updatedAt: new Date(op.updatedAt).toISOString(),
+      });
+    } else if (op.type === 'update') {
+      list = list.map((n) =>
+        n.id === op.nodeId
+          ? {
+              ...n,
+              ...(op.payload.title !== undefined ? { title: op.payload.title } : {}),
+              ...(op.payload.isPinned !== undefined ? { isPinned: op.payload.isPinned } : {}),
+              updatedAt: new Date(op.updatedAt).toISOString(),
+            }
+          : n
+      );
+    } else if (op.type === 'move') {
+      const target = list.find((n) => n.id === op.nodeId);
+      if (target) {
+        const newParentId = op.payload.newParentId ?? null;
+        const newParent = newParentId ? list.find((n) => n.id === newParentId) : null;
+        const newParentPath = newParent ? newParent.path : '/root/';
+        const oldPath = target.path;
+        const newPrefix = `${newParentPath}${target.id}/`;
+        list = list.map((n) => {
+          if (n.id === target.id) return { ...n, parentId: newParentId, path: newPrefix };
+          if (n.path.startsWith(oldPath)) return { ...n, path: newPrefix + n.path.slice(oldPath.length) };
+          return n;
+        });
+      }
+    } else if (op.type === 'delete') {
+      const target = list.find((n) => n.id === op.nodeId);
+      if (target) {
+        list = list.filter((n) => n.id !== target.id && !n.path.startsWith(target.path));
+      }
+    }
+  }
+  return list;
+}
+
+type EditorFlusher = () => Promise<boolean>;
+
 interface AppState {
   user: UserProfile | null;
   authChecked: boolean;
+  workspaceKey: string | null;
+  serverInstanceId: string | null;
+  serverCapabilities: string[];
+  sessionGeneration: number;
+  authExpired: boolean;
+  needsServerUpgrade: boolean;
+
   nodes: NodeMeta[];
   tree: NodeTreeItem[];
   notesTree: NodeTreeItem[];
   docsTree: NodeTreeItem[];
   activeTab: WorkspaceSection;
   activeNodeId: string | null;
+  homeVisible: boolean;
   expandedIds: Record<string, boolean>;
+  recents: RecentEntry[];
+  locateNodeId: string | null;
+
   theme: 'light' | 'dark';
   sidebarOpen: boolean;
   mobileDrawerOpen: boolean;
   searchOpen: boolean;
   trashOpen: boolean;
+  syncDrawerOpen: boolean;
+  inboxOpen: boolean;
+  inboxPendingCount: number;
+
   officeSyncMap: Record<string, OfficeSyncState>;
   syncing: boolean;
   isOffline: boolean;
+  durableOps: DurableOperation[];
   pendingCount: number;
   lastSyncedAt: string | null;
+  lastWriteConfirmedAt: string | null;
   syncError: string | null;
+  legacySnapshot: LegacyOfflineSnapshot;
   statusTip: { id: number; text: string; tone: 'info' | 'error' } | null;
 
   initAuth: () => Promise<void>;
   showTip: (text: string, tone?: 'info' | 'error') => void;
   setUser: (user: UserProfile | null, token?: string | null) => void;
+  logout: () => void;
+  registerEditorFlusher: (flusher: EditorFlusher | null) => void;
+  flushCurrentEditor: () => Promise<boolean>;
+
   loadTree: () => Promise<void>;
+  refreshDurableOps: () => Promise<DurableOperation[]>;
+  replayDurableQueue: (opts?: { forceRetryFailed?: boolean; silent?: boolean }) => Promise<{ synced: number; remaining: number }>;
+  retryOperation: (opId: string) => Promise<void>;
+  discardOperation: (opId: string) => Promise<void>;
   manualSync: () => Promise<void>;
   tryReconnect: (silent?: boolean) => Promise<boolean>;
-  syncPendingChanges: () => Promise<{ synced: number; remaining: number }>;
   markOffline: (tipText?: string) => void;
-  refreshPendingCount: () => void;
-  applyLocalCreateNode: (input: {
+  refreshLegacySnapshot: () => void;
+  refreshInboxCount: () => Promise<void>;
+
+  saveNoteDraft: (input: {
+    nodeId: string;
+    title: string;
+    contentHtml: string;
+    plainText: string;
+    baseRevision?: number;
+    saveVersion?: 'auto' | 'manual';
+  }) => Promise<void>;
+  createNodeDurable: (input: {
     parentId: string | null;
     title: string;
     nodeType: NodeType;
     section: WorkspaceSection;
     contentHtml?: string;
     plainText?: string;
-  }) => NodeMeta;
-  applyLocalUpdateNode: (
-    nodeId: string,
-    patch: { title?: string; contentHtml?: string; plainText?: string; isPinned?: boolean },
-    enqueue?: boolean
-  ) => void;
-  applyLocalMoveNode: (nodeId: string, newParentId: string | null) => void;
-  applyLocalDeleteNode: (nodeId: string) => void;
+    opId?: string;
+  }) => Promise<NodeMeta>;
+  updateNodeMetaDurable: (nodeId: string, patch: { title?: string; isPinned?: boolean }) => Promise<void>;
+  moveNodeDurable: (nodeId: string, newParentId: string | null) => Promise<void>;
+  deleteNodeDurable: (nodeId: string) => Promise<void>;
+
   setActiveTab: (tab: WorkspaceSection) => void;
-  selectNode: (id: string | null) => void;
+  selectNode: (id: string | null, opts?: { recordRecent?: boolean }) => void;
+  openWorkspaceHome: () => void;
+  locateNodeInTree: (id: string) => void;
+  clearLocateNode: () => void;
   toggleExpand: (id: string) => void;
   setAllExpanded: (expanded: boolean, section?: WorkspaceSection) => void;
   setTheme: (theme: 'light' | 'dark') => void;
@@ -141,33 +266,74 @@ interface AppState {
   setMobileDrawerOpen: (open: boolean) => void;
   setSearchOpen: (open: boolean) => void;
   setTrashOpen: (open: boolean) => void;
+  setSyncDrawerOpen: (open: boolean) => void;
+  setInboxOpen: (open: boolean) => void;
   setOfficeSyncState: (nodeId: string, state: OfficeSyncState) => void;
   markSyncedNow: () => void;
 }
 
+let activeEditorFlusher: EditorFlusher | null = null;
+let replayInFlight = false;
 let reconnectInFlight = false;
+let activeAbortController: AbortController | null = null;
+
+function cancelActiveRequests() {
+  if (activeAbortController) {
+    activeAbortController.abort();
+    activeAbortController = null;
+  }
+}
+
+async function runWithCrossTabLock<T>(lockName: string, fn: () => Promise<T>): Promise<T | null> {
+  if (typeof navigator !== 'undefined' && navigator.locks?.request) {
+    return navigator.locks.request(lockName, { ifAvailable: true }, async (lock) => {
+      if (!lock) return null;
+      return fn();
+    });
+  }
+  if (replayInFlight) return null;
+  return fn();
+}
 
 export const useAppStore = create<AppState>((set, get) => ({
   user: null,
   authChecked: false,
+  workspaceKey: null,
+  serverInstanceId: null,
+  serverCapabilities: [],
+  sessionGeneration: 0,
+  authExpired: false,
+  needsServerUpgrade: false,
+
   nodes: [],
   tree: [],
   notesTree: [],
   docsTree: [],
   activeTab: loadSavedTab(),
   activeNodeId: null,
+  homeVisible: false,
   expandedIds: loadSavedExpandedIds(),
+  recents: [],
+  locateNodeId: null,
+
   theme: (localStorage.getItem('yunshu_theme') as 'light' | 'dark') || 'light',
   sidebarOpen: true,
   mobileDrawerOpen: false,
   searchOpen: false,
   trashOpen: false,
+  syncDrawerOpen: false,
+  inboxOpen: false,
+  inboxPendingCount: 0,
+
   officeSyncMap: {},
   syncing: false,
   isOffline: false,
-  pendingCount: loadPendingOps().length,
+  durableOps: [],
+  pendingCount: 0,
   lastSyncedAt: null,
+  lastWriteConfirmedAt: null,
   syncError: null,
+  legacySnapshot: inspectLegacyLocalStorageOfflineData(),
   statusTip: null,
 
   showTip: (text, tone = 'info') => {
@@ -175,132 +341,272 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ statusTip: { id, text, tone } });
     window.setTimeout(() => {
       set((s) => (s.statusTip?.id === id ? { statusTip: null } : s));
-    }, 3200);
+    }, 3400);
   },
 
-  refreshPendingCount: () => set({ pendingCount: loadPendingOps().length }),
+  registerEditorFlusher: (flusher) => {
+    activeEditorFlusher = flusher;
+  },
+
+  flushCurrentEditor: async () => {
+    if (!activeEditorFlusher) return true;
+    try {
+      return await activeEditorFlusher();
+    } catch {
+      return false;
+    }
+  },
+
+  refreshLegacySnapshot: () => {
+    set({ legacySnapshot: inspectLegacyLocalStorageOfflineData() });
+  },
+
+  refreshInboxCount: async () => {
+    const { user, isOffline, serverCapabilities } = get();
+    if (!user || isOffline || !serverCapabilities.includes('inboxV1')) return;
+    try {
+      const res = await api.listInboxItems({ state: 'pending', limit: 50 });
+      set({ inboxPendingCount: res.items.length });
+    } catch {
+      /* ignore transient errors */
+    }
+  },
 
   markOffline: (tipText) => {
     const wasOffline = get().isOffline;
-    set({ isOffline: true, pendingCount: loadPendingOps().length });
+    set({ isOffline: true });
     if (!wasOffline && tipText) {
       get().showTip(tipText);
     }
   },
 
+  refreshDurableOps: async () => {
+    const wk = get().workspaceKey;
+    if (!wk) {
+      set({ durableOps: [], pendingCount: 0 });
+      return [];
+    }
+    const ops = await listDurableOperations(wk);
+    set({ durableOps: ops, pendingCount: ops.length });
+    return ops;
+  },
+
   initAuth: async () => {
     const token = getToken();
+    const myGen = get().sessionGeneration + 1;
+    cancelActiveRequests();
+    set({ sessionGeneration: myGen, legacySnapshot: inspectLegacyLocalStorageOfflineData() });
+
     if (!token) {
-      set({ user: null, authChecked: true, isOffline: false });
+      set({ user: null, authChecked: true, isOffline: false, authExpired: false, workspaceKey: null });
       return;
     }
 
-    const hydrateFromCache = () => {
-      const cachedUser = loadCachedUser() ?? {
-        id: 'offline-user',
-        email: '',
-        displayName: '离线模式',
-        createdAt: new Date().toISOString(),
-      };
-      const cachedNodes = loadCachedNodes();
-      const { tree, notesTree, docsTree } = rebuildTrees(cachedNodes);
-      const byId = new Map(cachedNodes.map((n) => [n.id, n]));
-      let nextActiveId = get().activeNodeId;
-      if (!nextActiveId) {
-        const savedId = localStorage.getItem(LAST_ACTIVE_NODE_KEY);
-        if (savedId && byId.has(savedId)) nextActiveId = savedId;
+    const currentApiBase = getApiBase();
+
+    const hydrateLastVerifiedOffline = async () => {
+      const lastWk = getLastVerifiedWorkspaceKey();
+      if (!lastWk) {
+        set({ user: null, authChecked: true, isOffline: true });
+        return;
       }
+      const meta = await loadWorkspaceMeta(lastWk).catch(() => null);
+      if (!meta || meta.apiBase !== (currentApiBase || location.origin)) {
+        set({ user: null, authChecked: true, isOffline: true });
+        return;
+      }
+      await resetSendingOpsOnStartup(lastWk).catch(() => {});
+      const ops = await listDurableOperations(lastWk).catch(() => []);
+      const recents = await listRecentOpens(lastWk).catch(() => []);
+      const overlaid = overlayPendingOpsOnNodes(meta.nodes, ops);
+      const { tree, notesTree, docsTree } = rebuildTrees(overlaid);
+      const byId = new Map(overlaid.map((n) => [n.id, n]));
+      let nextActiveId = getScopedLastActive(lastWk);
+      if (nextActiveId && !byId.has(nextActiveId)) nextActiveId = null;
       let nextTab = get().activeTab;
       if (nextActiveId) {
         const activeNode = byId.get(nextActiveId);
         if (activeNode) nextTab = activeNode.section === 'docs' ? 'docs' : 'notes';
       }
-      const nextExpanded = expandAncestors(cachedNodes, nextActiveId, get().expandedIds);
+      const nextExpanded = expandAncestors(overlaid, nextActiveId, get().expandedIds);
+      if (get().sessionGeneration !== myGen) return;
       set({
-        user: cachedUser,
+        user: meta.user,
         authChecked: true,
+        workspaceKey: lastWk,
+        serverInstanceId: meta.instanceId,
+        serverCapabilities: meta.capabilities,
         isOffline: true,
-        nodes: cachedNodes,
+        authExpired: false,
+        needsServerUpgrade: !meta.capabilities.includes('durableSyncV1'),
+        nodes: overlaid,
         tree,
         notesTree,
         docsTree,
         activeTab: nextTab,
         activeNodeId: nextActiveId,
+        homeVisible: !nextActiveId,
         expandedIds: nextExpanded,
-        pendingCount: loadPendingOps().length,
+        recents,
+        durableOps: ops,
+        pendingCount: ops.length,
+        lastWriteConfirmedAt: meta.lastWriteConfirmedAt ? new Date(meta.lastWriteConfirmedAt).toISOString() : null,
       });
+      get().showTip('服务端暂不可达，已打开上次验证过的离线工作区');
     };
 
     try {
-      const user = await api.me();
-      saveCachedUser(user);
-      set({ user, authChecked: true, isOffline: false });
-      if (loadPendingOps().length > 0) {
-        const { synced } = await get().syncPendingChanges();
-        if (synced > 0) {
-          get().showTip(`已自动同步 ${synced} 项离线修改`);
-        }
+      const [health, user] = await Promise.all([
+        api.health(currentApiBase).catch(() => null),
+        api.me({ apiBaseOverride: currentApiBase, tokenOverride: token }),
+      ]);
+      if (get().sessionGeneration !== myGen) return;
+
+      const instanceId = health?.instanceId || 'legacy-server';
+      const capabilities = Array.isArray(health?.capabilities) ? health!.capabilities! : [];
+      const wk = buildWorkspaceKey(currentApiBase, instanceId, user.id);
+      setLastVerifiedWorkspaceKey(wk);
+
+      await resetSendingOpsOnStartup(wk).catch(() => {});
+      const ops = await listDurableOperations(wk).catch(() => []);
+      const recents = await listRecentOpens(wk).catch(() => []);
+      const prevMeta = await loadWorkspaceMeta(wk).catch(() => null);
+      const needsUpgrade = !capabilities.includes('durableSyncV1');
+
+      set({
+        user,
+        authChecked: true,
+        workspaceKey: wk,
+        serverInstanceId: instanceId,
+        serverCapabilities: capabilities,
+        isOffline: false,
+        authExpired: false,
+        needsServerUpgrade: needsUpgrade,
+        durableOps: ops,
+        pendingCount: ops.length,
+        recents,
+        lastWriteConfirmedAt: prevMeta?.lastWriteConfirmedAt
+          ? new Date(prevMeta.lastWriteConfirmedAt).toISOString()
+          : null,
+      });
+
+      if (ops.length > 0 && !needsUpgrade) {
+        const { synced } = await get().replayDurableQueue({ silent: true });
+        if (synced > 0) get().showTip(`已自动同步 ${synced} 项离线修改`);
       }
       await get().loadTree();
+      void get().refreshInboxCount();
     } catch (err) {
+      if (get().sessionGeneration !== myGen) return;
       const status = (err as ApiError)?.status;
       if (status === 401) {
+        // 401 暂停，不删除 IndexedDB 隔离队列
         setToken(null);
-        clearAllOfflineCache();
-        set({ user: null, authChecked: true, isOffline: false });
+        set({ user: null, authChecked: true, isOffline: false, authExpired: true });
         return;
       }
-      // 服务端不可用、超时或断网：不跳转登录页，直接进入离线模式使用本地缓存
-      hydrateFromCache();
-      get().showTip('服务端暂不可用，已进入离线模式，将定时尝试重连并同步修改');
+      await hydrateLastVerifiedOffline();
     }
   },
 
   setUser: (user, token) => {
     if (token !== undefined) setToken(token);
     if (!user) {
-      localStorage.removeItem(LAST_ACTIVE_NODE_KEY);
-      localStorage.removeItem(EXPANDED_IDS_KEY);
-      localStorage.removeItem(ACTIVE_TAB_KEY);
-      clearAllOfflineCache();
-      set({
-        user: null,
-        authChecked: true,
-        isOffline: false,
-        pendingCount: 0,
-        nodes: [],
-        tree: [],
-        notesTree: [],
-        docsTree: [],
-        activeTab: 'notes',
-        activeNodeId: null,
-        expandedIds: {},
-      });
+      get().logout();
       return;
     }
-    saveCachedUser(user);
-    set({ user, authChecked: true, isOffline: false });
+    set({ user, authChecked: true, authExpired: false, isOffline: false });
+    void get().initAuth();
+  },
+
+  logout: () => {
+    cancelActiveRequests();
+    // 显式退出必须清掉旧令牌，从 UI 隐藏当前账号缓存，但保留 IndexedDB 中按 workspaceKey 隔离的草稿供原账号重登
+    setToken(null);
+    set((s) => ({
+      sessionGeneration: s.sessionGeneration + 1,
+      user: null,
+      authChecked: true,
+      workspaceKey: null,
+      serverInstanceId: null,
+      serverCapabilities: [],
+      authExpired: false,
+      needsServerUpgrade: false,
+      isOffline: false,
+      nodes: [],
+      tree: [],
+      notesTree: [],
+      docsTree: [],
+      activeNodeId: null,
+      homeVisible: false,
+      recents: [],
+      durableOps: [],
+      pendingCount: 0,
+      inboxPendingCount: 0,
+      syncDrawerOpen: false,
+      inboxOpen: false,
+      trashOpen: false,
+      searchOpen: false,
+    }));
   },
 
   loadTree: async () => {
+    const { workspaceKey, user, serverInstanceId, serverCapabilities, homeVisible } = get();
+    const myGen = get().sessionGeneration;
     try {
       const res = await api.getTree(false);
-      saveCachedNodes(res.nodes);
-      const { tree, notesTree, docsTree } = rebuildTrees(res.nodes);
-      const state = get();
-      const byId = new Map(res.nodes.map((n) => [n.id, n]));
+      if (get().sessionGeneration !== myGen) return;
 
+      const ops = workspaceKey ? await listDurableOperations(workspaceKey).catch(() => []) : [];
+      const overlaid = overlayPendingOpsOnNodes(res.nodes, ops);
+      const { tree, notesTree, docsTree } = rebuildTrees(overlaid);
+      const byId = new Map(overlaid.map((n) => [n.id, n]));
+      const remoteValidIds = new Set(res.nodes.map((n) => n.id));
+      for (const op of ops) {
+        if (op.type === 'create') remoteValidIds.add(op.nodeId);
+      }
+
+      // 持久化权威树快照到 workspaceMeta
+      if (workspaceKey && user && serverInstanceId) {
+        const prevMeta = await loadWorkspaceMeta(workspaceKey).catch(() => null);
+        await saveWorkspaceMeta({
+          workspaceKey,
+          apiBase: getApiBase() || location.origin,
+          instanceId: serverInstanceId,
+          user,
+          capabilities: serverCapabilities,
+          nodes: res.nodes,
+          lastVerifiedAt: Date.now(),
+          lastWriteConfirmedAt: prevMeta?.lastWriteConfirmedAt ?? null,
+        }).catch(() => {});
+      }
+
+      // 成功拿到权威树后过滤已永久失效的最近记录
+      let nextRecents = get().recents;
+      if (workspaceKey) {
+        nextRecents = await pruneInvalidRecents(workspaceKey, remoteValidIds).catch(() => nextRecents);
+      }
+
+      const state = get();
       let nextActiveId = state.activeNodeId;
       if (nextActiveId && !byId.has(nextActiveId)) {
         nextActiveId = null;
-        localStorage.removeItem(LAST_ACTIVE_NODE_KEY);
+        setScopedLastActive(workspaceKey, null);
       }
-      if (!nextActiveId) {
-        const savedId = localStorage.getItem(LAST_ACTIVE_NODE_KEY);
+
+      // 若用户正在主动看「工作区首页」（homeVisible === true），拉树绝不抢走首页
+      if (!nextActiveId && !homeVisible) {
+        let savedId = getScopedLastActive(workspaceKey);
+        // 兼容旧全局最后选中键：仅在权威树中确认存在才迁移
+        if (!savedId) {
+          const legacyId = localStorage.getItem('yunshu_last_active_node_id');
+          if (legacyId && remoteValidIds.has(legacyId)) {
+            savedId = legacyId;
+            setScopedLastActive(workspaceKey, legacyId);
+          }
+        }
         if (savedId && byId.has(savedId)) {
           nextActiveId = savedId;
-        } else if (savedId) {
-          localStorage.removeItem(LAST_ACTIVE_NODE_KEY);
         }
       }
 
@@ -313,143 +619,316 @@ export const useAppStore = create<AppState>((set, get) => ({
         }
       }
 
-      const nextExpanded = expandAncestors(res.nodes, nextActiveId, state.expandedIds);
+      const nextExpanded = expandAncestors(overlaid, nextActiveId, state.expandedIds);
       if (nextExpanded !== state.expandedIds) {
         saveExpandedIds(nextExpanded);
       }
 
       set({
-        nodes: res.nodes,
+        nodes: overlaid,
         tree,
         notesTree,
         docsTree,
         activeTab: nextTab,
         activeNodeId: nextActiveId,
         expandedIds: nextExpanded,
+        recents: nextRecents,
+        durableOps: ops,
+        pendingCount: ops.length,
         isOffline: false,
         lastSyncedAt: new Date().toISOString(),
-        syncError: null,
       });
     } catch (err) {
       if (isOfflineError(err)) {
-        const cached = get().nodes.length > 0 ? get().nodes : loadCachedNodes();
-        const { tree, notesTree, docsTree } = rebuildTrees(cached);
-        set({
-          nodes: cached,
-          tree,
-          notesTree,
-          docsTree,
-          isOffline: true,
-          syncError: null,
-        });
+        set({ isOffline: true });
         return;
       }
       throw err;
     }
   },
 
-  syncPendingChanges: async () => {
-    const ops = loadPendingOps();
-    if (ops.length === 0) {
-      set({ pendingCount: 0 });
-      return { synced: 0, remaining: 0 };
+  replayDurableQueue: async (opts) => {
+    const state0 = get();
+    const wk = state0.workspaceKey;
+    const token = getToken();
+    const apiBase = getApiBase();
+    const myGen = state0.sessionGeneration;
+
+    if (!wk || !token || state0.authExpired) {
+      return { synced: 0, remaining: state0.pendingCount };
+    }
+    if (state0.needsServerUpgrade) {
+      return { synced: 0, remaining: state0.pendingCount };
     }
 
-    const idMap = new Map<string, string>();
-    const resolveId = (id: string | null): string | null => {
-      if (!id) return null;
-      return idMap.get(id) ?? id;
-    };
+    const result = await runWithCrossTabLock(`yunshu-sync-replay:${wk}`, async () => {
+      replayInFlight = true;
+      activeAbortController = new AbortController();
+      let synced = 0;
 
-    let synced = 0;
-    const remaining: PendingOp[] = [];
-
-    for (let i = 0; i < ops.length; i += 1) {
-      const op = ops[i];
       try {
-        if (op.type === 'create') {
-          const res = await api.createNode({
-            parentId: resolveId(op.parentId),
-            title: op.title,
-            nodeType: op.nodeType,
-            section: op.section,
-            contentHtml: op.contentHtml,
-            plainText: op.plainText,
-          });
-          idMap.set(op.tempId, res.node.id);
-          const cachedContent = loadCachedNoteContent(op.tempId);
-          if (cachedContent) {
-            saveCachedNoteContent(res.node.id, cachedContent);
-            removeCachedNoteContent(op.tempId);
-          }
-          if (get().activeNodeId === op.tempId) {
-            localStorage.setItem(LAST_ACTIVE_NODE_KEY, res.node.id);
-            set({ activeNodeId: res.node.id });
-          }
-          synced += 1;
-        } else if (op.type === 'update') {
-          const targetId = resolveId(op.nodeId)!;
-          await api.updateNode(targetId, {
-            ...op.payload,
-            saveVersion: op.payload.saveVersion ?? 'auto',
-          });
-          synced += 1;
-        } else if (op.type === 'move') {
-          const targetId = resolveId(op.nodeId)!;
-          await api.moveNode(targetId, { newParentId: resolveId(op.newParentId) });
-          synced += 1;
-        } else if (op.type === 'delete') {
-          const targetId = resolveId(op.nodeId)!;
-          await api.deleteNode(targetId);
-          synced += 1;
-        }
-      } catch (err) {
-        if (isOfflineError(err)) {
-          // 中途再次断网：把当前及后续未执行操作写回队列（已映射的 ID 同步更新）
-          for (let j = i; j < ops.length; j += 1) {
-            const pending = { ...ops[j] } as PendingOp;
-            if (pending.type === 'create') {
-              pending.parentId = resolveId(pending.parentId);
-            } else if (pending.type === 'move') {
-              pending.nodeId = resolveId(pending.nodeId)!;
-              pending.newParentId = resolveId(pending.newParentId);
-            } else {
-              pending.nodeId = resolveId(pending.nodeId)!;
-            }
-            remaining.push(pending);
-          }
-          break;
-        }
-        // 非网络错误（如节点已被其他端删除 404）：跳过此条以免阻塞队列
-        const status = (err as ApiError)?.status;
-        if (status === 401) {
-          remaining.push(...ops.slice(i));
-          break;
-        }
-      }
-    }
+        while (true) {
+          if (get().sessionGeneration !== myGen) break;
+          const allOps = await listDurableOperations(wk);
+          const now = Date.now();
 
-    savePendingOps(remaining);
-    set({ pendingCount: remaining.length });
-    return { synced, remaining: remaining.length };
+          // 找出下一条可执行操作（同节点有序；不同节点前项永久失败时后节点可继续）
+          const blockedNodes = new Set<string>();
+          const failedTempIds = new Set<string>();
+          let candidate: DurableOperation | null = null;
+
+          for (const op of allOps) {
+            if (op.status === 'conflict' || op.status === 'failed') {
+              if (!opts?.forceRetryFailed) {
+                blockedNodes.add(op.nodeId);
+                if (op.type === 'create') failedTempIds.add(op.nodeId);
+                continue;
+              }
+            }
+            if (op.dependsOnTempId && failedTempIds.has(op.dependsOnTempId)) {
+              if (op.status !== 'blocked') {
+                await updateDurableOperation({
+                  ...op,
+                  status: 'blocked',
+                  lastError: '依赖的上级目录尚未同步成功',
+                });
+              }
+              blockedNodes.add(op.nodeId);
+              continue;
+            }
+            if (op.dependsOnTempId && allOps.some((x) => x.nodeId === op.dependsOnTempId && x.type === 'create')) {
+              blockedNodes.add(op.nodeId);
+              continue;
+            }
+            if (blockedNodes.has(op.nodeId)) continue;
+            if (!opts?.forceRetryFailed && op.nextRetryAt > now) {
+              blockedNodes.add(op.nodeId);
+              continue;
+            }
+            candidate = op;
+            break;
+          }
+
+          if (!candidate) break;
+
+          const sendingOp: DurableOperation = {
+            ...candidate,
+            status: 'sending',
+            attempts: candidate.attempts + 1,
+          };
+          await updateDurableOperation(sendingOp);
+          await get().refreshDurableOps();
+
+          const reqOpts = {
+            idempotencyKey: sendingOp.opId,
+            apiBaseOverride: apiBase,
+            tokenOverride: token,
+            signal: activeAbortController.signal,
+          };
+
+          try {
+            let realNodeId: string | undefined;
+            let noteRevision: number | undefined;
+
+            if (sendingOp.type === 'create') {
+              const res = await api.createNode(
+                {
+                  parentId: sendingOp.payload.parentId ?? null,
+                  title: sendingOp.payload.title || sendingOp.nodeTitle,
+                  nodeType: sendingOp.payload.nodeType ?? 'note',
+                  section: sendingOp.payload.section ?? 'notes',
+                  contentHtml: sendingOp.payload.contentHtml,
+                  plainText: sendingOp.payload.plainText,
+                },
+                reqOpts
+              );
+              realNodeId = res.node.id;
+              noteRevision = res.noteRevision ?? res.node.noteRevision;
+            } else if (sendingOp.type === 'update') {
+              const res = await api.updateNode(
+                sendingOp.nodeId,
+                {
+                  ...(sendingOp.payload.title !== undefined ? { title: sendingOp.payload.title } : {}),
+                  ...(sendingOp.payload.contentHtml !== undefined ? { contentHtml: sendingOp.payload.contentHtml } : {}),
+                  ...(sendingOp.payload.plainText !== undefined ? { plainText: sendingOp.payload.plainText } : {}),
+                  ...(sendingOp.payload.isPinned !== undefined ? { isPinned: sendingOp.payload.isPinned } : {}),
+                  saveVersion: sendingOp.payload.saveVersion ?? 'auto',
+                  ...(sendingOp.baseRevision !== undefined ? { baseRevision: sendingOp.baseRevision } : {}),
+                },
+                reqOpts
+              );
+              realNodeId = res.node.id;
+              noteRevision = res.noteRevision ?? res.node.noteRevision;
+            } else if (sendingOp.type === 'move') {
+              await api.moveNode(
+                sendingOp.nodeId,
+                { newParentId: sendingOp.payload.newParentId ?? null },
+                reqOpts
+              );
+            } else if (sendingOp.type === 'delete') {
+              await api.deleteNode(sendingOp.nodeId, reqOpts);
+            }
+
+            if (get().sessionGeneration !== myGen) break;
+
+            const { mappedFrom, mappedTo } = await ackDurableOperation(wk, sendingOp, {
+              realNodeId,
+              noteRevision,
+            });
+            synced += 1;
+
+            // 若临时节点落地，同步迁移内存中的 activeNodeId 与本地最后选中项
+            if (mappedFrom && mappedTo) {
+              if (get().activeNodeId === mappedFrom) {
+                setScopedLastActive(wk, mappedTo);
+                set({ activeNodeId: mappedTo });
+              }
+              const updatedRecents = await listRecentOpens(wk).catch(() => get().recents);
+              set({ recents: updatedRecents });
+            }
+
+            const nowIso = new Date().toISOString();
+            set({ lastWriteConfirmedAt: nowIso, isOffline: false });
+            const prevMeta = await loadWorkspaceMeta(wk).catch(() => null);
+            if (prevMeta) {
+              await saveWorkspaceMeta({ ...prevMeta, lastWriteConfirmedAt: Date.now() }).catch(() => {});
+            }
+            await get().refreshDurableOps();
+          } catch (err) {
+            if (get().sessionGeneration !== myGen) break;
+            const apiErr = err as ApiError;
+
+            if (apiErr.status === 401) {
+              await updateDurableOperation({
+                ...sendingOp,
+                status: 'pending',
+                nextRetryAt: 0,
+                lastError: '登录凭证已过期，重新登录后继续同步',
+              });
+              set({ authExpired: true, syncError: '登录已过期，请重新登录' });
+              break;
+            }
+
+            if (apiErr.status === 409 && apiErr.code === 'NOTE_REVISION_CONFLICT') {
+              const payloadObj = apiErr.payload as { currentRevision?: number } | undefined;
+              await updateDurableOperation({
+                ...sendingOp,
+                status: 'conflict',
+                errorCode: 'NOTE_REVISION_CONFLICT',
+                serverRevision: payloadObj?.currentRevision,
+                lastError: '云端存在更新版本，本地草稿已完整保留，请打开同步中心处理冲突',
+              });
+              await get().refreshDurableOps();
+              if (!opts?.silent) get().showTip(`「${sendingOp.nodeTitle}」存在版本冲突，已保留本地草稿`, 'error');
+              continue;
+            }
+
+            if (isOfflineError(err) || apiErr.status === 429) {
+              const backoffMs = apiErr.retryAfterSec
+                ? apiErr.retryAfterSec * 1000
+                : Math.min(60_000, 2000 * Math.pow(2, Math.min(5, sendingOp.attempts)));
+              await updateDurableOperation({
+                ...sendingOp,
+                status: 'pending',
+                nextRetryAt: Date.now() + backoffMs,
+                lastError: apiErr.status === 429 ? '请求过于频繁，稍后自动重试' : '网络连接中断，等待自动重连',
+              });
+              set({ isOffline: apiErr.status !== 429 });
+              await get().refreshDurableOps();
+              break;
+            }
+
+            // 400 / 403 / 404 / 其他 409 / 422：永久性错误，清晰分类保留，不静默删除
+            const safeMsg =
+              apiErr.code === 'NODE_UNAVAILABLE'
+                ? '目标笔记或目录已删除，可在同步中心另存为新笔记或导出草稿'
+                : apiErr.message || `同步被拒绝（HTTP ${apiErr.status ?? '未知'}）`;
+            await updateDurableOperation({
+              ...sendingOp,
+              status: 'failed',
+              errorCode: apiErr.code || `HTTP_${apiErr.status ?? 'ERR'}`,
+              lastError: safeMsg,
+            });
+            await get().refreshDurableOps();
+            continue;
+          }
+        }
+      } finally {
+        replayInFlight = false;
+        activeAbortController = null;
+      }
+
+      const finalOps = await get().refreshDurableOps();
+      return { synced, remaining: finalOps.length };
+    });
+
+    return result ?? { synced: 0, remaining: get().pendingCount };
+  },
+
+  retryOperation: async (opId) => {
+    const wk = get().workspaceKey;
+    if (!wk) return;
+    const ops = await listDurableOperations(wk);
+    const target = ops.find((o) => o.opId === opId);
+    if (!target) return;
+    await updateDurableOperation({ ...target, status: 'pending', nextRetryAt: 0, lastError: undefined });
+    await get().refreshDurableOps();
+    const { synced } = await get().replayDurableQueue({ forceRetryFailed: true });
+    if (synced > 0) {
+      await get().loadTree();
+      get().showTip('重试同步成功');
+    }
+  },
+
+  discardOperation: async (opId) => {
+    const wk = get().workspaceKey;
+    if (!wk) return;
+    await deleteDurableOperation(wk, opId);
+    await get().refreshDurableOps();
+    await get().loadTree().catch(() => {});
   },
 
   tryReconnect: async (silent = true) => {
-    if (reconnectInFlight || !getToken()) return false;
+    if (reconnectInFlight || !getToken() || get().authExpired) return false;
     reconnectInFlight = true;
+    const myGen = get().sessionGeneration;
     try {
-      const user = await api.me();
-      saveCachedUser(user);
-      const wasOffline = get().isOffline;
-      const { synced, remaining } = await get().syncPendingChanges();
-      if (remaining > 0) {
-        set({ isOffline: true, pendingCount: remaining });
+      const apiBase = getApiBase();
+      const [health, user] = await Promise.all([
+        api.health(apiBase).catch(() => null),
+        api.me({ apiBaseOverride: apiBase, tokenOverride: getToken() }),
+      ]);
+      if (get().sessionGeneration !== myGen) return false;
+
+      const instanceId = health?.instanceId || 'legacy-server';
+      const capabilities = Array.isArray(health?.capabilities) ? health!.capabilities! : [];
+      const expectedWk = buildWorkspaceKey(apiBase, instanceId, user.id);
+
+      // 实例 ID 或身份变更时，不自动认领旧作用域队列
+      if (get().workspaceKey && get().workspaceKey !== expectedWk) {
+        get().showTip('检测到服务端实例或账号已变化，请重新登录确认工作区', 'error');
+        get().logout();
         return false;
       }
-      set({ user, isOffline: false, pendingCount: 0, syncError: null });
+
+      const wasOffline = get().isOffline;
+      const needsUpgrade = !capabilities.includes('durableSyncV1');
+      set({
+        user,
+        workspaceKey: expectedWk,
+        serverInstanceId: instanceId,
+        serverCapabilities: capabilities,
+        isOffline: false,
+        needsServerUpgrade: needsUpgrade,
+        syncError: null,
+      });
+
+      const { synced } = needsUpgrade ? { synced: 0 } : await get().replayDurableQueue({ silent: true });
       await get().loadTree();
+      void get().refreshInboxCount();
+
       if (synced > 0) {
-        get().showTip(`已恢复连接，自动同步了 ${synced} 项离线修改`);
+        get().showTip(`已恢复连接，同步了 ${synced} 项离线修改`);
       } else if (wasOffline && !silent) {
         get().showTip('已重新连接服务端');
       } else if (wasOffline) {
@@ -459,10 +938,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       const status = (err as ApiError)?.status;
       if (status === 401) {
-        setToken(null);
-        clearAllOfflineCache();
-        set({ user: null, isOffline: false, pendingCount: 0 });
-        get().showTip('登录状态已失效，请重新登录', 'error');
+        set({ authExpired: true, syncError: '登录已过期，请重新登录' });
+        get().showTip('登录状态已过期，本地修改已保留，请重新登录后同步', 'error');
         return false;
       }
       set({ isOffline: true });
@@ -476,33 +953,50 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().syncing) return;
     set({ syncing: true, syncError: null });
     try {
-      // 通知当前编辑器立即保存当前改动
-      window.dispatchEvent(new CustomEvent('yunshu:manual-sync'));
+      const flushed = await get().flushCurrentEditor();
+      if (!flushed) {
+        get().showTip('当前笔记本地保存失败，已取消本次同步', 'error');
+        return;
+      }
+      if (get().authExpired) {
+        get().showTip('登录已过期，请先重新登录以同步本地修改', 'error');
+        return;
+      }
+      if (get().needsServerUpgrade) {
+        get().showTip('服务端尚未支持新版耐久同步协议，本地草稿已安全保留', 'error');
+        return;
+      }
       const ok = await get().tryReconnect(false);
       if (!ok) {
-        set({ isOffline: true, syncError: null });
-        get().showTip('服务端暂不可达，修改已保存在本地，将在恢复后自动同步');
-      }
-    } catch (err) {
-      if (isOfflineError(err)) {
-        set({ isOffline: true, syncError: null });
-        get().showTip('服务端暂不可达，修改已保存在本地');
-      } else {
-        set({ syncError: err instanceof Error ? err.message : '同步失败' });
+        get().showTip('服务端暂不可达，修改已保存在本机，将在恢复后自动同步');
       }
     } finally {
       set({ syncing: false });
     }
   },
 
-  applyLocalCreateNode: ({ parentId, title, nodeType, section, contentHtml = '', plainText = '' }) => {
+  saveNoteDraft: async (input) => {
+    const wk = get().workspaceKey;
+    if (!wk) throw new Error('尚未初始化工作区会话');
+    await saveDraftAndEnqueueUpdate(wk, input);
+    const ops = await get().refreshDurableOps();
+    const overlaid = overlayPendingOpsOnNodes(
+      get().nodes.map((n) => (n.id === input.nodeId ? { ...n, title: input.title } : n)),
+      ops
+    );
+    set({ nodes: overlaid, ...rebuildTrees(overlaid) });
+  },
+
+  createNodeDurable: async ({ parentId, title, nodeType, section, contentHtml = '', plainText = '', opId }) => {
+    const wk = get().workspaceKey;
+    if (!wk) throw new Error('尚未初始化工作区会话');
     const tempId = createTempNodeId();
     const curNodes = get().nodes;
     const parent = parentId ? curNodes.find((n) => n.id === parentId) : null;
     const parentPath = parent ? parent.path : '/root/';
     const siblings = curNodes.filter((n) => n.parentId === parentId && n.section === section);
     const lastRank = siblings.length > 0 ? siblings[siblings.length - 1].rank : null;
-    const now = new Date().toISOString();
+    const nowIso = new Date().toISOString();
 
     const newNode: NodeMeta = {
       id: tempId,
@@ -513,121 +1007,110 @@ export const useAppStore = create<AppState>((set, get) => ({
       nodeType,
       section,
       currentVersion: 1,
+      noteRevision: 0,
       isPinned: false,
       isDeleted: false,
-      createdAt: now,
-      updatedAt: now,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
 
+    await enqueueDurableOperation(wk, {
+      opId: opId ?? makeDurableOpId(),
+      type: 'create',
+      nodeId: tempId,
+      nodeTitle: title,
+      dependsOnTempId: isTempNodeId(parentId) ? parentId : null,
+      payload: { parentId, title, nodeType, section, contentHtml, plainText },
+    });
+
     const nextNodes = [...curNodes, newNode];
-    saveCachedNodes(nextNodes);
-    if (nodeType === 'note' || nodeType === 'markdown') {
-      saveCachedNoteContent(tempId, { title, contentHtml, plainText, updatedAt: now });
+    await get().refreshDurableOps();
+    set({ nodes: nextNodes, ...rebuildTrees(nextNodes) });
+
+    if (!get().isOffline && !get().needsServerUpgrade && !get().authExpired) {
+      void get().replayDurableQueue({ silent: true }).then(({ synced }) => {
+        if (synced > 0) void get().loadTree();
+      });
     }
-    const ops = enqueueCreateOp({
-      tempId,
-      parentId,
-      title,
-      nodeType,
-      section,
-      contentHtml,
-      plainText,
-    });
-    const { tree, notesTree, docsTree } = rebuildTrees(nextNodes);
-    set({
-      nodes: nextNodes,
-      tree,
-      notesTree,
-      docsTree,
-      isOffline: true,
-      pendingCount: ops.length,
-    });
     return newNode;
   },
 
-  applyLocalUpdateNode: (nodeId, patch, enqueue = true) => {
-    const now = new Date().toISOString();
-    const nextNodes = get().nodes.map((n) =>
-      n.id === nodeId
-        ? {
-            ...n,
-            ...(patch.title !== undefined ? { title: patch.title } : {}),
-            ...(patch.isPinned !== undefined ? { isPinned: patch.isPinned } : {}),
-            updatedAt: now,
-          }
-        : n
-    );
-    saveCachedNodes(nextNodes);
-    const { tree, notesTree, docsTree } = rebuildTrees(nextNodes);
-    let pendingCount = get().pendingCount;
-    if (enqueue) {
-      const ops = enqueueUpdateOp(nodeId, patch);
-      pendingCount = ops.length;
+  updateNodeMetaDurable: async (nodeId, patch) => {
+    const wk = get().workspaceKey;
+    if (!wk) throw new Error('尚未初始化工作区会话');
+    const cur = get().nodes.find((n) => n.id === nodeId);
+    const title = patch.title ?? cur?.title ?? '未命名';
+    await enqueueDurableOperation(wk, {
+      type: 'update',
+      nodeId,
+      nodeTitle: title,
+      dependsOnTempId: isTempNodeId(nodeId) ? nodeId : null,
+      baseRevision: patch.title !== undefined && (cur?.nodeType === 'note' || cur?.nodeType === 'markdown')
+        ? cur.noteRevision
+        : undefined,
+      payload: patch,
+    });
+    const ops = await get().refreshDurableOps();
+    const overlaid = overlayPendingOpsOnNodes(get().nodes, ops);
+    set({ nodes: overlaid, ...rebuildTrees(overlaid) });
+
+    if (!get().isOffline && !get().needsServerUpgrade && !get().authExpired) {
+      void get().replayDurableQueue({ silent: true }).then(({ synced }) => {
+        if (synced > 0) void get().loadTree();
+      });
     }
-    set({
-      nodes: nextNodes,
-      tree,
-      notesTree,
-      docsTree,
-      pendingCount,
-    });
   },
 
-  applyLocalMoveNode: (nodeId, newParentId) => {
-    const curNodes = get().nodes;
-    const target = curNodes.find((n) => n.id === nodeId);
-    if (!target) return;
-    const newParent = newParentId ? curNodes.find((n) => n.id === newParentId) : null;
-    const newParentPath = newParent ? newParent.path : '/root/';
-    const oldPath = target.path;
-    const newPrefix = `${newParentPath}${nodeId}/`;
-    const now = new Date().toISOString();
-
-    const nextNodes = curNodes.map((n) => {
-      if (n.id === nodeId) {
-        return { ...n, parentId: newParentId, path: newPrefix, updatedAt: now };
-      }
-      if (n.path.startsWith(oldPath)) {
-        return { ...n, path: newPrefix + n.path.slice(oldPath.length), updatedAt: now };
-      }
-      return n;
+  moveNodeDurable: async (nodeId, newParentId) => {
+    const wk = get().workspaceKey;
+    if (!wk) throw new Error('尚未初始化工作区会话');
+    const cur = get().nodes.find((n) => n.id === nodeId);
+    await enqueueDurableOperation(wk, {
+      type: 'move',
+      nodeId,
+      nodeTitle: cur?.title ?? '未命名',
+      dependsOnTempId: isTempNodeId(newParentId) ? newParentId : isTempNodeId(nodeId) ? nodeId : null,
+      payload: { newParentId },
     });
+    const ops = await get().refreshDurableOps();
+    const overlaid = overlayPendingOpsOnNodes(get().nodes, ops);
+    set({ nodes: overlaid, ...rebuildTrees(overlaid) });
 
-    saveCachedNodes(nextNodes);
-    const ops = enqueueMoveOp(nodeId, newParentId);
-    const { tree, notesTree, docsTree } = rebuildTrees(nextNodes);
-    set({
-      nodes: nextNodes,
-      tree,
-      notesTree,
-      docsTree,
-      isOffline: true,
-      pendingCount: ops.length,
-    });
+    if (!get().isOffline && !get().needsServerUpgrade && !get().authExpired) {
+      void get().replayDurableQueue({ silent: true }).then(({ synced }) => {
+        if (synced > 0) void get().loadTree();
+      });
+    }
   },
 
-  applyLocalDeleteNode: (nodeId) => {
-    const curNodes = get().nodes;
-    const target = curNodes.find((n) => n.id === nodeId);
-    if (!target) return;
-    const nextNodes = curNodes.filter((n) => n.id !== nodeId && !n.path.startsWith(target.path));
-    saveCachedNodes(nextNodes);
-    const ops = enqueueDeleteOp(nodeId);
-    const { tree, notesTree, docsTree } = rebuildTrees(nextNodes);
+  deleteNodeDurable: async (nodeId) => {
+    const wk = get().workspaceKey;
+    if (!wk) throw new Error('尚未初始化工作区会话');
+    const cur = get().nodes.find((n) => n.id === nodeId);
+    await enqueueDurableOperation(wk, {
+      type: 'delete',
+      nodeId,
+      nodeTitle: cur?.title ?? '未命名',
+      dependsOnTempId: isTempNodeId(nodeId) ? nodeId : null,
+      payload: {},
+    });
+    const ops = await get().refreshDurableOps();
+    const overlaid = overlayPendingOpsOnNodes(get().nodes, ops);
     const nextActiveId =
-      get().activeNodeId && nextNodes.some((n) => n.id === get().activeNodeId)
-        ? get().activeNodeId
-        : null;
-    if (!nextActiveId) localStorage.removeItem(LAST_ACTIVE_NODE_KEY);
+      get().activeNodeId && overlaid.some((n) => n.id === get().activeNodeId) ? get().activeNodeId : null;
+    if (!nextActiveId) setScopedLastActive(wk, null);
     set({
-      nodes: nextNodes,
-      tree,
-      notesTree,
-      docsTree,
+      nodes: overlaid,
+      ...rebuildTrees(overlaid),
       activeNodeId: nextActiveId,
-      isOffline: true,
-      pendingCount: ops.length,
+      homeVisible: !nextActiveId ? true : get().homeVisible,
     });
+
+    if (!get().isOffline && !get().needsServerUpgrade && !get().authExpired) {
+      void get().replayDurableQueue({ silent: true }).then(({ synced }) => {
+        if (synced > 0) void get().loadTree();
+      });
+    }
   },
 
   setActiveTab: (tab) => {
@@ -635,12 +1118,11 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ activeTab: tab });
   },
 
-  selectNode: (id) => {
-    if (id) {
-      localStorage.setItem(LAST_ACTIVE_NODE_KEY, id);
-    } else {
-      localStorage.removeItem(LAST_ACTIVE_NODE_KEY);
-    }
+  selectNode: (id, opts) => {
+    const wk = get().workspaceKey;
+    const recordRecent = opts?.recordRecent ?? true;
+    setScopedLastActive(wk, id);
+
     set((s) => {
       const target = id ? s.nodes.find((n) => n.id === id) : null;
       const nextTab: WorkspaceSection = target
@@ -657,12 +1139,55 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
       return {
         activeNodeId: id,
+        homeVisible: id === null,
         activeTab: nextTab,
         expandedIds: nextExpanded,
         mobileDrawerOpen: false,
       };
     });
+
+    // 仅记录用户真正打开的非目录节点（笔记/Markdown/Office/PDF），不记录文件夹或自动恢复
+    if (recordRecent && id && wk) {
+      const target = get().nodes.find((n) => n.id === id);
+      if (target && target.nodeType !== 'folder') {
+        void recordRecentOpen(wk, id)
+          .then((recents) => set({ recents }))
+          .catch(() => {
+            // 存储不可用时退化为本次会话内存记录
+            set((s) => {
+              const filtered = s.recents.filter((r) => r.nodeId !== id);
+              return { recents: [{ nodeId: id, openedAt: new Date().toISOString() }, ...filtered].slice(0, 30) };
+            });
+          });
+      }
+    }
   },
+
+  openWorkspaceHome: () => {
+    // 主动返回工作区首页：仅清当前选中，不清最近记录，且拉树不自动抢回旧节点
+    set({ activeNodeId: null, homeVisible: true, mobileDrawerOpen: false });
+  },
+
+  locateNodeInTree: (id) => {
+    const target = get().nodes.find((n) => n.id === id);
+    if (!target) return;
+    const section: WorkspaceSection = target.section === 'docs' ? 'docs' : 'notes';
+    localStorage.setItem(ACTIVE_TAB_KEY, section);
+    set((s) => {
+      const nextExpanded = expandAncestors(s.nodes, id, s.expandedIds);
+      if (target.nodeType === 'folder') nextExpanded[target.id] = true;
+      saveExpandedIds(nextExpanded);
+      return {
+        activeTab: section,
+        expandedIds: nextExpanded,
+        sidebarOpen: true,
+        mobileDrawerOpen: true,
+        locateNodeId: id,
+      };
+    });
+  },
+
+  clearLocateNode: () => set({ locateNodeId: null }),
 
   toggleExpand: (id) =>
     set((s) => {
@@ -694,7 +1219,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   setMobileDrawerOpen: (mobileDrawerOpen) => set({ mobileDrawerOpen }),
   setSearchOpen: (searchOpen) => set({ searchOpen }),
   setTrashOpen: (trashOpen) => set({ trashOpen }),
+  setSyncDrawerOpen: (syncDrawerOpen) => set({ syncDrawerOpen }),
+  setInboxOpen: (inboxOpen) => set({ inboxOpen }),
   setOfficeSyncState: (nodeId, state) =>
     set((s) => ({ officeSyncMap: { ...s.officeSyncMap, [nodeId]: state } })),
-  markSyncedNow: () => set({ lastSyncedAt: new Date().toISOString(), syncError: null }),
+  markSyncedNow: () =>
+    set({
+      lastSyncedAt: new Date().toISOString(),
+      lastWriteConfirmedAt: new Date().toISOString(),
+      syncError: null,
+    }),
 }));
