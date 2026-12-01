@@ -122,10 +122,12 @@ export const App: React.FC = () => {
     void initAuth();
   }, [initAuth]);
 
-  // 离线或存在未同步本地修改时：每 15 秒定时尝试连接服务端并自动同步，同时监听网络恢复事件
+  const hasActionablePending = durableOps.some((o) => o.status === 'pending' || o.status === 'sending');
+
+  // 仅在离线或存在可自动重放的 pending 操作时每 15 秒尝试连接并同步；冲突/永久失败项不再反复轮询
   useEffect(() => {
-    if (!user) return;
-    if (!isOffline && pendingCount === 0) return;
+    if (!user || authExpired || needsServerUpgrade) return;
+    if (!isOffline && !hasActionablePending) return;
 
     const onOnline = () => {
       void tryReconnect(false);
@@ -144,7 +146,7 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', onVisible);
       window.clearInterval(timer);
     };
-  }, [user, isOffline, pendingCount, tryReconnect]);
+  }, [user, isOffline, hasActionablePending, authExpired, needsServerUpgrade, tryReconnect]);
 
   useEffect(() => {
     if (isSplitLayout && mobileDrawerOpen) {

@@ -3,12 +3,14 @@ import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  CloudDownload,
   CloudOff,
   CopyPlus,
   Download,
   ExternalLink,
   RefreshCw,
   Trash2,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -73,6 +75,8 @@ export const SyncCenterDrawer: React.FC = () => {
   const manualSync = useAppStore((s) => s.manualSync);
   const retryOperation = useAppStore((s) => s.retryOperation);
   const discardOperation = useAppStore((s) => s.discardOperation);
+  const resolveConflictUseLocal = useAppStore((s) => s.resolveConflictUseLocal);
+  const resolveConflictUseServer = useAppStore((s) => s.resolveConflictUseServer);
   const selectNode = useAppStore((s) => s.selectNode);
   const loadTree = useAppStore((s) => s.loadTree);
   const refreshLegacySnapshot = useAppStore((s) => s.refreshLegacySnapshot);
@@ -81,6 +85,7 @@ export const SyncCenterDrawer: React.FC = () => {
 
   const [busyOpId, setBusyOpId] = useState<string | null>(null);
   const [discardTarget, setDiscardTarget] = useState<DurableOperation | null>(null);
+  const [resolveTarget, setResolveTarget] = useState<{ op: DurableOperation; mode: 'local' | 'server' } | null>(null);
   const [clearLegacyConfirm, setClearLegacyConfirm] = useState(false);
 
   if (!open) return null;
@@ -297,6 +302,29 @@ export const SyncCenterDrawer: React.FC = () => {
                       </button>
                     )}
 
+                    {isConflict && op.type === 'update' && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={busy || isOffline}
+                          onClick={() => setResolveTarget({ op, mode: 'local' })}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40"
+                        >
+                          <UploadCloud className="w-3 h-3" />
+                          使用本地
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy || isOffline}
+                          onClick={() => setResolveTarget({ op, mode: 'server' })}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
+                        >
+                          <CloudDownload className="w-3 h-3" />
+                          使用服务端
+                        </button>
+                      </>
+                    )}
+
                     {(op.type === 'update' || op.type === 'create') && (
                       <>
                         <button
@@ -308,7 +336,7 @@ export const SyncCenterDrawer: React.FC = () => {
                           className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900"
                         >
                           <ExternalLink className="w-3 h-3" />
-                          {isConflict ? '查看服务端原件' : '打开草稿'}
+                          {isConflict ? '打开笔记' : '打开草稿'}
                         </button>
 
                         {(isConflict || op.status === 'failed') && (
@@ -316,7 +344,7 @@ export const SyncCenterDrawer: React.FC = () => {
                             type="button"
                             disabled={busy || isOffline}
                             onClick={() => void handleSaveConflictCopy(op)}
-                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40"
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-40"
                           >
                             <CopyPlus className="w-3 h-3" />
                             另存本地副本
@@ -403,6 +431,36 @@ export const SyncCenterDrawer: React.FC = () => {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={Boolean(resolveTarget)}
+        title={resolveTarget?.mode === 'local' ? '使用本地版本覆盖服务端' : '采用服务端最新版本'}
+        description={
+          resolveTarget?.mode === 'local'
+            ? `确定用「${resolveTarget.op.nodeTitle}」的本地修改覆盖云端吗？云端原有内容会自动保存在「版本历史」中，随时可找回。`
+            : `确定放弃「${resolveTarget?.op.nodeTitle ?? ''}」的本地冲突修改，并采用服务端最新版本吗？如需保留本地内容，请先点击「另存本地副本」或「导出草稿」。`
+        }
+        confirmText={resolveTarget?.mode === 'local' ? '确认使用本地' : '确认使用服务端'}
+        danger={resolveTarget?.mode === 'server'}
+        onConfirm={async () => {
+          if (!resolveTarget) return;
+          const { op, mode } = resolveTarget;
+          setResolveTarget(null);
+          setBusyOpId(op.opId);
+          try {
+            const ok =
+              mode === 'local'
+                ? await resolveConflictUseLocal(op.opId)
+                : await resolveConflictUseServer(op.opId);
+            if (ok) {
+              selectNode(op.nodeId, { recordRecent: false });
+            }
+          } finally {
+            setBusyOpId(null);
+          }
+        }}
+        onCancel={() => setResolveTarget(null)}
+      />
 
       <ConfirmDialog
         open={Boolean(discardTarget)}

@@ -274,6 +274,26 @@ export async function saveDraftAndEnqueueUpdate(
     return { draft, op: pendingCreate };
   }
 
+  // 若该节点已有冲突中的 update，原地更新其本地载荷与草稿代次，避免在冲突后堆积重复 pending 导致循环同步
+  const existingConflict = [...allOps]
+    .reverse()
+    .find((o) => o.type === 'update' && o.nodeId === input.nodeId && o.status === 'conflict');
+  if (existingConflict) {
+    existingConflict.nodeTitle = input.title;
+    existingConflict.payload = {
+      ...existingConflict.payload,
+      title: input.title,
+      contentHtml: input.contentHtml,
+      plainText: input.plainText,
+      saveVersion: input.saveVersion ?? existingConflict.payload.saveVersion ?? 'auto',
+    };
+    existingConflict.draftGen = nextGen;
+    existingConflict.updatedAt = Date.now();
+    opStore.put(existingConflict);
+    await txDone(tx);
+    return { draft, op: existingConflict };
+  }
+
   // 合并同节点最后一条尚未发出的 update（绝不改动 sending 态）
   const mergeable = [...allOps]
     .reverse()
@@ -377,6 +397,19 @@ export async function deleteDurableOperation(workspaceKey: string, opId: string)
   const db = await openSyncDb();
   const tx = db.transaction('operations', 'readwrite');
   tx.objectStore('operations').delete([workspaceKey, opId]);
+  await txDone(tx);
+}
+
+export async function clearNodeOperations(workspaceKey: string, nodeId: string): Promise<void> {
+  const db = await openSyncDb();
+  const tx = db.transaction('operations', 'readwrite');
+  const store = tx.objectStore('operations');
+  const all = (await reqToPromise(store.index('byWorkspace').getAll(workspaceKey))) as DurableOperation[];
+  for (const op of all) {
+    if (op.nodeId === nodeId) {
+      store.delete([workspaceKey, op.opId]);
+    }
+  }
   await txDone(tx);
 }
 

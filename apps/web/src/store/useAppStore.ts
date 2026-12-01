@@ -15,18 +15,21 @@ import { createTempNodeId, isTempNodeId } from '../lib/offlineCache';
 import {
   ackDurableOperation,
   buildWorkspaceKey,
+  clearNodeOperations,
   deleteDurableOperation,
   enqueueDurableOperation,
   getLastVerifiedWorkspaceKey,
   inspectLegacyLocalStorageOfflineData,
   listDurableOperations,
   listRecentOpens,
+  loadDraft,
   loadWorkspaceMeta,
   makeDurableOpId,
   pruneInvalidRecents,
   recordRecentOpen,
   resetSendingOpsOnStartup,
   saveDraftAndEnqueueUpdate,
+  saveDraftClean,
   saveWorkspaceMeta,
   setLastVerifiedWorkspaceKey,
   updateDurableOperation,
@@ -209,6 +212,7 @@ interface AppState {
   isOffline: boolean;
   durableOps: DurableOperation[];
   pendingCount: number;
+  nodeReloadSeq: Record<string, number>;
   lastSyncedAt: string | null;
   lastWriteConfirmedAt: string | null;
   syncError: string | null;
@@ -227,6 +231,8 @@ interface AppState {
   replayDurableQueue: (opts?: { forceRetryFailed?: boolean; silent?: boolean }) => Promise<{ synced: number; remaining: number }>;
   retryOperation: (opId: string) => Promise<void>;
   discardOperation: (opId: string) => Promise<void>;
+  resolveConflictUseLocal: (opId: string) => Promise<boolean>;
+  resolveConflictUseServer: (opId: string) => Promise<boolean>;
   manualSync: () => Promise<void>;
   tryReconnect: (silent?: boolean) => Promise<boolean>;
   markOffline: (tipText?: string) => void;
@@ -330,6 +336,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   isOffline: false,
   durableOps: [],
   pendingCount: 0,
+  nodeReloadSeq: {},
   lastSyncedAt: null,
   lastWriteConfirmedAt: null,
   syncError: null,
@@ -665,6 +672,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       replayInFlight = true;
       activeAbortController = new AbortController();
       let synced = 0;
+      const attemptedOpIds = new Set<string>();
 
       try {
         while (true) {
@@ -672,13 +680,24 @@ export const useAppStore = create<AppState>((set, get) => ({
           const allOps = await listDurableOperations(wk);
           const now = Date.now();
 
-          // 找出下一条可执行操作（同节点有序；不同节点前项永久失败时后节点可继续）
+          // 找出下一条可执行操作（同节点有序；单次运行内每条 op 至多尝试一次，防止死循环）
           const blockedNodes = new Set<string>();
           const failedTempIds = new Set<string>();
           let candidate: DurableOperation | null = null;
 
           for (const op of allOps) {
-            if (op.status === 'conflict' || op.status === 'failed') {
+            if (attemptedOpIds.has(op.opId)) {
+              blockedNodes.add(op.nodeId);
+              if (op.type === 'create') failedTempIds.add(op.nodeId);
+              continue;
+            }
+            // 冲突项绝不自动重放，必须由用户明确选择「使用本地 / 使用服务端 / 另存副本」
+            if (op.status === 'conflict') {
+              blockedNodes.add(op.nodeId);
+              if (op.type === 'create') failedTempIds.add(op.nodeId);
+              continue;
+            }
+            if (op.status === 'failed') {
               if (!opts?.forceRetryFailed) {
                 blockedNodes.add(op.nodeId);
                 if (op.type === 'create') failedTempIds.add(op.nodeId);
@@ -710,6 +729,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           }
 
           if (!candidate) break;
+          attemptedOpIds.add(candidate.opId);
 
           const sendingOp: DurableOperation = {
             ...candidate,
@@ -886,6 +906,109 @@ export const useAppStore = create<AppState>((set, get) => ({
     await deleteDurableOperation(wk, opId);
     await get().refreshDurableOps();
     await get().loadTree().catch(() => {});
+  },
+
+  resolveConflictUseLocal: async (opId) => {
+    const wk = get().workspaceKey;
+    if (!wk) return false;
+    const ops = await listDurableOperations(wk);
+    const op = ops.find((o) => o.opId === opId);
+    if (!op) return false;
+
+    try {
+      const draft = await loadDraft(wk, op.nodeId);
+      const title = (draft?.title || op.payload.title || op.nodeTitle || '未命名笔记').trim() || '未命名笔记';
+      const contentHtml = draft?.contentHtml ?? op.payload.contentHtml ?? '';
+      const plainText = draft?.plainText ?? op.payload.plainText ?? '';
+
+      // 先获取服务端最新 revision，确保覆盖提交前已知最新基线且触发历史快照备份
+      const detail = await api.getNode(op.nodeId);
+      const latestRev = detail.node.noteRevision ?? op.serverRevision ?? 0;
+
+      const res = await api.updateNode(
+        op.nodeId,
+        {
+          title,
+          contentHtml,
+          plainText,
+          saveVersion: 'manual',
+          baseRevision: latestRev,
+        },
+        { idempotencyKey: makeDurableOpId() }
+      );
+
+      const confirmedRev = res.noteRevision ?? res.node.noteRevision ?? latestRev + 1;
+      await clearNodeOperations(wk, op.nodeId);
+      await saveDraftClean(wk, op.nodeId, {
+        title,
+        contentHtml,
+        plainText,
+        baseRevision: confirmedRev,
+      });
+
+      const nowIso = new Date().toISOString();
+      set((st) => ({
+        lastWriteConfirmedAt: nowIso,
+        isOffline: false,
+        nodeReloadSeq: { ...st.nodeReloadSeq, [op.nodeId]: (st.nodeReloadSeq[op.nodeId] ?? 0) + 1 },
+      }));
+      const prevMeta = await loadWorkspaceMeta(wk).catch(() => null);
+      if (prevMeta) {
+        await saveWorkspaceMeta({ ...prevMeta, lastWriteConfirmedAt: Date.now() }).catch(() => {});
+      }
+      await get().refreshDurableOps();
+      await get().loadTree().catch(() => {});
+      get().showTip('已使用本地版本覆盖服务端（云端原版已自动保存在版本历史中）');
+      return true;
+    } catch (err) {
+      const apiErr = err as ApiError;
+      if (apiErr.status === 404 || apiErr.code === 'NODE_UNAVAILABLE') {
+        get().showTip('服务端原笔记已被删除，请使用「另存本地副本」保留本地内容', 'error');
+      } else {
+        get().showTip(err instanceof Error ? err.message : '使用本地覆盖失败', 'error');
+      }
+      return false;
+    }
+  },
+
+  resolveConflictUseServer: async (opId) => {
+    const wk = get().workspaceKey;
+    if (!wk) return false;
+    const ops = await listDurableOperations(wk);
+    const op = ops.find((o) => o.opId === opId);
+    if (!op) return false;
+
+    try {
+      const detail = await api.getNode(op.nodeId);
+      const serverTitle = detail.node.title || op.nodeTitle || '未命名笔记';
+      const serverHtml = detail.contentHtml || '';
+      const serverPlain = detail.plainText || '';
+      const serverRev = detail.node.noteRevision ?? 0;
+
+      await clearNodeOperations(wk, op.nodeId);
+      await saveDraftClean(wk, op.nodeId, {
+        title: serverTitle,
+        contentHtml: serverHtml,
+        plainText: serverPlain,
+        baseRevision: serverRev,
+      });
+
+      set((st) => ({
+        nodeReloadSeq: { ...st.nodeReloadSeq, [op.nodeId]: (st.nodeReloadSeq[op.nodeId] ?? 0) + 1 },
+      }));
+      await get().refreshDurableOps();
+      await get().loadTree().catch(() => {});
+      get().showTip('已采用服务端最新版本并清除本地冲突');
+      return true;
+    } catch (err) {
+      const apiErr = err as ApiError;
+      if (apiErr.status === 404 || apiErr.code === 'NODE_UNAVAILABLE') {
+        get().showTip('服务端原笔记已被删除，请先导出草稿或使用「另存本地副本」', 'error');
+      } else {
+        get().showTip(err instanceof Error ? err.message : '拉取服务端版本失败', 'error');
+      }
+      return false;
+    }
   },
 
   tryReconnect: async (silent = true) => {

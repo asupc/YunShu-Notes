@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Editor } from '@tiptap/react';
 import {
+  AlertTriangle,
   Bold,
   CheckSquare,
+  CloudDownload,
+  UploadCloud,
   Code,
   Download,
   Heading1,
@@ -79,6 +82,9 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   const replayDurableQueue = useAppStore((s) => s.replayDurableQueue);
   const registerEditorFlusher = useAppStore((s) => s.registerEditorFlusher);
   const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
+  const resolveConflictUseLocal = useAppStore((s) => s.resolveConflictUseLocal);
+  const resolveConflictUseServer = useAppStore((s) => s.resolveConflictUseServer);
+  const nodeReloadSeq = useAppStore((s) => s.nodeReloadSeq[node.id] ?? 0);
   const showTip = useAppStore((s) => s.showTip);
 
   const [title, setTitle] = useState(node.title);
@@ -89,6 +95,8 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   const [saveState, setSaveState] = useState<'synced' | 'saving_local' | 'saved_local' | 'local_error'>('synced');
   const baseRevisionRef = useRef<number | undefined>(node.noteRevision);
   const pendingLocalWriteRef = useRef<Promise<boolean> | null>(null);
+  const dirtyRef = useRef(false);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
   const [uploadingImg, setUploadingImg] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [externalSyncToken, setExternalSyncToken] = useState(0);
@@ -187,20 +195,28 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   // 只防抖发网请求，不等待网络防抖计时器才开始落盘：每次编辑立即写入 IndexedDB 草稿与待发操作
   const scheduleSave = useCallback(
     (nextBlocks: CanvasBlock[], immediate = false, saveVersion: 'auto' | 'manual' = 'auto') => {
+      dirtyRef.current = true;
       latestBlocksRef.current = nextBlocks;
-      void persistBlocks(node.id, nextBlocks, saveVersion, undefined, immediate);
+      const inConflict = useAppStore
+        .getState()
+        .durableOps.some((o) => o.nodeId === node.id && o.status === 'conflict');
+      void persistBlocks(node.id, nextBlocks, saveVersion, undefined, immediate && !inConflict);
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      if (!immediate) {
+      // 若当前笔记已处于版本冲突，仅持续落盘本地草稿，不自动重放触发 409 循环
+      if (!immediate && !inConflict) {
         saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
           void replayDurableQueue({ silent: true }).then(() => {
             const hasOpsForMe = useAppStore
               .getState()
               .durableOps.some((o) => o.nodeId === node.id);
-            if (!hasOpsForMe) setSaveState('synced');
+            if (!hasOpsForMe) {
+              dirtyRef.current = false;
+              setSaveState('synced');
+            }
           });
         }, 800);
       }
@@ -289,6 +305,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       latestBlocksRef.current = parsed;
       lastCommittedSnapshotRef.current = cloneBlocks(parsed);
       setActiveBlockId(parsed[0]?.id ?? null);
+      dirtyRef.current = false;
       setLoadedNodeId(node.id);
       setSaveState(loadedOffline || hasPendingOps ? 'saved_local' : 'synced');
       setToolbarTick((t) => t + 1);
@@ -305,12 +322,13 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         snapshotTimerRef.current = null;
       }
     };
-  }, [node.id]);
+  }, [node.id, nodeReloadSeq]);
 
   // 注册可等待的 flushCurrentEditor() 契约：切笔记、返回首页、手动同步前先确认本地事务提交
   useEffect(() => {
     registerEditorFlusher(async () => {
       if (loadedNodeId !== node.id) return true;
+      const hadTimer = saveTimerRef.current !== null;
       if (saveTimerRef.current) {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
@@ -319,13 +337,19 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         const ok = await pendingLocalWriteRef.current;
         if (!ok) return false;
       }
-      return persistBlocks(
+      // 无未落盘变更时直接返回，避免手动同步或切换笔记时制造冗余 update 触发冲突/循环同步
+      if (!dirtyRef.current && !hadTimer) {
+        return true;
+      }
+      const ok = await persistBlocks(
         node.id,
         latestBlocksRef.current,
         'manual',
         latestTitleRef.current.trim() || node.title,
         false
       );
+      if (ok) dirtyRef.current = false;
+      return ok;
     });
     return () => registerEditorFlusher(null);
   }, [loadedNodeId, node.id, node.title, persistBlocks, registerEditorFlusher]);
@@ -948,12 +972,70 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         </div>
       </div>
 
+      {/* 内联版本冲突解决横幅：直接提供「使用本地 / 使用服务端」选项 */}
+      {(() => {
+        const conflictOp = durableOps.find((o) => o.nodeId === node.id && o.status === 'conflict');
+        if (!conflictOp) return null;
+        return (
+          <div className="px-3 sm:px-5 py-2 border-b border-red-200 dark:border-red-900/70 bg-red-50/90 dark:bg-red-950/40 flex items-center justify-between gap-2 flex-wrap text-xs shrink-0">
+            <div className="flex items-center gap-2 text-red-800 dark:text-red-200 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+              <span>检测到版本冲突：云端已有更新版本，本地修改已保留。请选择处理方式：</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={resolvingConflict || isOffline}
+                onClick={async () => {
+                  setResolvingConflict(true);
+                  try {
+                    await resolveConflictUseLocal(conflictOp.opId);
+                  } finally {
+                    setResolvingConflict(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-50"
+              >
+                <UploadCloud className="w-3.5 h-3.5" />
+                使用本地
+              </button>
+              <button
+                type="button"
+                disabled={resolvingConflict || isOffline}
+                onClick={async () => {
+                  setResolvingConflict(true);
+                  try {
+                    await resolveConflictUseServer(conflictOp.opId);
+                  } finally {
+                    setResolvingConflict(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-medium disabled:opacity-50"
+              >
+                <CloudDownload className="w-3.5 h-3.5" />
+                使用服务端
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncDrawerOpen(true)}
+                className="px-2 py-1 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-100/70 dark:hover:bg-red-900/40"
+              >
+                更多选项
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* 固定在画布上方的笔记标题区 */}
       <div className="px-4 sm:px-6 lg:px-8 pt-4 pb-2.5 border-b border-slate-100 dark:border-neutral-900 shrink-0 bg-white dark:bg-black flex items-baseline justify-between gap-4">
         <input
           type="text"
           value={title}
-          onChange={(e) => setTitle(e.target.value)}
+          onChange={(e) => {
+            dirtyRef.current = true;
+            setTitle(e.target.value);
+          }}
           onBlur={handleTitleBlur}
           placeholder="输入笔记标题..."
           className="flex-1 min-w-0 text-2xl sm:text-3xl font-bold bg-transparent outline-none text-slate-900 dark:text-slate-100"
