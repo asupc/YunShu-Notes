@@ -12,7 +12,7 @@ interface NoteHistoryDrawerProps {
   baseRevision?: number;
   hasPendingDraft?: boolean;
   onClose: () => void;
-  onRestored: (payload: { title: string; contentHtml: string; restoredFromVersion: number }) => void;
+  onRestored: (payload: { title: string; contentHtml: string; restoredFromVersion: number; noteRevision?: number }) => void;
 }
 
 function parseServerDate(raw: string): Date {
@@ -161,6 +161,7 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
       title: res.node.title,
       contentHtml: res.contentHtml,
       restoredFromVersion: res.restoredFromVersion,
+      noteRevision: res.noteRevision ?? res.node.noteRevision,
     });
     onClose();
   };

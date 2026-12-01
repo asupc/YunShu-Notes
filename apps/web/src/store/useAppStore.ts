@@ -797,6 +797,31 @@ export const useAppStore = create<AppState>((set, get) => ({
             });
             synced += 1;
 
+            // 同步更新内存中节点的真实 ID 与最新 noteRevision，避免编辑器或后续重命名继续携带过期基线
+            const confirmedNodeId = mappedTo ?? realNodeId ?? sendingOp.nodeId;
+            if ((mappedFrom && mappedTo) || noteRevision !== undefined) {
+              const curNodes = get().nodes;
+              let nodesChanged = false;
+              const nextNodes = curNodes.map((n) => {
+                if (mappedFrom && mappedTo && n.id === mappedFrom) {
+                  nodesChanged = true;
+                  return {
+                    ...n,
+                    id: mappedTo,
+                    ...(noteRevision !== undefined ? { noteRevision } : {}),
+                  };
+                }
+                if (n.id === confirmedNodeId && noteRevision !== undefined && n.noteRevision !== noteRevision) {
+                  nodesChanged = true;
+                  return { ...n, noteRevision };
+                }
+                return n;
+              });
+              if (nodesChanged) {
+                set({ nodes: nextNodes, ...rebuildTrees(nextNodes) });
+              }
+            }
+
             // 若临时节点落地，同步迁移内存中的 activeNodeId 与本地最后选中项
             if (mappedFrom && mappedTo) {
               if (get().activeNodeId === mappedFrom) {

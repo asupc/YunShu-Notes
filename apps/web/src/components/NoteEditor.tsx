@@ -119,6 +119,15 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   latestBlocksRef.current = blocks;
   latestTitleRef.current = title;
 
+  // 节点在后台同步 ACK 推进 noteRevision 后，同步推进编辑器基线，避免下一次自动保存带上过期版本号触发 409 冲突
+  useEffect(() => {
+    if (node.noteRevision !== undefined) {
+      if (baseRevisionRef.current === undefined || node.noteRevision > baseRevisionRef.current) {
+        baseRevisionRef.current = node.noteRevision;
+      }
+    }
+  }, [node.noteRevision]);
+
 
 
   const pushCanvasSnapshot = useCallback((beforeState: CanvasBlock[], afterState: CanvasBlock[]) => {
@@ -718,6 +727,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     title: string;
     contentHtml: string;
     restoredFromVersion: number;
+    noteRevision?: number;
   }) => {
     const viewportW = canvasScrollRef.current?.clientWidth || 860;
     const defaultBlockW = Math.max(300, Math.min(820, viewportW - 64));
@@ -729,6 +739,20 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     lastCommittedSnapshotRef.current = cloneBlocks(parsed);
     setActiveBlockId(parsed[0]?.id ?? null);
     setExternalSyncToken((t) => t + 1);
+    dirtyRef.current = false;
+    if (payload.noteRevision !== undefined) {
+      baseRevisionRef.current = payload.noteRevision;
+    }
+    const wk = useAppStore.getState().workspaceKey;
+    if (wk) {
+      const { plainText } = serializeCanvasBlocks(parsed);
+      await saveDraftClean(wk, node.id, {
+        title: payload.title,
+        contentHtml: payload.contentHtml || '',
+        plainText,
+        baseRevision: payload.noteRevision ?? baseRevisionRef.current,
+      }).catch(() => {});
+    }
     setSaveState('synced');
     markSyncedNow();
     await loadTree();

@@ -239,6 +239,12 @@ export async function saveDraftAndEnqueueUpdate(
   const nextGen = (prevDraft?.draftGen ?? 0) + 1;
   const nowIso = new Date().toISOString();
 
+  // 绝不允许编辑器残留的旧 baseRevision 把 IndexedDB 中已 ACK 推进的版本号倒退回旧值
+  const resolvedBaseRevision =
+    prevDraft?.baseRevision !== undefined && input.baseRevision !== undefined
+      ? Math.max(prevDraft.baseRevision, input.baseRevision)
+      : (prevDraft?.baseRevision ?? input.baseRevision);
+
   const draft: DurableDraft = {
     workspaceKey,
     nodeId: input.nodeId,
@@ -247,7 +253,7 @@ export async function saveDraftAndEnqueueUpdate(
     plainText: input.plainText,
     draftGen: nextGen,
     ackedGen: prevDraft?.ackedGen ?? 0,
-    baseRevision: input.baseRevision ?? prevDraft?.baseRevision,
+    baseRevision: resolvedBaseRevision,
     updatedAt: nowIso,
   };
   draftStore.put(draft);
@@ -309,8 +315,11 @@ export async function saveDraftAndEnqueueUpdate(
       saveVersion: input.saveVersion ?? mergeable.payload.saveVersion ?? 'auto',
     };
     mergeable.draftGen = nextGen;
-    if (mergeable.baseRevision === undefined && draft.baseRevision !== undefined) {
-      mergeable.baseRevision = draft.baseRevision;
+    if (draft.baseRevision !== undefined) {
+      mergeable.baseRevision =
+        mergeable.baseRevision !== undefined
+          ? Math.max(mergeable.baseRevision, draft.baseRevision)
+          : draft.baseRevision;
     }
     mergeable.updatedAt = Date.now();
     opStore.put(mergeable);
