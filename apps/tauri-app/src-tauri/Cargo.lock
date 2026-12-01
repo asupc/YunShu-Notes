@@ -5432,7 +5432,7 @@ dependencies = [
 
 [[package]]
 name = "yunshu-desktop"
-version = "1.0.14"
+version = "1.0.20"
 dependencies = [
  "hex",
  "notify",
