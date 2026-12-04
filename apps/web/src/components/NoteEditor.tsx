@@ -39,6 +39,8 @@ interface Props {
 }
 
 const MAX_CANVAS_HISTORY = 100;
+// 自动同步节流窗口：每 30 秒最多自动重放一次，Ctrl+S 与离开笔记可立即同步
+const AUTO_SAVE_INTERVAL_MS = 30_000;
 
 function isBlockHtmlEmpty(html: string): boolean {
   if (!html) return true;
@@ -167,7 +169,8 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       const { contentHtml, plainText } = serializeCanvasBlocks(cleanedBlocks);
       const effectiveTitle = includeTitle || latestTitleRef.current.trim() || node.title;
 
-      setSaveState('saving_local');
+      // 自动保存不切换「正在保存到本机」状态，避免每次按键都让状态胶囊变色闪动
+      if (saveVersion === 'manual') setSaveState('saving_local');
       const writePromise = (async () => {
         try {
           await saveNoteDraft({
@@ -178,7 +181,8 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
             baseRevision: baseRevisionRef.current,
             saveVersion,
           });
-          setSaveState('saved_local');
+          // 自动保存保持原有状态：在线时稳定显示「已同步」，不闪烁
+          if (saveVersion === 'manual') setSaveState('saved_local');
           return true;
         } catch (err) {
           setSaveState('local_error');
@@ -192,7 +196,8 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
 
       if (triggerReplayNow) {
         const { remaining } = await replayDurableQueue({ silent: true });
-        if (remaining === 0) {
+        // 只有手动同步才显式落定「已同步」；自动保存交给节流回调统一收口
+        if (remaining === 0 && saveVersion === 'manual') {
           setSaveState('synced');
         }
       }
@@ -201,33 +206,29 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     [node.title, replayDurableQueue, saveNoteDraft, showTip]
   );
 
-  // 只防抖发网请求，不等待网络防抖计时器才开始落盘：每次编辑立即写入 IndexedDB 草稿与待发操作
+  // 只节流发网请求，不等待网络计时器才开始落盘：每次编辑立即写入 IndexedDB 草稿与待发操作
   const scheduleSave = useCallback(
-    (nextBlocks: CanvasBlock[], immediate = false, saveVersion: 'auto' | 'manual' = 'auto') => {
+    (nextBlocks: CanvasBlock[]) => {
       dirtyRef.current = true;
       latestBlocksRef.current = nextBlocks;
+      void persistBlocks(node.id, nextBlocks, 'auto');
+      // 节流：首次编辑开启 30 秒窗口，窗口内的编辑不再重置计时，到点统一重放最新内容
+      if (saveTimerRef.current) return;
+      // 若当前笔记已处于版本冲突，仅持续落盘本地草稿，不自动重放触发 409 循环
       const inConflict = useAppStore
         .getState()
         .durableOps.some((o) => o.nodeId === node.id && o.status === 'conflict');
-      void persistBlocks(node.id, nextBlocks, saveVersion, undefined, immediate && !inConflict);
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      // 若当前笔记已处于版本冲突，仅持续落盘本地草稿，不自动重放触发 409 循环
-      if (!immediate && !inConflict) {
+      if (!inConflict) {
         saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
           void replayDurableQueue({ silent: true }).then(() => {
             const hasOpsForMe = useAppStore
               .getState()
               .durableOps.some((o) => o.nodeId === node.id);
-            if (!hasOpsForMe) {
-              dirtyRef.current = false;
-              setSaveState('synced');
-            }
+            // 在线时状态胶囊本就显示「已同步」，这里不再重复置位，避免状态来回跳变
+            if (!hasOpsForMe) dirtyRef.current = false;
           });
-        }, 800);
+        }, AUTO_SAVE_INTERVAL_MS);
       }
     },
     [node.id, persistBlocks, replayDurableQueue]
@@ -363,6 +364,37 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     return () => registerEditorFlusher(null);
   }, [loadedNodeId, node.id, node.title, persistBlocks, registerEditorFlusher]);
 
+  // Ctrl+S：立即落盘本地草稿并立即重放网络同步，不等 30 秒节流窗口
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 's') return;
+      e.preventDefault();
+      if (loadedNodeId !== node.id) return;
+      void (async () => {
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        if (pendingLocalWriteRef.current) {
+          const ok = await pendingLocalWriteRef.current;
+          if (!ok) return;
+        }
+        if (!dirtyRef.current) return;
+        const ok = await persistBlocks(
+          node.id,
+          latestBlocksRef.current,
+          'manual',
+          latestTitleRef.current.trim() || node.title,
+          true
+        );
+        if (ok) dirtyRef.current = false;
+      })();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [loadedNodeId, node.id, node.title, persistBlocks]);
+
   const getActiveEditor = useCallback((): Editor | null => {
     if (activeBlockId) {
       const ed = editorsRef.current.get(activeBlockId);
@@ -384,7 +416,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       lastCommittedSnapshotRef.current = cloneBlocks(cloned);
       setActiveBlockId((cur) => (cloned.some((b) => b.id === cur) ? cur : cloned[0]?.id ?? null));
       setExternalSyncToken((t) => t + 1);
-      scheduleSave(cloned, false, 'auto');
+      scheduleSave(cloned);
       setToolbarTick((t) => t + 1);
     },
     [scheduleSave]
@@ -532,7 +564,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
           }, 350);
         }
 
-        scheduleSave(next, false, 'auto');
+        scheduleSave(next);
         return next;
       });
       setToolbarTick((t) => t + 1);
@@ -550,7 +582,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         const next = prev.map((b) => (b.id === blockId ? { ...b, ...patch } : b));
         if (commit) {
           pushCanvasSnapshot(lastCommittedSnapshotRef.current, next);
-          scheduleSave(next, true, 'auto');
+          scheduleSave(next);
           setToolbarTick((t) => t + 1);
         } else {
           latestBlocksRef.current = next;
@@ -570,7 +602,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         if (activeBlockId === blockId) {
           setActiveBlockId(next[0]?.id ?? null);
         }
-        scheduleSave(next, true, 'auto');
+        scheduleSave(next);
         setToolbarTick((t) => t + 1);
         showTip('已删除文本区域，按 Ctrl+Z 可撤销');
         return next;
@@ -603,7 +635,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         pushCanvasSnapshot(prev, next);
         // 仅当新建的文本框带初始内容（如拖入图片）时才立即同步；空白框等输入后再同步
         if (!isBlockHtmlEmpty(initialHtml)) {
-          scheduleSave(next, true, 'auto');
+          scheduleSave(next);
         }
         return next;
       });
@@ -648,7 +680,8 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   const handleTitleBlur = async () => {
     const trimmed = title.trim();
     if (!trimmed || trimmed === node.title) return;
-    await persistBlocks(node.id, latestBlocksRef.current, 'auto', trimmed, true);
+    // 只落盘本地草稿，网络重放统一交给 30 秒节流窗口，避免失焦就触发一次同步
+    await persistBlocks(node.id, latestBlocksRef.current, 'auto', trimmed);
   };
 
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
