@@ -9,10 +9,17 @@ import TableRow from '@tiptap/extension-table-row';
 import TableHeader from '@tiptap/extension-table-header';
 import TableCell from '@tiptap/extension-table-cell';
 import Link from '@tiptap/extension-link';
+import TextStyle from '@tiptap/extension-text-style';
+import Color from '@tiptap/extension-color';
+import FontFamily from '@tiptap/extension-font-family';
+import Highlight from '@tiptap/extension-highlight';
+import Underline from '@tiptap/extension-underline';
+import TextAlign from '@tiptap/extension-text-align';
 import { GripHorizontal, Trash2 } from 'lucide-react';
 import type { CanvasBlock } from '../lib/canvasFormat';
 import { slugifyHeading } from '../lib/markdown';
 import { FileAttachment } from './FileAttachmentExtension';
+import { FontSize } from './FontSizeExtension';
 import { MermaidCodeBlock } from './MermaidCodeBlockExtension';
 import { ResizableImage } from './ResizableImageExtension';
 
@@ -25,6 +32,7 @@ interface CanvasBlockEditorProps {
   externalSyncToken: number;
   onRegisterEditor: (blockId: string, editor: Editor | null) => void;
   onFocusBlock: (blockId: string, editor: Editor) => void;
+  onSelectionChange?: () => void;
   onContentChange: (blockId: string, html: string, deletedContent: boolean) => void;
   onGeometryChange: (
     blockId: string,
@@ -44,6 +52,7 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
   externalSyncToken,
   onRegisterEditor,
   onFocusBlock,
+  onSelectionChange,
   onContentChange,
   onGeometryChange,
   onDeleteBlock,
@@ -65,6 +74,13 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
           newGroupDelay: 250,
         },
       }),
+      TextStyle,
+      FontSize,
+      Color,
+      FontFamily,
+      Highlight.configure({ multicolor: true }),
+      Underline,
+      TextAlign.configure({ types: ['heading', 'paragraph'] }),
       MermaidCodeBlock,
       Link.configure({
         openOnClick: false,
@@ -133,6 +149,9 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
     },
     onFocus: ({ editor: ed }) => {
       onFocusBlock(block.id, ed);
+    },
+    onSelectionUpdate: () => {
+      onSelectionChange?.();
     },
     onUpdate: ({ editor: ed }) => {
       if (applyingExternalRef.current) return;

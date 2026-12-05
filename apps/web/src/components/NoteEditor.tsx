@@ -2,23 +2,36 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Editor } from '@tiptap/react';
 import {
   AlertTriangle,
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  Baseline,
   Bold,
   CheckSquare,
   CloudDownload,
-  UploadCloud,
   Code,
+  Code2,
   Download,
   Heading1,
   Heading2,
+  Heading3,
+  Highlighter,
   History,
   Image as ImageIcon,
   Italic,
   List,
+  ListOrdered,
+  Minus,
   Paperclip,
   PlusSquare,
+  Quote,
   Redo2,
+  RemoveFormatting,
+  Strikethrough,
   Table as TableIcon,
+  Underline as UnderlineIcon,
   Undo2,
+  UploadCloud,
 } from 'lucide-react';
 import type { NodeMeta } from '@yunshu/shared';
 import { api, isOfflineError } from '../lib/api';
@@ -40,6 +53,41 @@ interface Props {
 }
 
 const MAX_CANVAS_HISTORY = 100;
+
+const FONT_FAMILY_OPTIONS = [
+  { label: '默认字体', value: '' },
+  { label: '微软雅黑', value: "'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif" },
+  { label: '苹方 / 黑体', value: "'PingFang SC', 'Hiragino Sans GB', 'Heiti SC', sans-serif" },
+  { label: '宋体', value: "'SimSun', 'Songti SC', serif" },
+  { label: '楷体', value: "'KaiTi', 'Kaiti SC', serif" },
+  { label: '等宽代码', value: "'JetBrains Mono', Consolas, ui-monospace, monospace" },
+];
+
+const FONT_SIZE_OPTIONS = ['', '12px', '13px', '14px', '15px', '16px', '18px', '20px', '24px', '28px', '32px', '36px'];
+
+const TEXT_COLOR_PRESETS = [
+  { label: '炭黑', value: '#1e293b' },
+  { label: '银灰', value: '#64748b' },
+  { label: '红色', value: '#dc2626' },
+  { label: '橙色', value: '#ea580c' },
+  { label: '琥珀', value: '#d97706' },
+  { label: '翠绿', value: '#16a34a' },
+  { label: '青色', value: '#0891b2' },
+  { label: '蓝色', value: '#2563eb' },
+  { label: '紫色', value: '#7c3aed' },
+  { label: '玫红', value: '#db2777' },
+];
+
+const HIGHLIGHT_COLOR_PRESETS = [
+  { label: '柠檬黄', value: '#fef08a' },
+  { label: '暖橙', value: '#fed7aa' },
+  { label: '樱花粉', value: '#fbcfe8' },
+  { label: '薄荷绿', value: '#bbf7d0' },
+  { label: '天空蓝', value: '#bfdbfe' },
+  { label: '薰衣草', value: '#ddd6fe' },
+  { label: '浅青', value: '#a5f3fc' },
+  { label: '浅灰', value: '#e2e8f0' },
+];
 // 自动同步节流窗口：每 30 秒最多自动重放一次，Ctrl+S 与离开笔记可立即同步
 const AUTO_SAVE_INTERVAL_MS = 30_000;
 
@@ -104,6 +152,19 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   const [historyOpen, setHistoryOpen] = useState(false);
   const [externalSyncToken, setExternalSyncToken] = useState(0);
   const [, setToolbarTick] = useState(0);
+  const [colorMenuOpen, setColorMenuOpen] = useState<'text' | 'highlight' | null>(null);
+  const colorMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!colorMenuOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (colorMenuRef.current && !colorMenuRef.current.contains(e.target as Node)) {
+        setColorMenuOpen(null);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [colorMenuOpen]);
 
   const saveTimerRef = useRef<number | null>(null);
   const snapshotTimerRef = useRef<number | null>(null);
@@ -887,13 +948,13 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       />
 
       {/* 顶部格式工具栏（作用于当前激活的画布文本区域） */}
-      <div className="px-3 sm:px-5 py-2 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between gap-2 bg-white dark:bg-black shrink-0">
-        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+      <div className="px-3 sm:px-5 py-1.5 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between gap-2 bg-white dark:bg-black shrink-0 flex-wrap">
+        <div className="flex items-center gap-0.5 flex-wrap">
           <button
             type="button"
             disabled={!canUndo}
             onClick={() => handleUndo()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0 disabled:opacity-35"
+            className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0 disabled:opacity-35"
             title="撤销 (Ctrl+Z)"
           >
             <Undo2 className="w-4 h-4" />
@@ -902,7 +963,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
             type="button"
             disabled={!canRedo}
             onClick={() => handleRedo()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0 disabled:opacity-35 mr-1"
+            className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0 disabled:opacity-35 mr-1"
             title="重做 (Ctrl+Y / Ctrl+Shift+Z)"
           >
             <Redo2 className="w-4 h-4" />
@@ -911,97 +972,476 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
           <button
             type="button"
             onClick={handleToolbarAddBlock}
-            className="inline-flex items-center gap-1 px-2 py-1.5 sm:py-1 rounded bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-xs font-medium shrink-0 mr-1"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 text-xs font-medium shrink-0 mr-1"
             title="在画布上新增一个独立文本区域（也可直接双击空白处）"
           >
             <PlusSquare className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">文本框</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => getActiveEditor()?.chain().focus().toggleHeading({ level: 1 }).run()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="一级标题"
-          >
-            <Heading1 className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => getActiveEditor()?.chain().focus().toggleHeading({ level: 2 }).run()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="二级标题"
-          >
-            <Heading2 className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => getActiveEditor()?.chain().focus().toggleBold().run()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="加粗"
-          >
-            <Bold className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => getActiveEditor()?.chain().focus().toggleItalic().run()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="斜体"
-          >
-            <Italic className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => getActiveEditor()?.chain().focus().toggleBulletList().run()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="无序列表"
-          >
-            <List className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => getActiveEditor()?.chain().focus().toggleTaskList().run()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="待办清单"
-          >
-            <CheckSquare className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() => getActiveEditor()?.chain().focus().toggleCodeBlock().run()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="代码块"
-          >
-            <Code className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            disabled={uploadingImg}
-            onClick={() => imageInputRef.current?.click()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0 disabled:opacity-50"
-            title="插入图片（支持拖拽角标调整大小，也可直接粘贴或拖入）"
-          >
-            <ImageIcon className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            disabled={uploadingImg}
-            onClick={() => attachmentInputRef.current?.click()}
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0 disabled:opacity-50"
-            title="插入文件附件（也支持 Ctrl+V 直接粘贴文件或拖入画布）"
-          >
-            <Paperclip className="w-4 h-4" />
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              getActiveEditor()?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
-            }
-            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0"
-            title="插入表格 (3x3)"
-          >
-            <TableIcon className="w-4 h-4" />
-          </button>
+          {/* 字体与字号 */}
+          <div className="flex items-center gap-1 pl-1 mr-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+            <select
+              aria-label="字体"
+              value={String(activeEditor?.getAttributes('textStyle')?.fontFamily || '')}
+              onChange={(e) => {
+                const val = e.target.value;
+                const ed = getActiveEditor();
+                if (!ed) return;
+                if (val) ed.chain().focus().setFontFamily(val).run();
+                else ed.chain().focus().unsetFontFamily().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className="h-7 px-1.5 text-xs rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-700 dark:text-slate-200 outline-none focus:border-blue-500 max-w-[96px]"
+              title="选择字体"
+            >
+              {FONT_FAMILY_OPTIONS.map((opt) => (
+                <option key={opt.label} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+
+            <select
+              aria-label="字号"
+              value={String(activeEditor?.getAttributes('textStyle')?.fontSize || '')}
+              onChange={(e) => {
+                const val = e.target.value;
+                const ed = getActiveEditor();
+                if (!ed) return;
+                if (val) ed.chain().focus().setFontSize(val).run();
+                else ed.chain().focus().unsetFontSize().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className="h-7 px-1 text-xs rounded border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-700 dark:text-slate-200 outline-none focus:border-blue-500 w-[68px]"
+              title="选择字号大小"
+            >
+              {FONT_SIZE_OPTIONS.map((sz) => (
+                <option key={sz || 'default'} value={sz}>
+                  {sz || '字号'}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* 标题 */}
+          <div className="flex items-center gap-0.5 pl-1 mr-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleHeading({ level: 1 }).run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('heading', { level: 1 })
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="一级标题"
+            >
+              <Heading1 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleHeading({ level: 2 }).run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('heading', { level: 2 })
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="二级标题"
+            >
+              <Heading2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleHeading({ level: 3 }).run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('heading', { level: 3 })
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="三级标题"
+            >
+              <Heading3 className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* 文本样式：加粗、斜体、下划线、删除线、行内代码 */}
+          <div className="flex items-center gap-0.5 pl-1 mr-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleBold().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('bold')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="加粗 (Ctrl+B)"
+            >
+              <Bold className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleItalic().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('italic')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="斜体 (Ctrl+I)"
+            >
+              <Italic className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleUnderline().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('underline')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="下划线 (Ctrl+U)"
+            >
+              <UnderlineIcon className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleStrike().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('strike')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="删除线"
+            >
+              <Strikethrough className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleCode().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('code')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="行内代码"
+            >
+              <Code2 className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* 文字颜色 & 背景高亮 */}
+          <div ref={colorMenuRef} className="relative flex items-center gap-0.5 pl-1 mr-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+            <button
+              type="button"
+              onClick={() => setColorMenuOpen((m) => (m === 'text' ? null : 'text'))}
+              className={`p-1.5 rounded flex flex-col items-center justify-center ${
+                colorMenuOpen === 'text' ? 'bg-blue-100 dark:bg-blue-950' : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="文字颜色"
+            >
+              <Baseline
+                className="w-4 h-4"
+                style={{ color: String(activeEditor?.getAttributes('textStyle')?.color || '') || undefined }}
+              />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setColorMenuOpen((m) => (m === 'highlight' ? null : 'highlight'))}
+              className={`p-1.5 rounded ${
+                colorMenuOpen === 'highlight' || activeEditor?.isActive('highlight')
+                  ? 'bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="背景高亮（荧光笔）"
+            >
+              <Highlighter className="w-4 h-4" />
+            </button>
+
+            {colorMenuOpen === 'text' && (
+              <div className="absolute left-0 top-full mt-1 z-50 w-52 p-2.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-xl space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <span>文字颜色</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      getActiveEditor()?.chain().focus().unsetColor().run();
+                      setColorMenuOpen(null);
+                      setToolbarTick((t) => t + 1);
+                    }}
+                    className="text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    恢复默认
+                  </button>
+                </div>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {TEXT_COLOR_PRESETS.map((c) => (
+                    <button
+                      key={c.value}
+                      type="button"
+                      title={c.label}
+                      onClick={() => {
+                        getActiveEditor()?.chain().focus().setColor(c.value).run();
+                        setColorMenuOpen(null);
+                        setToolbarTick((t) => t + 1);
+                      }}
+                      className="w-7 h-7 rounded-md border border-slate-200 dark:border-neutral-700 hover:scale-110 transition-transform"
+                      style={{ backgroundColor: c.value }}
+                    />
+                  ))}
+                </div>
+                <label className="flex items-center justify-between pt-1.5 border-t border-slate-100 dark:border-neutral-800 text-[11px] text-slate-500 cursor-pointer">
+                  <span>自定义颜色</span>
+                  <input
+                    type="color"
+                    defaultValue={String(activeEditor?.getAttributes('textStyle')?.color || '#2563eb')}
+                    onChange={(e) => {
+                      getActiveEditor()?.chain().focus().setColor(e.target.value).run();
+                      setToolbarTick((t) => t + 1);
+                    }}
+                    className="w-6 h-5 p-0 border-0 bg-transparent cursor-pointer"
+                  />
+                </label>
+              </div>
+            )}
+
+            {colorMenuOpen === 'highlight' && (
+              <div className="absolute left-0 top-full mt-1 z-50 w-48 p-2.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-xl space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <span>背景高亮</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      getActiveEditor()?.chain().focus().unsetHighlight().run();
+                      setColorMenuOpen(null);
+                      setToolbarTick((t) => t + 1);
+                    }}
+                    className="text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    取消高亮
+                  </button>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {HIGHLIGHT_COLOR_PRESETS.map((c) => (
+                    <button
+                      key={c.value}
+                      type="button"
+                      title={c.label}
+                      onClick={() => {
+                        getActiveEditor()?.chain().focus().setHighlight({ color: c.value }).run();
+                        setColorMenuOpen(null);
+                        setToolbarTick((t) => t + 1);
+                      }}
+                      className="w-8 h-7 rounded-md border border-slate-200 dark:border-neutral-700 hover:scale-110 transition-transform"
+                      style={{ backgroundColor: c.value }}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 对齐方式 */}
+          <div className="flex items-center gap-0.5 pl-1 mr-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().setTextAlign('left').run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive({ textAlign: 'left' })
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="左对齐"
+            >
+              <AlignLeft className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().setTextAlign('center').run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive({ textAlign: 'center' })
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="居中对齐"
+            >
+              <AlignCenter className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().setTextAlign('right').run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive({ textAlign: 'right' })
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="右对齐"
+            >
+              <AlignRight className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* 列表、引用、代码块、分割线 */}
+          <div className="flex items-center gap-0.5 pl-1 mr-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleBulletList().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('bulletList')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="无序列表"
+            >
+              <List className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleOrderedList().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('orderedList')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="有序列表"
+            >
+              <ListOrdered className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleTaskList().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('taskList')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="待办清单"
+            >
+              <CheckSquare className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleBlockquote().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('blockquote')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="引用块"
+            >
+              <Quote className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().toggleCodeBlock().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className={`p-1.5 rounded ${
+                activeEditor?.isActive('codeBlock')
+                  ? 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-300'
+                  : 'hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title="代码块"
+            >
+              <Code className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => getActiveEditor()?.chain().focus().setHorizontalRule().run()}
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+              title="插入分割线"
+            >
+              <Minus className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* 媒体与表格 + 清除格式 */}
+          <div className="flex items-center gap-0.5 pl-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+            <button
+              type="button"
+              disabled={uploadingImg}
+              onClick={() => imageInputRef.current?.click()}
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-50"
+              title="插入图片（支持拖拽角标调整大小，也可直接粘贴或拖入）"
+            >
+              <ImageIcon className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              disabled={uploadingImg}
+              onClick={() => attachmentInputRef.current?.click()}
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-50"
+              title="插入文件附件（也支持 Ctrl+V 直接粘贴文件或拖入画布）"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                getActiveEditor()?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
+              }
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+              title="插入表格 (3x3)"
+            >
+              <TableIcon className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                getActiveEditor()?.chain().focus().unsetAllMarks().clearNodes().run();
+                setToolbarTick((t) => t + 1);
+              }}
+              className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-500"
+              title="清除选中文字格式"
+            >
+              <RemoveFormatting className="w-4 h-4" />
+            </button>
+          </div>
 
           {inTable && (
             <div className="flex items-center gap-1 ml-1 pl-2 border-l border-slate-200 dark:border-neutral-800 text-xs shrink-0">
@@ -1210,6 +1650,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
                 externalSyncToken={externalSyncToken}
                 onRegisterEditor={handleRegisterEditor}
                 onFocusBlock={handleFocusBlock}
+                onSelectionChange={() => setToolbarTick((t) => t + 1)}
                 onContentChange={handleContentChange}
                 onGeometryChange={handleGeometryChange}
                 onDeleteBlock={handleDeleteBlock}
