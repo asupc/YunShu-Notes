@@ -8,8 +8,11 @@ import Table from '@tiptap/extension-table';
 import TableRow from '@tiptap/extension-table-row';
 import TableHeader from '@tiptap/extension-table-header';
 import TableCell from '@tiptap/extension-table-cell';
+import Link from '@tiptap/extension-link';
 import { GripHorizontal, Trash2 } from 'lucide-react';
 import type { CanvasBlock } from '../lib/canvasFormat';
+import { slugifyHeading } from '../lib/markdown';
+import { MermaidCodeBlock } from './MermaidCodeBlockExtension';
 import { ResizableImage } from './ResizableImageExtension';
 
 interface CanvasBlockEditorProps {
@@ -53,9 +56,18 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
+        codeBlock: false,
         history: {
           depth: 200,
           newGroupDelay: 250,
+        },
+      }),
+      MermaidCodeBlock,
+      Link.configure({
+        openOnClick: false,
+        autolink: true,
+        HTMLAttributes: {
+          rel: 'noopener noreferrer nofollow',
         },
       }),
       TaskList,
@@ -293,6 +305,27 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
       <div
         className="flex-1 px-3 py-2 cursor-text"
         onClick={(e) => {
+          const anchor = (e.target as HTMLElement).closest('a');
+          if (anchor) {
+            const href = anchor.getAttribute('href') || '';
+            if (href.startsWith('#')) {
+              e.preventDefault();
+              e.stopPropagation();
+              const targetSlug = decodeURIComponent(href.slice(1)).toLowerCase();
+              const root = (e.currentTarget as HTMLElement).closest('.ProseMirror') || e.currentTarget;
+              const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+              const matched = headings.find((h) => slugifyHeading(h.textContent || '') === targetSlug);
+              if (matched) {
+                matched.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }
+              return;
+            }
+            if (/^https?:\/\//i.test(href) && (e.ctrlKey || e.metaKey || !editor?.isFocused)) {
+              e.preventDefault();
+              window.open(href, '_blank', 'noopener,noreferrer');
+              return;
+            }
+          }
           if (e.target === e.currentTarget) {
             editor?.commands.focus('end');
           }

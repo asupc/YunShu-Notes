@@ -258,7 +258,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     baseRevisionRef.current = node.noteRevision;
     void (async () => {
       const viewportW = canvasScrollRef.current?.clientWidth || 860;
-      const defaultBlockW = Math.max(300, Math.min(820, viewportW - 64));
+      const defaultBlockW = Math.max(320, Math.min(1120, viewportW - 64));
       const wk = useAppStore.getState().workspaceKey;
       const draft = wk ? await loadDraft(wk, node.id).catch(() => null) : null;
       const hasPendingOps = useAppStore.getState().durableOps.some((o) => o.nodeId === node.id);
@@ -763,7 +763,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     noteRevision?: number;
   }) => {
     const viewportW = canvasScrollRef.current?.clientWidth || 860;
-    const defaultBlockW = Math.max(300, Math.min(820, viewportW - 64));
+    const defaultBlockW = Math.max(320, Math.min(1120, viewportW - 64));
     const parsed = parseCanvasHtml(payload.contentHtml || '', defaultBlockW);
     pushCanvasSnapshot(latestBlocksRef.current, parsed);
     setTitle(payload.title);

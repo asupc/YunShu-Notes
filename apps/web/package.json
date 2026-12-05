@@ -9,7 +9,14 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@tiptap/extension-code-block": "^2.27.3",
+    "@tiptap/extension-image": "^2.9.1",
+    "@tiptap/extension-link": "^2.27.3",
     "@tiptap/extension-placeholder": "^2.9.1",
+    "@tiptap/extension-table": "^2.9.1",
+    "@tiptap/extension-table-cell": "^2.9.1",
+    "@tiptap/extension-table-header": "^2.9.1",
+    "@tiptap/extension-table-row": "^2.9.1",
     "@tiptap/extension-task-item": "^2.9.1",
     "@tiptap/extension-task-list": "^2.9.1",
     "@tiptap/pm": "^2.9.1",
@@ -17,14 +24,11 @@
     "@tiptap/starter-kit": "^2.9.1",
     "@yunshu/shared": "*",
     "lucide-react": "^0.454.0",
+    "marked": "^15.0.12",
+    "mermaid": "^11.17.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
-    "zustand": "^5.0.0",
-    "@tiptap/extension-table": "^2.9.1",
-    "@tiptap/extension-table-row": "^2.9.1",
-    "@tiptap/extension-table-header": "^2.9.1",
-    "@tiptap/extension-table-cell": "^2.9.1",
-    "@tiptap/extension-image": "^2.9.1"
+    "zustand": "^5.0.0"
   },
   "devDependencies": {
     "@types/react": "^18.3.12",

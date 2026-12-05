@@ -1,100 +1,215 @@
+import { Marked, type Tokens } from 'marked';
+
 /**
- * 轻量 Markdown ↔ HTML 转换器（支持标题、列表、代码块与 Markdown 管道表格）
+ * GFM Markdown ↔ HTML 双向转换器
+ * - 导入：使用 marked 完整支持 GFM 表格（含行内格式）、H1-H6、引用块、分割线、
+ *   有序/无序/嵌套/任务列表、行内加粗/斜体/删除线/代码/链接/图片、围栏代码块语言标识（含 mermaid）
+ * - 导出：将 Tiptap HTML 无损还原为标准 GFM Markdown（保留行内格式与 mermaid 块）
  */
+
 function escapeHtml(text: string): string {
-  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
-function isTableSeparator(line: string): boolean {
-  return /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+function sanitizeHref(href: string | null | undefined): string {
+  const raw = (href ?? '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('#') || raw.startsWith('/') || raw.startsWith('./') || raw.startsWith('../')) {
+    return raw;
+  }
+  if (/^(https?:|mailto:)/i.test(raw)) {
+    return raw;
+  }
+  return '';
 }
 
-function splitTableRow(line: string): string[] {
-  const trimmed = line.trim().replace(/^\|/, '').replace(/\|$/, '');
-  return trimmed.split('|').map((cell) => cell.trim());
+function sanitizeImageSrc(src: string | null | undefined): string {
+  const raw = (src ?? '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('/') || raw.startsWith('./') || raw.startsWith('../')) {
+    return raw;
+  }
+  if (/^(https?:|data:image\/(png|jpeg|jpg|gif|webp|bmp);base64,)/i.test(raw)) {
+    return raw;
+  }
+  return '';
 }
+
+/** 生成与 GitHub / 常见 Markdown 目录一致的标题锚点 slug */
+export function slugifyHeading(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[`*_~[\]()（）【】「」《》.,，。:：;；!！?？/\\|'"“”‘’&+]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+function createMarkdownParser(): Marked {
+  const instance = new Marked({
+    gfm: true,
+    breaks: false,
+  });
+
+  instance.use({
+    renderer: {
+      heading(this, token: Tokens.Heading) {
+        const level = Math.min(6, Math.max(1, token.depth));
+        const inner = this.parser.parseInline(token.tokens);
+        return `<h${level}>${inner}</h${level}>`;
+      },
+
+      code(this, token: Tokens.Code) {
+        const lang = (token.lang ?? '').trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+        const safeLang = lang.replace(/[^a-z0-9_+-]/g, '');
+        const classAttr = safeLang ? ` class="language-${safeLang}"` : '';
+        return `<pre><code${classAttr}>${escapeHtml(token.text)}</code></pre>`;
+      },
+
+      codespan(this, token: Tokens.Codespan) {
+        return `<code>${escapeHtml(token.text)}</code>`;
+      },
+
+      blockquote(this, token: Tokens.Blockquote) {
+        const body = this.parser.parse(token.tokens);
+        return `<blockquote>${body}</blockquote>`;
+      },
+
+      hr() {
+        return '<hr />';
+      },
+
+      list(this, token: Tokens.List) {
+        const isTaskList = token.items.some((item) => item.task);
+        if (isTaskList) {
+          const itemsHtml = token.items
+            .map((item) => {
+              const checked = item.checked ? 'true' : 'false';
+              const body = this.parser.parse(item.tokens);
+              const wrapped = /^\s*<(p|ul|ol|blockquote|pre|h[1-6]|table)/i.test(body) ? body : `<p>${body}</p>`;
+              return `<li data-type="taskItem" data-checked="${checked}"><label><input type="checkbox"${
+                item.checked ? ' checked="checked"' : ''
+              }><span></span></label><div>${wrapped}</div></li>`;
+            })
+            .join('');
+          return `<ul data-type="taskList">${itemsHtml}</ul>`;
+        }
+        const tag = token.ordered ? 'ol' : 'ul';
+        const startAttr = token.ordered && token.start && token.start !== 1 ? ` start="${token.start}"` : '';
+        const itemsHtml = token.items
+          .map((item) => {
+            const body = this.parser.parse(item.tokens);
+            const wrapped = /^\s*<(p|ul|ol|blockquote|pre|h[1-6]|table)/i.test(body) ? body : `<p>${body}</p>`;
+            return `<li>${wrapped}</li>`;
+          })
+          .join('');
+        return `<${tag}${startAttr}>${itemsHtml}</${tag}>`;
+      },
+
+      table(this, token: Tokens.Table) {
+        const headerCells = token.header
+          .map((cell) => {
+            const alignAttr = cell.align ? ` style="text-align:${cell.align}"` : '';
+            const inner = this.parser.parseInline(cell.tokens);
+            return `<th${alignAttr}><p>${inner}</p></th>`;
+          })
+          .join('');
+        const bodyRows = token.rows
+          .map((row) => {
+            const cells = row
+              .map((cell, idx) => {
+                const align = token.align[idx];
+                const alignAttr = align ? ` style="text-align:${align}"` : '';
+                const inner = this.parser.parseInline(cell.tokens);
+                return `<td${alignAttr}><p>${inner}</p></td>`;
+              })
+              .join('');
+            return `<tr>${cells}</tr>`;
+          })
+          .join('');
+        return `<table><tbody><tr>${headerCells}</tr>${bodyRows}</tbody></table>`;
+      },
+
+      link(this, token: Tokens.Link) {
+        const safe = sanitizeHref(token.href);
+        const inner = this.parser.parseInline(token.tokens);
+        if (!safe) return inner;
+        const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : '';
+        return `<a href="${escapeHtml(safe)}"${titleAttr}>${inner}</a>`;
+      },
+
+      image(this, token: Tokens.Image) {
+        const safe = sanitizeImageSrc(token.href);
+        if (!safe) return escapeHtml(token.text || '');
+        const alt = escapeHtml(token.text || '');
+        const titleAttr = token.title ? ` title="${escapeHtml(token.title)}"` : '';
+        return `<img src="${escapeHtml(safe)}" alt="${alt}"${titleAttr} />`;
+      },
+
+      html(this, token: Tokens.HTML | Tokens.Tag) {
+        const trimmed = token.text.trim();
+        if (/^<br\s*\/?>$/i.test(trimmed)) return '<br />';
+        // 其余原始 HTML 一律转义，防止注入不安全脚本或破坏 Tiptap 节点结构
+        return `<p>${escapeHtml(trimmed)}</p>`;
+      },
+    },
+  });
+
+  return instance;
+}
+
+const markdownParser = createMarkdownParser();
 
 export function markdownToHtml(md: string): string {
-  const lines = md.replace(/\r\n/g, '\n').split('\n');
-  const out: string[] = [];
-  let i = 0;
+  const normalized = md.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const rendered = markdownParser.parse(normalized);
+  return typeof rendered === 'string' ? rendered : '';
+}
 
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // 代码块 ```
-    if (line.trim().startsWith('```')) {
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !lines[i].trim().startsWith('```')) {
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      out.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
-      i += 1;
-      continue;
-    }
-
-    // Markdown 表格：表头行 + 分隔行
-    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      const headers = splitTableRow(line);
-      i += 2;
-      const bodyRows: string[][] = [];
-      while (i < lines.length && lines[i].includes('|') && lines[i].trim() !== '') {
-        bodyRows.push(splitTableRow(lines[i]));
-        i += 1;
-      }
-      const thead = `<tr>${headers.map((h) => `<th><p>${escapeHtml(h)}</p></th>`).join('')}</tr>`;
-      const tbody = bodyRows
-        .map(
-          (row) =>
-            `<tr>${headers
-              .map((_, idx) => `<td><p>${escapeHtml(row[idx] ?? '')}</p></td>`)
-              .join('')}</tr>`
-        )
-        .join('');
-      out.push(`<table><tbody>${thead}${tbody}</tbody></table>`);
-      continue;
-    }
-
-    // 标题
-    const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
-    if (hMatch) {
-      const level = hMatch[1].length;
-      out.push(`<h${level}>${escapeHtml(hMatch[2])}</h${level}>`);
-      i += 1;
-      continue;
-    }
-
-    // 无序列表
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        items.push(`<li><p>${escapeHtml(lines[i].replace(/^\s*[-*]\s+/, ''))}</p></li>`);
-        i += 1;
-      }
-      out.push(`<ul>${items.join('')}</ul>`);
-      continue;
-    }
-
-    // 图片 ![alt](url)
-    const imgMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
-    if (imgMatch) {
-      out.push(`<img src="${escapeHtml(imgMatch[2])}" alt="${escapeHtml(imgMatch[1])}" />`);
-      i += 1;
-      continue;
-    }
-
-    if (line.trim() === '') {
-      i += 1;
-      continue;
-    }
-
-    out.push(`<p>${escapeHtml(line)}</p>`);
-    i += 1;
+function serializeInline(node: ChildNode): string {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.textContent ?? '';
   }
+  if (node.nodeType !== Node.ELEMENT_NODE) return '';
+  const el = node as HTMLElement;
+  const tag = el.tagName.toLowerCase();
+  const children = Array.from(el.childNodes).map(serializeInline).join('');
 
-  return out.join('');
+  switch (tag) {
+    case 'strong':
+    case 'b':
+      return children.trim() ? `**${children}**` : '';
+    case 'em':
+    case 'i':
+      return children.trim() ? `*${children}*` : '';
+    case 's':
+    case 'del':
+    case 'strike':
+      return children.trim() ? `~~${children}~~` : '';
+    case 'code': {
+      const content = el.textContent ?? '';
+      return content.includes('`') ? `\`\` ${content} \`\`` : `\`${content}\``;
+    }
+    case 'a': {
+      const href = el.getAttribute('href') ?? '';
+      return href ? `[${children || href}](${href})` : children;
+    }
+    case 'img': {
+      const src = el.getAttribute('src') ?? '';
+      const alt = el.getAttribute('alt') ?? '图片';
+      return src ? `![${alt}](${src})` : '';
+    }
+    case 'br':
+      return '  \n';
+    default:
+      return children;
+  }
 }
 
 export function htmlToMarkdown(html: string): string {
@@ -102,44 +217,103 @@ export function htmlToMarkdown(html: string): string {
   const doc = parser.parseFromString(html, 'text/html');
   const lines: string[] = [];
 
+  const walkList = (listEl: HTMLElement, depth: number) => {
+    const isOrdered = listEl.tagName.toLowerCase() === 'ol';
+    const indent = '  '.repeat(depth);
+    let idx = Number.parseInt(listEl.getAttribute('start') || '1', 10);
+    if (!Number.isFinite(idx)) idx = 1;
+
+    Array.from(listEl.children).forEach((child) => {
+      if (child.tagName.toLowerCase() !== 'li') return;
+      const li = child as HTMLElement;
+      const checked = li.getAttribute('data-checked');
+      const prefix =
+        checked === 'true'
+          ? `${indent}- [x] `
+          : checked === 'false'
+          ? `${indent}- [ ] `
+          : isOrdered
+          ? `${indent}${idx}. `
+          : `${indent}- `;
+      idx += 1;
+
+      const subLists: HTMLElement[] = [];
+      const textParts: string[] = [];
+
+      const collect = (container: HTMLElement) => {
+        Array.from(container.childNodes).forEach((c) => {
+          if (c.nodeType === Node.ELEMENT_NODE) {
+            const cEl = c as HTMLElement;
+            const cTag = cEl.tagName.toLowerCase();
+            if (cTag === 'ul' || cTag === 'ol') {
+              subLists.push(cEl);
+              return;
+            }
+            if (cTag === 'label' && li.getAttribute('data-type') === 'taskItem') {
+              return;
+            }
+            if (cTag === 'div' && li.getAttribute('data-type') === 'taskItem') {
+              collect(cEl);
+              return;
+            }
+            if (cTag === 'p') {
+              const t = serializeInline(cEl).trim();
+              if (t) textParts.push(t);
+              return;
+            }
+          }
+          const t = serializeInline(c).trim();
+          if (t) textParts.push(t);
+        });
+      };
+
+      collect(li);
+      lines.push(`${prefix}${textParts.join(' ')}`);
+      subLists.forEach((sub) => walkList(sub, depth + 1));
+    });
+  };
+
   const walk = (node: ChildNode) => {
     if (node.nodeType === Node.TEXT_NODE) {
       const t = node.textContent?.trim();
-      if (t) lines.push(t);
+      if (t) lines.push(t, '');
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     const el = node as HTMLElement;
     const tag = el.tagName.toLowerCase();
 
-    if (tag === 'h1') {
-      lines.push(`# ${el.textContent?.trim() ?? ''}`, '');
-    } else if (tag === 'h2') {
-      lines.push(`## ${el.textContent?.trim() ?? ''}`, '');
-    } else if (tag === 'h3') {
-      lines.push(`### ${el.textContent?.trim() ?? ''}`, '');
+    if (/^h[1-6]$/.test(tag)) {
+      const level = Number(tag.slice(1));
+      lines.push(`${'#'.repeat(level)} ${serializeInline(el).trim()}`, '');
+    } else if (tag === 'hr') {
+      lines.push('---', '');
+    } else if (tag === 'blockquote') {
+      const innerMd = htmlToMarkdown(el.innerHTML);
+      const quoted = innerMd
+        .split('\n')
+        .map((l) => (l ? `> ${l}` : '>'))
+        .join('\n');
+      lines.push(quoted, '');
     } else if (tag === 'pre') {
-      lines.push('```', el.textContent ?? '', '```', '');
-    } else if (tag === 'ul') {
-      el.querySelectorAll(':scope > li').forEach((li) => {
-        const checked = li.getAttribute('data-checked');
-        if (checked === 'true') lines.push(`- [x] ${li.textContent?.trim() ?? ''}`);
-        else if (checked === 'false') lines.push(`- [ ] ${li.textContent?.trim() ?? ''}`);
-        else lines.push(`- ${li.textContent?.trim() ?? ''}`);
-      });
-      lines.push('');
-    } else if (tag === 'ol') {
-      el.querySelectorAll(':scope > li').forEach((li, idx) => {
-        lines.push(`${idx + 1}. ${li.textContent?.trim() ?? ''}`);
-      });
+      const codeEl = el.querySelector('code');
+      const className = codeEl?.getAttribute('class') ?? '';
+      const langMatch = className.match(/language-([a-z0-9_+-]+)/i);
+      const lang = langMatch ? langMatch[1] : '';
+      const rawCode = (codeEl?.textContent ?? el.textContent ?? '').replace(/\n$/, '');
+      lines.push(`\`\`\`${lang}`, rawCode, '```', '');
+    } else if (tag === 'ul' || tag === 'ol') {
+      walkList(el, 0);
       lines.push('');
     } else if (tag === 'table') {
       const rows = Array.from(el.querySelectorAll('tr'));
       if (rows.length > 0) {
         rows.forEach((tr, rowIdx) => {
-          const cells = Array.from(tr.querySelectorAll('th, td')).map((c) =>
-            (c.textContent ?? '').replace(/\s+/g, ' ').replace(/\|/g, '\\|').trim()
-          );
+          const cells = Array.from(tr.querySelectorAll('th, td')).map((c) => {
+            const p = c.querySelector('p');
+            const raw = serializeInline(p ?? c);
+            return raw.replace(/\s*\n\s*/g, '<br>').replace(/\|/g, '\\|').trim();
+          });
           lines.push(`| ${cells.join(' | ')} |`);
           if (rowIdx === 0) {
             lines.push(`| ${cells.map(() => '---').join(' | ')} |`);
@@ -152,7 +326,7 @@ export function htmlToMarkdown(html: string): string {
       const alt = el.getAttribute('alt') ?? '图片';
       if (src) lines.push(`![${alt}](${src})`, '');
     } else if (tag === 'p') {
-      const t = el.textContent?.trim() ?? '';
+      const t = serializeInline(el).trim();
       if (t) lines.push(t, '');
     } else {
       Array.from(el.childNodes).forEach(walk);

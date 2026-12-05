@@ -91,15 +91,92 @@ body,
   line-height: 1.75;
   font-size: 15px;
 }
+.ProseMirror p {
+  margin: 0.45rem 0;
+}
 .ProseMirror h1 {
   font-size: 1.75rem;
   font-weight: 700;
-  margin: 1.2rem 0 0.6rem;
+  line-height: 1.35;
+  margin: 1.35rem 0 0.65rem;
+  padding-bottom: 0.3rem;
+  border-bottom: 1px solid var(--border-subtle);
 }
 .ProseMirror h2 {
-  font-size: 1.35rem;
+  font-size: 1.38rem;
   font-weight: 700;
-  margin: 1rem 0 0.5rem;
+  line-height: 1.4;
+  margin: 1.25rem 0 0.55rem;
+  padding-bottom: 0.25rem;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.ProseMirror h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 1.05rem 0 0.45rem;
+}
+.ProseMirror h4 {
+  font-size: 1.02rem;
+  font-weight: 600;
+  line-height: 1.5;
+  margin: 0.9rem 0 0.35rem;
+}
+.ProseMirror h5,
+.ProseMirror h6 {
+  font-size: 0.94rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 0.75rem 0 0.3rem;
+}
+.ProseMirror blockquote {
+  margin: 0.85rem 0;
+  padding: 0.55rem 0.95rem;
+  border-left: 3px solid #3b82f6;
+  background-color: rgba(59, 130, 246, 0.06);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-secondary);
+}
+[data-theme='dark'] .ProseMirror blockquote {
+  background-color: rgba(59, 130, 246, 0.1);
+}
+.ProseMirror blockquote p {
+  margin: 0.25rem 0;
+}
+.ProseMirror hr {
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  margin: 1.25rem 0;
+}
+.ProseMirror :not(pre) > code {
+  font-family: 'JetBrains Mono', Consolas, ui-monospace, monospace;
+  font-size: 0.86em;
+  padding: 0.12rem 0.38rem;
+  border-radius: 4px;
+  background-color: rgba(148, 163, 184, 0.18);
+  color: #be123c;
+  word-break: break-word;
+}
+[data-theme='dark'] .ProseMirror :not(pre) > code {
+  background-color: rgba(255, 255, 255, 0.1);
+  color: #7dd3fc;
+}
+.ProseMirror a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+[data-theme='dark'] .ProseMirror a {
+  color: #60a5fa;
+}
+.ProseMirror strong {
+  font-weight: 700;
+}
+.ProseMirror del,
+.ProseMirror s {
+  text-decoration: line-through;
+  color: var(--text-muted);
 }
 .ProseMirror ul {
   list-style: disc;
@@ -152,20 +229,41 @@ body,
 }
 
 /* Markdown 表格编辑与展示样式 */
+.ProseMirror .tableWrapper {
+  overflow-x: auto;
+  margin: 1rem 0;
+}
 .ProseMirror table {
   border-collapse: collapse;
   width: 100%;
-  margin: 1rem 0;
-  table-layout: fixed;
-  overflow: hidden;
+  margin: 0;
+  table-layout: auto;
+  font-size: 13.5px;
+  line-height: 1.6;
 }
 .ProseMirror td,
 .ProseMirror th {
   border: 1px solid var(--border-subtle);
-  padding: 0.5rem 0.75rem;
+  padding: 0.5rem 0.7rem;
   vertical-align: top;
-  min-width: 80px;
+  min-width: 72px;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   position: relative;
+}
+.ProseMirror td p,
+.ProseMirror th p {
+  margin: 0;
+}
+.ProseMirror tbody tr:nth-child(even) td {
+  background-color: rgba(148, 163, 184, 0.05);
+}
+[data-theme='dark'] .ProseMirror tbody tr:nth-child(even) td {
+  background-color: rgba(255, 255, 255, 0.025);
+}
+.mermaid-svg-host svg {
+  max-width: 100%;
+  height: auto;
 }
 .ProseMirror th {
   font-weight: 600;
