@@ -12,6 +12,7 @@ import Link from '@tiptap/extension-link';
 import { GripHorizontal, Trash2 } from 'lucide-react';
 import type { CanvasBlock } from '../lib/canvasFormat';
 import { slugifyHeading } from '../lib/markdown';
+import { FileAttachment } from './FileAttachmentExtension';
 import { MermaidCodeBlock } from './MermaidCodeBlockExtension';
 import { ResizableImage } from './ResizableImageExtension';
 
@@ -32,6 +33,7 @@ interface CanvasBlockEditorProps {
   ) => void;
   onDeleteBlock: (blockId: string) => void;
   onUploadImage: (file: File, targetEditor: Editor) => Promise<void>;
+  onUploadAttachment: (file: File, targetEditor: Editor) => Promise<void>;
 }
 
 export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
@@ -46,6 +48,7 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
   onGeometryChange,
   onDeleteBlock,
   onUploadImage,
+  onUploadAttachment,
 }) => {
   const [dragging, setDragging] = useState(false);
   const [resizing, setResizing] = useState(false);
@@ -77,36 +80,53 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
       TableHeader,
       TableCell,
       ResizableImage.configure({ inline: false, allowBase64: true }),
+      FileAttachment,
       Placeholder.configure({
-        placeholder: '输入内容，支持 Markdown、表格、Ctrl+V 粘贴图片（双击空白处可新建文本框）...',
+        placeholder: '输入内容，支持 Markdown、表格、Ctrl+V 粘贴图片或文件附件（双击空白处可新建文本框）...',
       }),
     ],
     content: block.html || '',
     editorProps: {
       handlePaste: (_view, event) => {
-        const items = event.clipboardData?.items;
-        if (!items || !editor) return false;
-        for (const item of Array.from(items)) {
-          if (item.type.startsWith('image/')) {
-            const file = item.getAsFile();
-            if (file) {
-              event.preventDefault();
-              void onUploadImage(file, editor);
-              return true;
+        if (!editor) return false;
+        const dt = event.clipboardData;
+        if (!dt) return false;
+
+        // 优先从 clipboardData.files 收集粘贴的文件（含 Windows 资源管理器 Ctrl+C/V 复制的任意文件）
+        const files: File[] = [];
+        if (dt.files && dt.files.length > 0) {
+          for (const f of Array.from(dt.files)) files.push(f);
+        } else if (dt.items) {
+          for (const item of Array.from(dt.items)) {
+            if (item.kind === 'file') {
+              const f = item.getAsFile();
+              if (f) files.push(f);
             }
           }
         }
-        return false;
+        if (files.length === 0) return false;
+
+        event.preventDefault();
+        for (const file of files) {
+          if (file.type.startsWith('image/')) {
+            void onUploadImage(file, editor);
+          } else {
+            void onUploadAttachment(file, editor);
+          }
+        }
+        return true;
       },
       handleDrop: (_view, event) => {
         const files = event.dataTransfer?.files;
         if (!files || files.length === 0 || !editor) return false;
-        const images = Array.from(files).filter((f) => f.type.startsWith('image/'));
-        if (images.length === 0) return false;
         event.preventDefault();
         event.stopPropagation();
-        for (const imgFile of images) {
-          void onUploadImage(imgFile, editor);
+        for (const file of Array.from(files)) {
+          if (file.type.startsWith('image/')) {
+            void onUploadImage(file, editor);
+          } else {
+            void onUploadAttachment(file, editor);
+          }
         }
         return true;
       },

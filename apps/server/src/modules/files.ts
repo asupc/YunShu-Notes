@@ -117,6 +117,75 @@ export async function registerFileRoutes(app: FastifyInstance): Promise<void> {
     }
   });
 
+  // 0.6 笔记内嵌通用文件附件永久存储与下载端点（SHA-256 去重，最大 100 MB）
+  app.post('/api/v1/assets/file', async (req, reply) => {
+    const auth = await requireAuth(req, reply);
+    if (!auth) return;
+
+    const query = req.query as { fileName?: string };
+    const rawName = (query.fileName || String(req.headers['x-file-name'] ?? '')).trim();
+    let decodedName = 'attachment.bin';
+    if (rawName) {
+      try {
+        decodedName = decodeURIComponent(rawName);
+      } catch {
+        decodedName = rawName;
+      }
+    }
+    const baseName = decodedName.split(/[\\/]/).pop() || 'attachment.bin';
+    const safeName = baseName.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5 ()\[\]]/g, '_').slice(0, 180) || 'attachment.bin';
+    const contentType = String(req.headers['content-type'] ?? 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream';
+
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.from(String(req.body ?? ''));
+    if (buf.length === 0) return reply.code(400).send({ error: '附件内容为空' });
+    if (buf.length > 100 * 1024 * 1024) return reply.code(413).send({ error: '单个笔记附件不能超过 100 MB' });
+
+    const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    await writeStorageFile(`assets/files/${sha256}/${safeName}`, buf);
+
+    return {
+      ok: true,
+      sha256,
+      fileName: safeName,
+      size: buf.length,
+      mimeType: contentType,
+      url: `${requestBase(req)}/api/v1/assets/file/${sha256}/${encodeURIComponent(safeName)}`,
+    };
+  });
+
+  app.get('/api/v1/assets/file/:sha256/:fileName', async (req, reply) => {
+    const { sha256, fileName } = req.params as { sha256: string; fileName: string };
+    const { inline } = req.query as { inline?: string };
+    if (!/^[a-f0-9]{64}$/.test(sha256)) {
+      return reply.code(400).send({ error: '非法附件哈希' });
+    }
+    if (!fileName || fileName.includes('..') || fileName.includes('/') || fileName.includes('\\')) {
+      return reply.code(400).send({ error: '非法附件文件名' });
+    }
+    try {
+      const buf = await readStorageFile(`assets/files/${sha256}/${fileName}`);
+      const lower = fileName.toLowerCase();
+      let mime = 'application/octet-stream';
+      if (lower.endsWith('.pdf')) mime = 'application/pdf';
+      else if (lower.endsWith('.txt') || lower.endsWith('.md') || lower.endsWith('.log')) mime = 'text/plain; charset=utf-8';
+      else if (lower.endsWith('.json')) mime = 'application/json; charset=utf-8';
+      else if (lower.endsWith('.png')) mime = 'image/png';
+      else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) mime = 'image/jpeg';
+      else if (lower.endsWith('.webp')) mime = 'image/webp';
+      else if (lower.endsWith('.docx')) mime = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      else if (lower.endsWith('.xlsx')) mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      else if (lower.endsWith('.zip')) mime = 'application/zip';
+
+      const disp = inline === '1' ? 'inline' : 'attachment';
+      reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+      reply.header('Content-Disposition', `${disp}; filename*=UTF-8''${encodeURIComponent(fileName)}`);
+      reply.type(mime);
+      return reply.send(buf);
+    } catch {
+      return reply.code(404).send({ error: '附件不存在' });
+    }
+  });
+
   // 1. 申请上传链接（支持 SHA-256 秒传去重）
   const presignSchema = z.object({
     nodeId: z.string().uuid(),

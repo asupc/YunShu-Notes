@@ -379,3 +379,39 @@ test('C1: 收件箱入库幂等、64 KiB 限制、HTML 转义、游标分页与�
   assert.equal(archiveAfterDelete.json().archivedNodeId, archivedJson.archivedNodeId);
   assert.equal(archiveAfterDelete.json().nodeAvailable, false);
 });
+
+test('笔记附件上传（SHA-256 去重）与安全下载', async () => {
+  const sampleBuf = Buffer.from('Hello YunShu Attachment 附件内容', 'utf8');
+  const uploadRes = await app.inject({
+    method: 'POST',
+    url: `/api/v1/assets/file?fileName=${encodeURIComponent('设计方案 v1.txt')}`,
+    headers: authHeaders({ 'content-type': 'text/plain' }),
+    payload: sampleBuf,
+  });
+  assert.equal(uploadRes.statusCode, 200, uploadRes.body);
+  const upJson = uploadRes.json() as {
+    ok: boolean;
+    sha256: string;
+    fileName: string;
+    size: number;
+    url: string;
+  };
+  assert.equal(upJson.ok, true);
+  assert.equal(upJson.size, sampleBuf.length);
+  assert.equal(upJson.fileName, '设计方案 v1.txt');
+  assert.ok(upJson.url.includes(`/api/v1/assets/file/${upJson.sha256}/`));
+
+  const dlRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/assets/file/${upJson.sha256}/${encodeURIComponent(upJson.fileName)}`,
+  });
+  assert.equal(dlRes.statusCode, 200);
+  assert.equal(dlRes.body, 'Hello YunShu Attachment 附件内容');
+  assert.ok(String(dlRes.headers['content-disposition']).includes('attachment;'));
+
+  const badRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/assets/file/invalidhash/test.txt`,
+  });
+  assert.equal(badRes.statusCode, 400);
+});

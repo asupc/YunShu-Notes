@@ -15,6 +15,7 @@ import {
   List,
   ListTree,
   Network,
+  Paperclip,
   Table as TableIcon,
   UploadCloud,
   X,
@@ -26,6 +27,7 @@ import { renderMermaidSvg } from '../lib/mermaidRender';
 import { isTempNodeId } from '../lib/offlineCache';
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import { useAppStore } from '../store/useAppStore';
+import { formatFileSize } from './FileAttachmentExtension';
 import { MediaLightbox } from './MediaLightbox';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
@@ -105,6 +107,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const previewBodyRef = useRef<HTMLDivElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
 
   latestMarkdownRef.current = markdown;
   latestTitleRef.current = title;
@@ -210,6 +213,16 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       }
     }
   }, [node.noteRevision]);
+
+  // 当手动同步或后台自动同步清空当前节点的待发队列时，立即将局部 saveState 复位为 synced
+  useEffect(() => {
+    if (loadedNodeId !== node.id) return;
+    const hasOpsForMe = durableOps.some((o) => o.nodeId === node.id);
+    if (!hasOpsForMe && !isOffline && saveState === 'saved_local') {
+      dirtyRef.current = false;
+      setSaveState('synced');
+    }
+  }, [durableOps, isOffline, loadedNodeId, node.id, saveState]);
 
   // 加载 Markdown 内容（优先直接读取 plainText 原文，兜底从 contentHtml 反推）
   useEffect(() => {
@@ -546,19 +559,24 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     });
   };
 
-  const uploadAndInsertImages = async (files: File[]) => {
-    const imgs = files.filter((f) => f.type.startsWith('image/'));
-    if (imgs.length === 0) return;
+  const uploadAndInsertFiles = async (files: File[]) => {
+    if (files.length === 0) return;
     setUploadingImg(true);
     try {
       const snippets: string[] = [];
-      for (const img of imgs) {
-        const { url } = await api.uploadImage(img);
-        snippets.push(`![${img.name || '图片'}](${url})`);
+      for (const file of files) {
+        if (file.type.startsWith('image/')) {
+          const { url } = await api.uploadImage(file);
+          snippets.push(`![${file.name || '图片'}](${url})`);
+        } else {
+          const res = await api.uploadAttachment(file);
+          const sizeLabel = res.size > 0 ? ` (${formatFileSize(res.size)})` : '';
+          snippets.push(`[📎 ${res.fileName}${sizeLabel}](${res.url})`);
+        }
       }
-      insertSnippet(`\n${snippets.join('\n')}\n`);
+      if (snippets.length > 0) insertSnippet(`\n${snippets.join('\n')}\n`);
     } catch (err) {
-      showTip(err instanceof Error ? err.message : '图片上传失败', 'error');
+      showTip(err instanceof Error ? err.message : '文件上传失败', 'error');
     } finally {
       setUploadingImg(false);
     }
@@ -715,7 +733,18 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
         onChange={(e) => {
           const files = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
-          void uploadAndInsertImages(files);
+          void uploadAndInsertFiles(files);
+        }}
+        className="hidden"
+      />
+      <input
+        ref={attachmentInputRef}
+        type="file"
+        multiple
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          void uploadAndInsertFiles(files);
         }}
         className="hidden"
       />
@@ -868,12 +897,21 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
               >
                 <ImageIcon className="w-4 h-4" />
               </button>
+              <button
+                type="button"
+                disabled={uploadingImg}
+                onClick={() => attachmentInputRef.current?.click()}
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-50"
+                title="上传并插入文件附件（也支持 Ctrl+V 直接粘贴文件）"
+              >
+                <Paperclip className="w-4 h-4" />
+              </button>
             </div>
           )}
         </div>
 
         <div className="flex items-center gap-2 text-xs shrink-0">
-          {uploadingImg && <span className="text-blue-600 dark:text-blue-400">图片上传中...</span>}
+          {uploadingImg && <span className="text-blue-600 dark:text-blue-400">文件上传中...</span>}
           {(() => {
             const nodeOps = durableOps.filter((o) => o.nodeId === node.id);
             const hasConflict = nodeOps.some((o) => o.status === 'conflict');
@@ -1085,18 +1123,22 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
                   onKeyDown={handleTextareaKeyDown}
                   onScroll={handleTextareaScroll}
                   onPaste={(e) => {
-                    const items = e.clipboardData?.items;
-                    if (!items) return;
+                    const dt = e.clipboardData;
+                    if (!dt) return;
                     const files: File[] = [];
-                    for (const item of Array.from(items)) {
-                      if (item.type.startsWith('image/')) {
-                        const f = item.getAsFile();
-                        if (f) files.push(f);
+                    if (dt.files && dt.files.length > 0) {
+                      for (const f of Array.from(dt.files)) files.push(f);
+                    } else if (dt.items) {
+                      for (const item of Array.from(dt.items)) {
+                        if (item.kind === 'file') {
+                          const f = item.getAsFile();
+                          if (f) files.push(f);
+                        }
                       }
                     }
                     if (files.length > 0) {
                       e.preventDefault();
-                      void uploadAndInsertImages(files);
+                      void uploadAndInsertFiles(files);
                     }
                   }}
                   spellCheck={false}

@@ -14,6 +14,7 @@ import {
   Image as ImageIcon,
   Italic,
   List,
+  Paperclip,
   PlusSquare,
   Redo2,
   Table as TableIcon,
@@ -44,7 +45,7 @@ const AUTO_SAVE_INTERVAL_MS = 30_000;
 
 function isBlockHtmlEmpty(html: string): boolean {
   if (!html) return true;
-  if (/<img\b|<table\b/i.test(html)) return false;
+  if (/<img\b|<table\b|data-yunshu-attachment/i.test(html)) return false;
   const text = html.replace(/<[^>]+>/g, '').replace(/&nbsp;/gi, '').trim();
   return text.length === 0;
 }
@@ -107,6 +108,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
   const saveTimerRef = useRef<number | null>(null);
   const snapshotTimerRef = useRef<number | null>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
+  const attachmentInputRef = useRef<HTMLInputElement>(null);
   const canvasScrollRef = useRef<HTMLDivElement>(null);
   const canvasStageRef = useRef<HTMLDivElement>(null);
   const editorsRef = useRef<Map<string, Editor>>(new Map());
@@ -129,6 +131,16 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       }
     }
   }, [node.noteRevision]);
+
+  // 当手动同步或后台自动同步清空当前节点的待发队列时，立即将局部 saveState 复位为 synced
+  useEffect(() => {
+    if (loadedNodeId !== node.id) return;
+    const hasOpsForMe = durableOps.some((o) => o.nodeId === node.id);
+    if (!hasOpsForMe && !isOffline && saveState === 'saved_local') {
+      dirtyRef.current = false;
+      setSaveState('synced');
+    }
+  }, [durableOps, isOffline, loadedNodeId, node.id, saveState]);
 
 
 
@@ -684,12 +696,55 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     await persistBlocks(node.id, latestBlocksRef.current, 'auto', trimmed);
   };
 
+  const uploadAndInsertAttachment = useCallback(
+    async (file: File, targetEditor: Editor) => {
+      setUploadingImg(true);
+      try {
+        const res = await api.uploadAttachment(file);
+        targetEditor
+          .chain()
+          .focus()
+          .insertContent({
+            type: 'fileAttachment',
+            attrs: {
+              href: res.url,
+              fileName: res.fileName,
+              size: res.size,
+              mimeType: res.mimeType,
+            },
+          })
+          .run();
+        showTip(`已插入附件「${res.fileName}」`);
+      } catch (err) {
+        showTip(err instanceof Error ? err.message : '附件上传失败', 'error');
+      } finally {
+        setUploadingImg(false);
+      }
+    },
+    [showTip]
+  );
+
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     const targetEditor = getActiveEditor();
     if (files && files.length > 0 && targetEditor) {
       for (const f of Array.from(files)) {
         await uploadAndInsertImage(f, targetEditor);
+      }
+    }
+    e.target.value = '';
+  };
+
+  const handleAttachmentPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    const targetEditor = getActiveEditor();
+    if (files && files.length > 0 && targetEditor) {
+      for (const f of Array.from(files)) {
+        if (f.type.startsWith('image/')) {
+          await uploadAndInsertImage(f, targetEditor);
+        } else {
+          await uploadAndInsertAttachment(f, targetEditor);
+        }
       }
     }
     e.target.value = '';
@@ -731,8 +786,6 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     if (target.closest('[data-canvas-box="1"]')) return;
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
-    const images = Array.from(files).filter((f) => f.type.startsWith('image/'));
-    if (images.length === 0) return;
     e.preventDefault();
     e.stopPropagation();
 
@@ -743,14 +796,22 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
 
     setUploadingImg(true);
     try {
-      const imgTags: string[] = [];
-      for (const img of images) {
-        const { url } = await api.uploadImage(img);
-        imgTags.push(`<img src="${url}" alt="${img.name || '图片'}" />`);
+      const tags: string[] = [];
+      for (const file of Array.from(files)) {
+        if (file.type.startsWith('image/')) {
+          const { url } = await api.uploadImage(file);
+          tags.push(`<img src="${url}" alt="${file.name || '图片'}" />`);
+        } else {
+          const res = await api.uploadAttachment(file);
+          const safeName = res.fileName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+          tags.push(
+            `<a data-yunshu-attachment="1" data-filename="${safeName}" data-size="${res.size}" data-mime="${res.mimeType}" href="${res.url}" target="_blank" rel="noopener noreferrer">📎 ${safeName}</a>`
+          );
+        }
       }
-      addBlockAt(x, y, imgTags.join(''));
+      if (tags.length > 0) addBlockAt(x, y, tags.join(''));
     } catch (err) {
-      console.error('画布拖入图片失败:', err);
+      showTip(err instanceof Error ? err.message : '拖入文件上传失败', 'error');
     } finally {
       setUploadingImg(false);
     }
@@ -815,6 +876,13 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         multiple
         accept="image/*"
         onChange={handleImagePick}
+        className="hidden"
+      />
+      <input
+        ref={attachmentInputRef}
+        type="file"
+        multiple
+        onChange={handleAttachmentPick}
         className="hidden"
       />
 
@@ -917,6 +985,15 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
           </button>
           <button
             type="button"
+            disabled={uploadingImg}
+            onClick={() => attachmentInputRef.current?.click()}
+            className="p-2 sm:p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 shrink-0 disabled:opacity-50"
+            title="插入文件附件（也支持 Ctrl+V 直接粘贴文件或拖入画布）"
+          >
+            <Paperclip className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() =>
               getActiveEditor()?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
             }
@@ -968,7 +1045,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         </div>
 
         <div className="flex items-center gap-2 text-xs shrink-0">
-          {uploadingImg && <span className="text-blue-600 dark:text-blue-400">图片上传中...</span>}
+          {uploadingImg && <span className="text-blue-600 dark:text-blue-400">文件上传中...</span>}
           {(() => {
             const nodeOps = durableOps.filter((o) => o.nodeId === node.id);
             const hasConflict = nodeOps.some((o) => o.status === 'conflict');
@@ -1137,6 +1214,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
                 onGeometryChange={handleGeometryChange}
                 onDeleteBlock={handleDeleteBlock}
                 onUploadImage={uploadAndInsertImage}
+                onUploadAttachment={uploadAndInsertAttachment}
               />
             ))}
         </div>

@@ -410,6 +410,27 @@ export const api = {
     return data as { ok: boolean; fileName: string; url: string };
   },
 
+  uploadAttachment: async (
+    file: File
+  ): Promise<{ ok: boolean; sha256: string; fileName: string; size: number; mimeType: string; url: string }> => {
+    const token = getToken();
+    const headers: Record<string, string> = {
+      'Content-Type': file.type || 'application/octet-stream',
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const res = await fetch(
+      `${getApiBase()}/api/v1/assets/file?fileName=${encodeURIComponent(file.name || 'attachment.bin')}`,
+      {
+        method: 'POST',
+        headers,
+        body: file,
+      }
+    );
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error((data as { error?: string }).error ?? '附件上传失败');
+    return data as { ok: boolean; sha256: string; fileName: string; size: number; mimeType: string; url: string };
+  },
+
   pauseMigrationJob: (jobId: string) =>
     request<{ ok: boolean }>(`/api/v1/migrations/${jobId}/pause`, { method: 'POST' }),
 };
