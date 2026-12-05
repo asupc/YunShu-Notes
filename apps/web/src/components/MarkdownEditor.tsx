@@ -1,0 +1,1044 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Bold,
+  CloudDownload,
+  Code,
+  Columns2,
+  Download,
+  Eye,
+  FileCode2,
+  Heading2,
+  History,
+  Image as ImageIcon,
+  Italic,
+  List,
+  Minimize2,
+  Network,
+  Table as TableIcon,
+  UploadCloud,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import type { NodeMeta } from '@yunshu/shared';
+import { api, isOfflineError } from '../lib/api';
+import { htmlToMarkdown, markdownToHtml, slugifyHeading } from '../lib/markdown';
+import { renderMermaidSvg } from '../lib/mermaidRender';
+import { isTempNodeId } from '../lib/offlineCache';
+import { loadDraft, saveDraftClean } from '../lib/syncDb';
+import { useAppStore } from '../store/useAppStore';
+import { NoteHistoryDrawer } from './NoteHistoryDrawer';
+
+export type MarkdownViewMode = 'edit' | 'split' | 'preview';
+
+const MD_VIEW_MODE_KEY = 'yunshu_md_view_mode';
+
+function loadSavedMdViewMode(): MarkdownViewMode {
+  try {
+    const raw = localStorage.getItem(MD_VIEW_MODE_KEY);
+    if (raw === 'edit' || raw === 'split' || raw === 'preview') return raw;
+  } catch {
+    /* ignore */
+  }
+  return 'preview';
+}
+
+interface Props {
+  node: NodeMeta;
+}
+
+export const MarkdownEditor: React.FC<Props> = ({ node }) => {
+  const theme = useAppStore((s) => s.theme);
+  const loadTree = useAppStore((s) => s.loadTree);
+  const isOffline = useAppStore((s) => s.isOffline);
+  const authExpired = useAppStore((s) => s.authExpired);
+  const needsServerUpgrade = useAppStore((s) => s.needsServerUpgrade);
+  const durableOps = useAppStore((s) => s.durableOps);
+  const markSyncedNow = useAppStore((s) => s.markSyncedNow);
+  const markOffline = useAppStore((s) => s.markOffline);
+  const saveNoteDraft = useAppStore((s) => s.saveNoteDraft);
+  const replayDurableQueue = useAppStore((s) => s.replayDurableQueue);
+  const registerEditorFlusher = useAppStore((s) => s.registerEditorFlusher);
+  const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
+  const resolveConflictUseLocal = useAppStore((s) => s.resolveConflictUseLocal);
+  const resolveConflictUseServer = useAppStore((s) => s.resolveConflictUseServer);
+  const nodeReloadSeq = useAppStore((s) => s.nodeReloadSeq[node.id] ?? 0);
+  const showTip = useAppStore((s) => s.showTip);
+
+  const [viewMode, setViewMode] = useState<MarkdownViewMode>(loadSavedMdViewMode);
+  const [splitRatio, setSplitRatio] = useState<number>(50);
+  const [title, setTitle] = useState(node.title);
+  const [markdown, setMarkdown] = useState('');
+  const [loadedNodeId, setLoadedNodeId] = useState<string | null>(null);
+  const [saveState, setSaveState] = useState<'synced' | 'saving_local' | 'saved_local' | 'local_error'>('synced');
+  const [uploadingImg, setUploadingImg] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
+  const [zoomSvg, setZoomSvg] = useState<string | null>(null);
+  const [zoomScale, setZoomScale] = useState<number>(1);
+
+  const baseRevisionRef = useRef<number | undefined>(node.noteRevision);
+  const pendingLocalWriteRef = useRef<Promise<boolean> | null>(null);
+  const dirtyRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const latestMarkdownRef = useRef('');
+  const latestTitleRef = useRef(node.title);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const previewScrollRef = useRef<HTMLDivElement>(null);
+  const previewBodyRef = useRef<HTMLDivElement>(null);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+
+  latestMarkdownRef.current = markdown;
+  latestTitleRef.current = title;
+
+  const changeViewMode = (mode: MarkdownViewMode) => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(MD_VIEW_MODE_KEY, mode);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  // 节点在后台同步 ACK 推进 noteRevision 后，同步推进编辑器基线
+  useEffect(() => {
+    if (node.noteRevision !== undefined) {
+      if (baseRevisionRef.current === undefined || node.noteRevision > baseRevisionRef.current) {
+        baseRevisionRef.current = node.noteRevision;
+      }
+    }
+  }, [node.noteRevision]);
+
+  // 加载 Markdown 内容（优先直接读取 plainText 原文，兜底从 contentHtml 反推）
+  useEffect(() => {
+    setTitle(node.title);
+    setLoadedNodeId(null);
+    setHistoryOpen(false);
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+
+    let cancelled = false;
+    baseRevisionRef.current = node.noteRevision;
+
+    void (async () => {
+      const wk = useAppStore.getState().workspaceKey;
+      const draft = wk ? await loadDraft(wk, node.id).catch(() => null) : null;
+      const hasPendingOps = useAppStore.getState().durableOps.some((o) => o.nodeId === node.id);
+
+      let resolvedMd = draft?.plainText || (draft?.contentHtml ? htmlToMarkdown(draft.contentHtml) : '');
+      let resolvedTitle = draft?.title ?? node.title;
+      let loadedOffline = false;
+
+      if (isTempNodeId(node.id) || useAppStore.getState().isOffline) {
+        loadedOffline = true;
+        if (draft?.baseRevision !== undefined) baseRevisionRef.current = draft.baseRevision;
+      } else {
+        try {
+          const detail = await api.getNode(node.id);
+          if (cancelled) return;
+          const serverRev = detail.node.noteRevision ?? 0;
+          if (!hasPendingOps) {
+            resolvedTitle = detail.node.title || node.title;
+            const serverPlain = (detail.plainText || '').replace(/\r\n/g, '\n');
+            resolvedMd = serverPlain.trim()
+              ? serverPlain
+              : detail.contentHtml
+              ? htmlToMarkdown(detail.contentHtml)
+              : '';
+            baseRevisionRef.current = serverRev;
+            if (wk) {
+              await saveDraftClean(wk, node.id, {
+                title: resolvedTitle,
+                contentHtml: detail.contentHtml || markdownToHtml(resolvedMd),
+                plainText: resolvedMd,
+                baseRevision: serverRev,
+              }).catch(() => {});
+            }
+          } else if (draft) {
+            resolvedTitle = draft.title;
+            resolvedMd = draft.plainText || (draft.contentHtml ? htmlToMarkdown(draft.contentHtml) : '');
+            baseRevisionRef.current = draft.baseRevision ?? serverRev;
+          }
+        } catch (err) {
+          if (cancelled) return;
+          if (isOfflineError(err)) {
+            loadedOffline = true;
+            markOffline('服务端暂不可达，正在使用本地缓存离线查看/编辑');
+          } else {
+            showTip(err instanceof Error ? err.message : '加载 Markdown 文档失败', 'error');
+            return;
+          }
+        }
+      }
+
+      if (cancelled) return;
+      dirtyRef.current = false;
+      setTitle(resolvedTitle);
+      setMarkdown(resolvedMd);
+      latestTitleRef.current = resolvedTitle;
+      latestMarkdownRef.current = resolvedMd;
+      setLoadedNodeId(node.id);
+      setSaveState(loadedOffline || hasPendingOps ? 'saved_local' : 'synced');
+    })();
+
+    return () => {
+      cancelled = true;
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+    };
+  }, [node.id, nodeReloadSeq]);
+
+  const persistMarkdown = useCallback(
+    async (
+      targetNodeId: string,
+      mdText: string,
+      saveVersion: 'auto' | 'manual' = 'auto',
+      includeTitle?: string,
+      triggerReplayNow = false
+    ): Promise<boolean> => {
+      const effectiveTitle = includeTitle || latestTitleRef.current.trim() || node.title;
+      const contentHtml = markdownToHtml(mdText);
+
+      setSaveState('saving_local');
+      const writePromise = (async () => {
+        try {
+          await saveNoteDraft({
+            nodeId: targetNodeId,
+            title: effectiveTitle,
+            contentHtml,
+            plainText: mdText,
+            baseRevision: baseRevisionRef.current,
+            saveVersion,
+          });
+          setSaveState('saved_local');
+          return true;
+        } catch (err) {
+          setSaveState('local_error');
+          showTip(err instanceof Error ? `本地保存失败：${err.message}` : '本地保存失败，请导出备份', 'error');
+          return false;
+        }
+      })();
+      pendingLocalWriteRef.current = writePromise;
+      const ok = await writePromise;
+      if (!ok) return false;
+
+      if (triggerReplayNow) {
+        const { remaining } = await replayDurableQueue({ silent: true });
+        if (remaining === 0) {
+          dirtyRef.current = false;
+          setSaveState('synced');
+        }
+      }
+      return true;
+    },
+    [node.title, replayDurableQueue, saveNoteDraft, showTip]
+  );
+
+  const scheduleSave = useCallback(
+    (nextMd: string, immediate = false, saveVersion: 'auto' | 'manual' = 'auto') => {
+      dirtyRef.current = true;
+      latestMarkdownRef.current = nextMd;
+      const inConflict = useAppStore
+        .getState()
+        .durableOps.some((o) => o.nodeId === node.id && o.status === 'conflict');
+      void persistMarkdown(node.id, nextMd, saveVersion, undefined, immediate && !inConflict);
+
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (!immediate && !inConflict) {
+        saveTimerRef.current = window.setTimeout(() => {
+          saveTimerRef.current = null;
+          void replayDurableQueue({ silent: true }).then(() => {
+            const hasOpsForMe = useAppStore
+              .getState()
+              .durableOps.some((o) => o.nodeId === node.id);
+            if (!hasOpsForMe) {
+              dirtyRef.current = false;
+              setSaveState('synced');
+            }
+          });
+        }, 800);
+      }
+    },
+    [node.id, persistMarkdown, replayDurableQueue]
+  );
+
+  // 注册可等待的 flushCurrentEditor() 契约
+  useEffect(() => {
+    registerEditorFlusher(async () => {
+      if (loadedNodeId !== node.id) return true;
+      const hadTimer = saveTimerRef.current !== null;
+      if (saveTimerRef.current) {
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (pendingLocalWriteRef.current) {
+        const ok = await pendingLocalWriteRef.current;
+        if (!ok) return false;
+      }
+      if (!dirtyRef.current && !hadTimer) return true;
+      const ok = await persistMarkdown(
+        node.id,
+        latestMarkdownRef.current,
+        'manual',
+        latestTitleRef.current.trim() || node.title,
+        false
+      );
+      if (ok) dirtyRef.current = false;
+      return ok;
+    });
+    return () => registerEditorFlusher(null);
+  }, [loadedNodeId, node.id, node.title, persistMarkdown, registerEditorFlusher]);
+
+  // 渲染 HTML（仅在需要展示预览时计算）
+  const renderedHtml = useMemo(() => {
+    if (viewMode === 'edit') return '';
+    return markdownToHtml(markdown);
+  }, [markdown, viewMode]);
+
+  // 预览区后处理：实时渲染 Mermaid SVG、给普通代码块加语言条/复制按钮、给表格加横向滚动包裹
+  useEffect(() => {
+    if (viewMode === 'edit') return;
+    const container = previewBodyRef.current;
+    if (!container) return;
+
+    let cancelled = false;
+
+    // 1. 表格横向滚动包裹
+    container.querySelectorAll('table').forEach((tbl) => {
+      if (tbl.parentElement?.classList.contains('md-table-wrap')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'md-table-wrap';
+      tbl.parentNode?.insertBefore(wrap, tbl);
+      wrap.appendChild(tbl);
+    });
+
+    // 2. 处理代码块（Mermaid 渲染为交互 SVG，普通代码块加复制按钮）
+    const preList = Array.from(container.querySelectorAll('pre'));
+    preList.forEach((pre, idx) => {
+      const codeEl = pre.querySelector('code');
+      const cls = codeEl?.className || '';
+      const langMatch = cls.match(/language-([a-z0-9_+-]+)/i);
+      const lang = langMatch ? langMatch[1].toLowerCase() : '';
+      const rawCode = codeEl?.textContent || pre.textContent || '';
+
+      if (lang === 'mermaid') {
+        const card = document.createElement('div');
+        card.className = 'md-mermaid-card';
+
+        const bar = document.createElement('div');
+        bar.className = 'md-mermaid-bar';
+        bar.innerHTML = `<span class="md-mermaid-label">Mermaid 架构图 / 流程图</span>`;
+
+        const actions = document.createElement('div');
+        actions.className = 'md-mermaid-actions';
+
+        const zoomBtn = document.createElement('button');
+        zoomBtn.type = 'button';
+        zoomBtn.className = 'md-code-btn';
+        zoomBtn.textContent = '放大';
+        zoomBtn.disabled = true;
+
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'md-code-btn';
+        copyBtn.textContent = '复制源码';
+        copyBtn.onclick = () => {
+          void navigator.clipboard?.writeText(rawCode).then(() => {
+            copyBtn.textContent = '已复制';
+            window.setTimeout(() => {
+              copyBtn.textContent = '复制源码';
+            }, 1500);
+          });
+        };
+
+        actions.appendChild(zoomBtn);
+        actions.appendChild(copyBtn);
+        bar.appendChild(actions);
+
+        const body = document.createElement('div');
+        body.className = 'md-mermaid-body';
+        body.innerHTML = '<div class="md-mermaid-loading">正在渲染 Mermaid 图表...</div>';
+
+        card.appendChild(bar);
+        card.appendChild(body);
+        pre.replaceWith(card);
+
+        const diagramId = `yunshu-md-mermaid-${idx}-${Date.now().toString(36)}`;
+        void renderMermaidSvg(rawCode.trim(), diagramId, theme)
+          .then((svg) => {
+            if (cancelled) return;
+            body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="点击放大查看">${svg}</div>`;
+            const host = body.querySelector('.mermaid-svg-host') as HTMLElement | null;
+            const openZoom = () => {
+              setZoomScale(1);
+              setZoomSvg(svg);
+            };
+            if (host) host.onclick = openZoom;
+            zoomBtn.disabled = false;
+            zoomBtn.onclick = openZoom;
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            const msg = err instanceof Error ? err.message : 'Mermaid 语法解析失败';
+            body.innerHTML = `<div class="md-mermaid-error">Mermaid 渲染失败：${msg}</div>`;
+          });
+        return;
+      }
+
+      // 普通代码块：包装语言角标 + 复制按钮
+      if (pre.parentElement?.classList.contains('md-code-wrap')) return;
+      const wrap = document.createElement('div');
+      wrap.className = 'md-code-wrap';
+
+      const bar = document.createElement('div');
+      bar.className = 'md-code-bar';
+      const langSpan = document.createElement('span');
+      langSpan.className = 'md-code-lang';
+      langSpan.textContent = lang || 'text';
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'md-code-btn';
+      copyBtn.textContent = '复制';
+      copyBtn.onclick = () => {
+        void navigator.clipboard?.writeText(rawCode).then(() => {
+          copyBtn.textContent = '已复制';
+          window.setTimeout(() => {
+            copyBtn.textContent = '复制';
+          }, 1500);
+        });
+      };
+
+      bar.appendChild(langSpan);
+      bar.appendChild(copyBtn);
+      pre.parentNode?.insertBefore(wrap, pre);
+      wrap.appendChild(bar);
+      wrap.appendChild(pre);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [renderedHtml, theme, viewMode]);
+
+  // 文本插入辅助（用于工具栏快捷语法与图片上传）
+  const insertSnippet = (before: string, after = '', placeholder = '') => {
+    const el = textareaRef.current;
+    if (!el) {
+      const next = `${markdown}${before}${placeholder}${after}`;
+      setMarkdown(next);
+      scheduleSave(next);
+      return;
+    }
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const selected = markdown.slice(start, end) || placeholder;
+    const next = markdown.slice(0, start) + before + selected + after + markdown.slice(end);
+    setMarkdown(next);
+    scheduleSave(next);
+    requestAnimationFrame(() => {
+      el.focus();
+      const cursorStart = start + before.length;
+      el.setSelectionRange(cursorStart, cursorStart + selected.length);
+    });
+  };
+
+  const uploadAndInsertImages = async (files: File[]) => {
+    const imgs = files.filter((f) => f.type.startsWith('image/'));
+    if (imgs.length === 0) return;
+    setUploadingImg(true);
+    try {
+      const snippets: string[] = [];
+      for (const img of imgs) {
+        const { url } = await api.uploadImage(img);
+        snippets.push(`![${img.name || '图片'}](${url})`);
+      }
+      insertSnippet(`\n${snippets.join('\n')}\n`);
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '图片上传失败', 'error');
+    } finally {
+      setUploadingImg(false);
+    }
+  };
+
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      scheduleSave(latestMarkdownRef.current, true, 'manual');
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      insertSnippet('**', '**', '加粗文字');
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') {
+      e.preventDefault();
+      insertSnippet('*', '*', '斜体文字');
+      return;
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      insertSnippet('  ');
+    }
+  };
+
+  const handleTextareaScroll = () => {
+    if (viewMode !== 'split') return;
+    const ta = textareaRef.current;
+    const pv = previewScrollRef.current;
+    if (!ta || !pv) return;
+    const maxTa = ta.scrollHeight - ta.clientHeight;
+    const maxPv = pv.scrollHeight - pv.clientHeight;
+    if (maxTa > 0 && maxPv > 0) {
+      pv.scrollTop = (ta.scrollTop / maxTa) * maxPv;
+    }
+  };
+
+  const handleSplitDragStart = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const container = splitContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev: PointerEvent) => {
+      const pct = ((ev.clientX - rect.left) / rect.width) * 100;
+      setSplitRatio(Math.max(25, Math.min(75, Math.round(pct))));
+    };
+    const onUp = () => {
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleTitleBlur = () => {
+    const trimmed = title.trim();
+    if (!trimmed) {
+      setTitle(node.title);
+      return;
+    }
+    if (trimmed !== node.title) {
+      void persistMarkdown(node.id, latestMarkdownRef.current, 'auto', trimmed, true);
+    }
+  };
+
+  const handleExportMarkdown = () => {
+    const blob = new Blob([latestMarkdownRef.current], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${title || node.title}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleVersionRestored = async (payload: {
+    title: string;
+    contentHtml: string;
+    restoredFromVersion: number;
+    noteRevision?: number;
+  }) => {
+    const restoredMd = htmlToMarkdown(payload.contentHtml || '');
+    setTitle(payload.title);
+    setMarkdown(restoredMd);
+    latestTitleRef.current = payload.title;
+    latestMarkdownRef.current = restoredMd;
+    dirtyRef.current = false;
+    if (payload.noteRevision !== undefined) {
+      baseRevisionRef.current = payload.noteRevision;
+    }
+    const wk = useAppStore.getState().workspaceKey;
+    if (wk) {
+      await saveDraftClean(wk, node.id, {
+        title: payload.title,
+        contentHtml: payload.contentHtml || markdownToHtml(restoredMd),
+        plainText: restoredMd,
+        baseRevision: payload.noteRevision ?? baseRevisionRef.current,
+      }).catch(() => {});
+    }
+    setSaveState('synced');
+    markSyncedNow();
+    await loadTree();
+    showTip(`已恢复到版本 v${payload.restoredFromVersion}（原内容已自动备份）`);
+  };
+
+  const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const anchor = (e.target as HTMLElement).closest('a');
+    if (!anchor) return;
+    const href = anchor.getAttribute('href') || '';
+    if (href.startsWith('#')) {
+      e.preventDefault();
+      const targetSlug = decodeURIComponent(href.slice(1)).toLowerCase();
+      const root = previewBodyRef.current;
+      if (!root) return;
+      const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+      const matched = headings.find((h) => slugifyHeading(h.textContent || '') === targetSlug);
+      if (matched) {
+        matched.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+      return;
+    }
+    if (/^https?:\/\//i.test(href)) {
+      e.preventDefault();
+      window.open(href, '_blank', 'noopener,noreferrer');
+    }
+  };
+
+  const showEditTools = viewMode === 'edit' || viewMode === 'split';
+
+  return (
+    <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-white dark:bg-black">
+      <input
+        ref={imageInputRef}
+        type="file"
+        multiple
+        accept="image/*"
+        onChange={(e) => {
+          const files = e.target.files ? Array.from(e.target.files) : [];
+          e.target.value = '';
+          void uploadAndInsertImages(files);
+        }}
+        className="hidden"
+      />
+
+      {/* 顶部工具栏：三形态切换 + 快捷 Markdown 语法 + 同步状态/历史/导出 */}
+      <div className="px-3 sm:px-5 py-2 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between gap-2 bg-white dark:bg-black shrink-0 flex-wrap">
+        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+          {/* 三形态分段切换器 */}
+          <div
+            role="tablist"
+            aria-label="Markdown 展示形态"
+            className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 dark:bg-neutral-900 border border-slate-200/80 dark:border-neutral-800 text-xs shrink-0"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'edit'}
+              onClick={() => changeViewMode('edit')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition-colors ${
+                viewMode === 'edit'
+                  ? 'bg-white dark:bg-neutral-800 text-blue-600 dark:text-blue-400 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+              title="纯文本编辑 Markdown 源码"
+            >
+              <FileCode2 className="w-3.5 h-3.5" />
+              <span>纯文本</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'split'}
+              onClick={() => changeViewMode('split')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition-colors ${
+                viewMode === 'split'
+                  ? 'bg-white dark:bg-neutral-800 text-blue-600 dark:text-blue-400 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+              title="左侧源码编辑 + 右侧实时预览"
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              <span>分屏</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'preview'}
+              onClick={() => changeViewMode('preview')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition-colors ${
+                viewMode === 'preview'
+                  ? 'bg-white dark:bg-neutral-800 text-blue-600 dark:text-blue-400 shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+              title="纯阅读预览模式"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>纯预览</span>
+            </button>
+          </div>
+
+          {/* 编辑态快捷插入按钮 */}
+          {showEditTools && (
+            <div className="flex items-center gap-0.5 pl-1 border-l border-slate-200 dark:border-neutral-800 shrink-0">
+              <button
+                type="button"
+                onClick={() => insertSnippet('## ', '', '二级标题')}
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+                title="插入标题"
+              >
+                <Heading2 className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertSnippet('**', '**', '加粗文字')}
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+                title="加粗 (Ctrl+B)"
+              >
+                <Bold className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertSnippet('*', '*', '斜体文字')}
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+                title="斜体 (Ctrl+I)"
+              >
+                <Italic className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertSnippet('\n- ', '', '列表项')}
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+                title="无序列表"
+              >
+                <List className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => insertSnippet('\n```\n', '\n```\n', '代码内容')}
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+                title="插入代码块"
+              >
+                <Code className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  insertSnippet(
+                    '\n```mermaid\nflowchart TD\n    A[开始] --> B[处理]\n    B --> C[结束]\n```\n'
+                  )
+                }
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 text-blue-600 dark:text-blue-400"
+                title="插入 Mermaid 流程图 / 架构图模板"
+              >
+                <Network className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  insertSnippet('\n| 列 1 | 列 2 | 列 3 |\n| :--- | :--- | :--- |\n| 内容 | 内容 | 内容 |\n')
+                }
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900"
+                title="插入表格"
+              >
+                <TableIcon className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                disabled={uploadingImg}
+                onClick={() => imageInputRef.current?.click()}
+                className="p-1.5 rounded hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-50"
+                title="上传并插入图片（也支持 Ctrl+V 直接粘贴图片）"
+              >
+                <ImageIcon className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-xs shrink-0">
+          {uploadingImg && <span className="text-blue-600 dark:text-blue-400">图片上传中...</span>}
+          {(() => {
+            const nodeOps = durableOps.filter((o) => o.nodeId === node.id);
+            const hasConflict = nodeOps.some((o) => o.status === 'conflict');
+            const hasFailed = nodeOps.some((o) => o.status === 'failed' || o.status === 'blocked');
+            const hasPending = nodeOps.length > 0;
+            let text = '● 已同步';
+            let cls = 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300';
+            if (saveState === 'local_error') {
+              text = '● 本地保存失败';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (saveState === 'saving_local') {
+              text = '○ 正在保存到本机...';
+              cls = 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300';
+            } else if (hasConflict) {
+              text = '● 存在冲突';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (hasFailed) {
+              text = '● 同步失败';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (authExpired) {
+              text = '● 等待登录';
+              cls = 'bg-amber-50 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300';
+            } else if (needsServerUpgrade) {
+              text = '● 需升级服务端';
+              cls = 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300';
+            } else if (hasPending || saveState === 'saved_local' || isOffline) {
+              text = '● 已保存在本机，待同步';
+              cls = 'bg-amber-50 text-amber-700 dark:bg-amber-950/70 dark:text-amber-300';
+            }
+            return (
+              <button
+                type="button"
+                onClick={() => setSyncDrawerOpen(true)}
+                className={`px-2 py-0.5 rounded-full font-medium whitespace-nowrap ${cls}`}
+                title="点击打开同步中心查看详情"
+              >
+                {text}
+              </button>
+            );
+          })()}
+          <button
+            type="button"
+            onClick={() => setHistoryOpen(true)}
+            className="flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 whitespace-nowrap"
+            title="查看最近 30 天版本历史并恢复"
+          >
+            <History className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">版本历史</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportMarkdown}
+            className="flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">导出 MD</span>
+          </button>
+        </div>
+      </div>
+
+      {/* 内联版本冲突解决横幅 */}
+      {(() => {
+        const conflictOp = durableOps.find((o) => o.nodeId === node.id && o.status === 'conflict');
+        if (!conflictOp) return null;
+        return (
+          <div className="px-3 sm:px-5 py-2 border-b border-red-200 dark:border-red-900/70 bg-red-50/90 dark:bg-red-950/40 flex items-center justify-between gap-2 flex-wrap text-xs shrink-0">
+            <div className="flex items-center gap-2 text-red-800 dark:text-red-200 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+              <span>检测到版本冲突：云端已有更新版本，本地修改已保留。请选择处理方式：</span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={resolvingConflict || isOffline}
+                onClick={async () => {
+                  setResolvingConflict(true);
+                  try {
+                    await resolveConflictUseLocal(conflictOp.opId);
+                  } finally {
+                    setResolvingConflict(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-50"
+              >
+                <UploadCloud className="w-3.5 h-3.5" />
+                使用本地
+              </button>
+              <button
+                type="button"
+                disabled={resolvingConflict || isOffline}
+                onClick={async () => {
+                  setResolvingConflict(true);
+                  try {
+                    await resolveConflictUseServer(conflictOp.opId);
+                  } finally {
+                    setResolvingConflict(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-medium disabled:opacity-50"
+              >
+                <CloudDownload className="w-3.5 h-3.5" />
+                使用服务端
+              </button>
+              <button
+                type="button"
+                onClick={() => setSyncDrawerOpen(true)}
+                className="px-2 py-1 rounded border border-red-300 dark:border-red-800 text-red-700 dark:text-red-300 hover:bg-red-100/70 dark:hover:bg-red-900/40"
+              >
+                更多选项
+              </button>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 标题栏 */}
+      <div className="px-4 sm:px-6 lg:px-8 pt-3.5 pb-2.5 border-b border-slate-100 dark:border-neutral-900 shrink-0 bg-white dark:bg-black flex items-baseline justify-between gap-4">
+        <input
+          type="text"
+          value={title}
+          onChange={(e) => {
+            dirtyRef.current = true;
+            setTitle(e.target.value);
+          }}
+          onBlur={handleTitleBlur}
+          placeholder="输入 Markdown 文档标题..."
+          className="flex-1 min-w-0 text-xl sm:text-2xl font-bold bg-transparent outline-none text-slate-900 dark:text-slate-100"
+        />
+        <span className="hidden md:inline text-[11px] text-slate-400 dark:text-neutral-600 shrink-0 select-none">
+          Markdown · 支持 GFM 表格与 Mermaid 架构图
+        </span>
+      </div>
+
+      {/* 主工作区：纯文本 / 左右分屏 / 纯预览 */}
+      <div ref={splitContainerRef} className="flex-1 min-h-0 flex overflow-hidden relative">
+        {loadedNodeId !== node.id ? (
+          <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
+            正在加载 Markdown 文档...
+          </div>
+        ) : (
+          <>
+            {/* 源码编辑面板 */}
+            {(viewMode === 'edit' || viewMode === 'split') && (
+              <div
+                style={viewMode === 'split' ? { width: `${splitRatio}%` } : undefined}
+                className={`${viewMode === 'edit' ? 'flex-1' : 'shrink-0'} h-full flex flex-col min-w-0 bg-slate-50/40 dark:bg-neutral-950`}
+              >
+                <textarea
+                  ref={textareaRef}
+                  value={markdown}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setMarkdown(next);
+                    scheduleSave(next);
+                  }}
+                  onKeyDown={handleTextareaKeyDown}
+                  onScroll={handleTextareaScroll}
+                  onPaste={(e) => {
+                    const items = e.clipboardData?.items;
+                    if (!items) return;
+                    const files: File[] = [];
+                    for (const item of Array.from(items)) {
+                      if (item.type.startsWith('image/')) {
+                        const f = item.getAsFile();
+                        if (f) files.push(f);
+                      }
+                    }
+                    if (files.length > 0) {
+                      e.preventDefault();
+                      void uploadAndInsertImages(files);
+                    }
+                  }}
+                  spellCheck={false}
+                  placeholder="在此编写 Markdown 源码，支持表格、代码块、Mermaid 架构图及粘贴图片..."
+                  className="flex-1 w-full h-full resize-none outline-none px-4 sm:px-6 py-4 bg-transparent font-mono text-[13.5px] leading-7 text-slate-800 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-neutral-600"
+                />
+              </div>
+            )}
+
+            {/* 分屏拖拽分隔条 */}
+            {viewMode === 'split' && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="拖拽调整编辑与预览宽度比例"
+                onPointerDown={handleSplitDragStart}
+                onDoubleClick={() => setSplitRatio(50)}
+                style={{ touchAction: 'none' }}
+                title="左右拖动调整分屏比例（双击恢复 50/50）"
+                className="w-2 shrink-0 cursor-col-resize bg-slate-100 dark:bg-neutral-900 hover:bg-blue-500/30 border-x border-slate-200 dark:border-neutral-800 transition-colors"
+              />
+            )}
+
+            {/* 实时预览面板 */}
+            {(viewMode === 'preview' || viewMode === 'split') && (
+              <div
+                ref={previewScrollRef}
+                onClick={handlePreviewClick}
+                className="flex-1 min-w-0 h-full overflow-auto bg-white dark:bg-black"
+              >
+                <div
+                  ref={previewBodyRef}
+                  className={`md-preview px-5 sm:px-8 py-5 ${
+                    viewMode === 'preview' ? 'max-w-[1040px] mx-auto' : 'max-w-none'
+                  }`}
+                  dangerouslySetInnerHTML={{ __html: renderedHtml }}
+                />
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* Mermaid 全屏缩放灯箱 */}
+      {zoomSvg && (
+        <div
+          className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-sm flex flex-col"
+          onClick={() => setZoomSvg(null)}
+        >
+          <div
+            className="px-4 py-2.5 bg-neutral-900/95 border-b border-neutral-800 flex items-center justify-between text-xs text-slate-200 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 font-medium">
+              <Network className="w-4 h-4 text-blue-400" />
+              <span>Mermaid 架构图预览</span>
+              <span className="text-slate-400 font-mono">{Math.round(zoomScale * 100)}%</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setZoomScale((s) => Math.max(0.4, Number((s - 0.2).toFixed(2))))}
+                className="p-1.5 rounded hover:bg-neutral-800"
+                title="缩小"
+              >
+                <ZoomOut className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomScale(1)}
+                className="p-1.5 rounded hover:bg-neutral-800"
+                title="恢复 100%"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomScale((s) => Math.min(3, Number((s + 0.25).toFixed(2))))}
+                className="p-1.5 rounded hover:bg-neutral-800"
+                title="放大"
+              >
+                <ZoomIn className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setZoomSvg(null)}
+                className="p-1.5 rounded hover:bg-neutral-800 ml-2"
+                title="关闭"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+          <div
+            className="flex-1 overflow-auto p-6 flex items-center justify-center"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div
+              className="mermaid-svg-host bg-white dark:bg-neutral-950 rounded-xl p-6 shadow-2xl border border-slate-200 dark:border-neutral-800 origin-center transition-transform"
+              style={{ transform: `scale(${zoomScale})` }}
+              dangerouslySetInnerHTML={{ __html: zoomSvg }}
+            />
+          </div>
+        </div>
+      )}
+
+      <NoteHistoryDrawer
+        open={historyOpen}
+        nodeId={node.id}
+        currentTitle={title || node.title}
+        baseRevision={baseRevisionRef.current}
+        hasPendingDraft={durableOps.some((o) => o.nodeId === node.id)}
+        onClose={() => setHistoryOpen(false)}
+        onRestored={(res) => void handleVersionRestored(res)}
+      />
+    </div>
+  );
+};

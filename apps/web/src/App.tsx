@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Home, Menu, PanelLeft, RefreshCw } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
+import { MarkdownEditor } from './components/MarkdownEditor';
 import { NoteEditor } from './components/NoteEditor';
 import { FolderGridView } from './components/FolderGridView';
 import { OfficePreview } from './components/OfficePreview';
@@ -418,6 +419,8 @@ export const App: React.FC = () => {
               <FolderGridView folder={activeNode} />
             ) : isOfficeFile ? (
               <OfficePreview node={activeNode} headerMetaSlot={headerMetaSlot} headerActionsSlot={headerActionsSlot} />
+            ) : activeNode.nodeType === 'markdown' ? (
+              <MarkdownEditor node={activeNode} />
             ) : (
               <NoteEditor node={activeNode} />
             )}
