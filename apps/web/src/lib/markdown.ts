@@ -51,6 +51,65 @@ export function slugifyHeading(text: string): string {
     .replace(/^-|-$/g, '');
 }
 
+export interface MarkdownHeadingItem {
+  index: number;
+  level: number;
+  text: string;
+  slug: string;
+  line: number;
+}
+
+function stripInlineMarkdown(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/_([^_]+)_/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\s+#+\s*$/, '')
+    .trim();
+}
+
+/** 解析 Markdown 文档中的标题大纲（自动跳过围栏代码块中的 # 注释） */
+export function extractMarkdownOutline(md: string): MarkdownHeadingItem[] {
+  const lines = md.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const items: MarkdownHeadingItem[] = [];
+  let inFence: string | null = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = marker;
+      } else if (inFence === marker) {
+        inFence = null;
+      }
+      continue;
+    }
+    if (inFence) continue;
+
+    const hMatch = line.match(/^\s{0,3}(#{1,6})\s+(.+)$/);
+    if (!hMatch) continue;
+    const level = hMatch[1].length;
+    const text = stripInlineMarkdown(hMatch[2]);
+    if (!text) continue;
+
+    items.push({
+      index: items.length,
+      level,
+      text,
+      slug: slugifyHeading(text),
+      line: i,
+    });
+  }
+  return items;
+}
+
 function createMarkdownParser(): Marked {
   const instance = new Marked({
     gfm: true,

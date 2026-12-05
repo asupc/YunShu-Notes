@@ -559,3 +559,9 @@ body,
   color: #ef4444;
   font-size: 12px;
 }
+
+.md-preview .md-heading-flash {
+  background-color: rgba(59, 130, 246, 0.16);
+  border-radius: 6px;
+  transition: background-color 0.6s ease;
+}

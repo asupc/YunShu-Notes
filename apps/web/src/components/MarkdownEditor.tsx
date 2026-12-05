@@ -13,6 +13,7 @@ import {
   Image as ImageIcon,
   Italic,
   List,
+  ListTree,
   Minimize2,
   Network,
   Table as TableIcon,
@@ -23,7 +24,7 @@ import {
 } from 'lucide-react';
 import type { NodeMeta } from '@yunshu/shared';
 import { api, isOfflineError } from '../lib/api';
-import { htmlToMarkdown, markdownToHtml, slugifyHeading } from '../lib/markdown';
+import { extractMarkdownOutline, htmlToMarkdown, markdownToHtml, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
 import { renderMermaidSvg } from '../lib/mermaidRender';
 import { isTempNodeId } from '../lib/offlineCache';
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
@@ -33,6 +34,18 @@ import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 export type MarkdownViewMode = 'edit' | 'split' | 'preview';
 
 const MD_VIEW_MODE_KEY = 'yunshu_md_view_mode';
+const MD_TOC_OPEN_KEY = 'yunshu_md_toc_open';
+
+function loadSavedTocOpen(): boolean {
+  try {
+    const raw = localStorage.getItem(MD_TOC_OPEN_KEY);
+    if (raw === '0') return false;
+    if (raw === '1') return true;
+  } catch {
+    /* ignore */
+  }
+  return typeof window !== 'undefined' ? window.innerWidth >= 960 : true;
+}
 
 function loadSavedMdViewMode(): MarkdownViewMode {
   try {
@@ -67,6 +80,8 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const showTip = useAppStore((s) => s.showTip);
 
   const [viewMode, setViewMode] = useState<MarkdownViewMode>(loadSavedMdViewMode);
+  const [tocOpen, setTocOpen] = useState<boolean>(loadSavedTocOpen);
+  const [activeHeadingIdx, setActiveHeadingIdx] = useState<number>(0);
   const [splitRatio, setSplitRatio] = useState<number>(50);
   const [title, setTitle] = useState(node.title);
   const [markdown, setMarkdown] = useState('');
@@ -113,6 +128,88 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     } catch {
       /* ignore */
     }
+  };
+
+  const toggleTocOpen = () => {
+    setTocOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(MD_TOC_OPEN_KEY, next ? '1' : '0');
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  };
+
+  // 自动提取文档标题大纲
+  const outline = useMemo(() => extractMarkdownOutline(markdown), [markdown]);
+  const hasOutline = outline.length > 0;
+  const minHeadingLevel = useMemo(
+    () => (outline.length > 0 ? Math.min(...outline.map((h) => h.level)) : 1),
+    [outline]
+  );
+
+  const jumpToHeading = (item: MarkdownHeadingItem) => {
+    setActiveHeadingIdx(item.index);
+
+    // 1. 预览区定位（纯预览 / 分屏）
+    if (viewMode === 'preview' || viewMode === 'split') {
+      const root = previewBodyRef.current;
+      if (root) {
+        const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+        const target =
+          headings[item.index] ??
+          headings.find((h) => slugifyHeading(h.textContent || '') === item.slug);
+        if (target) {
+          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          target.classList.add('md-heading-flash');
+          window.setTimeout(() => target.classList.remove('md-heading-flash'), 1200);
+        }
+      }
+    }
+
+    // 2. 源码编辑区定位（纯文本 / 分屏）
+    if (viewMode === 'edit' || viewMode === 'split') {
+      const ta = textareaRef.current;
+      if (ta) {
+        const allLines = latestMarkdownRef.current.replace(/\r\n/g, '\n').split('\n');
+        let charOffset = 0;
+        for (let i = 0; i < item.line && i < allLines.length; i += 1) {
+          charOffset += allLines[i].length + 1;
+        }
+        const lineLen = allLines[item.line]?.length ?? 0;
+        const ratio = allLines.length > 1 ? item.line / (allLines.length - 1) : 0;
+        ta.focus();
+        ta.setSelectionRange(charOffset, charOffset + lineLen);
+        ta.scrollTop = Math.max(0, ratio * (ta.scrollHeight - ta.clientHeight) - 48);
+      }
+    }
+
+    // 窄屏下点击后自动收起目录抽屉
+    if (typeof window !== 'undefined' && window.innerWidth < 768) {
+      setTocOpen(false);
+    }
+  };
+
+  // 预览区滚动时高亮当前阅读章节
+  const handlePreviewScroll = () => {
+    if (!hasOutline) return;
+    const scroller = previewScrollRef.current;
+    const root = previewBodyRef.current;
+    if (!scroller || !root) return;
+    const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+    if (headings.length === 0) return;
+    const topThreshold = scroller.getBoundingClientRect().top + 88;
+    let current = 0;
+    for (let i = 0; i < headings.length; i += 1) {
+      if (headings[i].getBoundingClientRect().top <= topThreshold) {
+        current = i;
+      } else {
+        break;
+      }
+    }
+    setActiveHeadingIdx(current);
   };
 
   // 节点在后台同步 ACK 推进 noteRevision 后，同步推进编辑器基线
@@ -634,6 +731,24 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       {/* 顶部工具栏：三形态切换 + 快捷 Markdown 语法 + 同步状态/历史/导出 */}
       <div className="px-3 sm:px-5 py-2 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between gap-2 bg-white dark:bg-black shrink-0 flex-wrap">
         <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+          {/* 左侧目录大纲开关（当文档含标题时显示） */}
+          {hasOutline && (
+            <button
+              type="button"
+              onClick={toggleTocOpen}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-xs font-medium shrink-0 transition-colors ${
+                tocOpen
+                  ? 'bg-blue-50 dark:bg-blue-950/60 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-neutral-900'
+              }`}
+              title={tocOpen ? '收起文档目录大纲' : '展开文档目录大纲'}
+            >
+              <ListTree className="w-3.5 h-3.5" />
+              <span>目录</span>
+              <span className="text-[10px] opacity-70">{outline.length}</span>
+            </button>
+          )}
+
           {/* 三形态分段切换器 */}
           <div
             role="tablist"
@@ -900,8 +1015,61 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
         </span>
       </div>
 
-      {/* 主工作区：纯文本 / 左右分屏 / 纯预览 */}
-      <div ref={splitContainerRef} className="flex-1 min-h-0 flex overflow-hidden relative">
+      {/* 主工作区：左侧目录大纲 + 纯文本 / 左右分屏 / 纯预览 */}
+      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+        {/* 左侧目录大纲栏（有标题且展开时显示；移动端浮层抽屉，桌面端常驻侧栏） */}
+        {loadedNodeId === node.id && hasOutline && tocOpen && (
+          <>
+            <div
+              className="md:hidden fixed inset-0 z-30 bg-black/35"
+              onClick={() => setTocOpen(false)}
+            />
+            <aside
+              aria-label="文档目录"
+              className="fixed md:static inset-y-0 left-0 z-40 md:z-auto w-[240px] lg:w-[256px] max-w-[78vw] h-full shrink-0 border-r border-slate-200 dark:border-neutral-800 bg-slate-50/95 md:bg-slate-50/60 dark:bg-neutral-950 flex flex-col overflow-hidden shadow-xl md:shadow-none"
+            >
+              <div className="px-3 py-2 border-b border-slate-200/80 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  <ListTree className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>目录</span>
+                  <span className="text-[10px] font-normal text-slate-400">({outline.length})</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={toggleTocOpen}
+                  className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-neutral-900"
+                  title="收起目录"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <nav className="flex-1 overflow-y-auto py-2 px-1.5 space-y-0.5">
+                {outline.map((item) => {
+                  const indent = Math.max(0, item.level - minHeadingLevel);
+                  const isActive = activeHeadingIdx === item.index;
+                  return (
+                    <button
+                      key={`${item.index}-${item.slug}`}
+                      type="button"
+                      onClick={() => jumpToHeading(item)}
+                      style={{ paddingLeft: `${10 + indent * 12}px` }}
+                      title={item.text}
+                      className={`w-full text-left pr-2.5 py-1.5 rounded-md text-xs leading-snug truncate transition-colors block ${
+                        isActive
+                          ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 font-semibold'
+                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-neutral-900 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      {item.text}
+                    </button>
+                  );
+                })}
+              </nav>
+            </aside>
+          </>
+        )}
+
+        <div ref={splitContainerRef} className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
         {loadedNodeId !== node.id ? (
           <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
             正在加载 Markdown 文档...
@@ -965,6 +1133,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
               <div
                 ref={previewScrollRef}
                 onClick={handlePreviewClick}
+                onScroll={handlePreviewScroll}
                 className="flex-1 min-w-0 h-full overflow-auto bg-white dark:bg-black"
               >
                 <div
@@ -978,6 +1147,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
             )}
           </>
         )}
+        </div>
       </div>
 
       {/* Mermaid 全屏缩放灯箱 */}
