@@ -1,7 +1,8 @@
 import React, { useEffect, useId, useState } from 'react';
 import CodeBlock from '@tiptap/extension-code-block';
 import { NodeViewContent, NodeViewWrapper, ReactNodeViewRenderer, type NodeViewProps } from '@tiptap/react';
-import { Check, Code2, Copy, Eye, Maximize2, Minimize2, Network, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Check, Code2, Copy, Eye, Maximize2, Network } from 'lucide-react';
+import { MediaLightbox } from './MediaLightbox';
 import { renderMermaidSvg } from '../lib/mermaidRender';
 import { useAppStore } from '../store/useAppStore';
 
@@ -18,20 +19,6 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes }) 
   const [rendering, setRendering] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const [zoomOpen, setZoomOpen] = useState<boolean>(false);
-  const [zoomScale, setZoomScale] = useState<number>(1);
-
-  useEffect(() => {
-    if (!zoomOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setZoomOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [zoomOpen]);
 
   useEffect(() => {
     if (!isMermaid) return;
@@ -120,7 +107,6 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes }) 
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setZoomScale(1);
                   setZoomOpen(true);
                 }}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] bg-white dark:bg-neutral-800 border border-slate-200 dark:border-neutral-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-neutral-700"
@@ -162,7 +148,6 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes }) 
               <div
                 className="mermaid-svg-host flex justify-center cursor-zoom-in"
                 onClick={() => {
-                  setZoomScale(1);
                   setZoomOpen(true);
                 }}
                 title="点击放大查看"
@@ -181,69 +166,14 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes }) 
           <NodeViewContent as="code" />
         </pre>
 
-        {/* 全屏放大灯箱 */}
-        {zoomOpen && svgHtml && (
-          <div
-            contentEditable={false}
-            className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-sm flex flex-col"
-            onClick={() => setZoomOpen(false)}
-          >
-            <div
-              className="px-4 py-2.5 bg-neutral-900/95 border-b border-neutral-800 flex items-center justify-between text-xs text-slate-200 shrink-0"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="flex items-center gap-2 font-medium">
-                <Network className="w-4 h-4 text-blue-400" />
-                <span>Mermaid 架构图预览</span>
-                <span className="text-slate-400 font-mono">{Math.round(zoomScale * 100)}%</span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => setZoomScale((s) => Math.max(0.4, Number((s - 0.2).toFixed(2))))}
-                  className="p-1.5 rounded hover:bg-neutral-800"
-                  title="缩小"
-                >
-                  <ZoomOut className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoomScale(1)}
-                  className="px-2 py-1 rounded hover:bg-neutral-800"
-                  title="恢复 100%"
-                >
-                  <Minimize2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoomScale((s) => Math.min(3, Number((s + 0.25).toFixed(2))))}
-                  className="p-1.5 rounded hover:bg-neutral-800"
-                  title="放大"
-                >
-                  <ZoomIn className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setZoomOpen(false)}
-                  className="p-1.5 rounded hover:bg-neutral-800 ml-2"
-                  title="关闭 (ESC)"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-            <div
-              className="flex-1 overflow-auto p-6 flex items-center justify-center"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div
-                className="mermaid-svg-host bg-white dark:bg-neutral-950 rounded-xl p-6 shadow-2xl border border-slate-200 dark:border-neutral-800 origin-center transition-transform"
-                style={{ transform: `scale(${zoomScale})` }}
-                dangerouslySetInnerHTML={{ __html: svgHtml }}
-              />
-            </div>
-          </div>
-        )}
+        {/* 全屏放大灯箱（支持滚轮缩放、拖拽平移、ESC 关闭） */}
+        <MediaLightbox
+          open={zoomOpen && Boolean(svgHtml)}
+          kind="mermaid"
+          title="Mermaid 架构图预览"
+          svgHtml={svgHtml}
+          onClose={() => setZoomOpen(false)}
+        />
       </NodeViewWrapper>
     );
   }

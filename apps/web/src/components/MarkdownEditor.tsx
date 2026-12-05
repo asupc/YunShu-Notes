@@ -14,21 +14,19 @@ import {
   Italic,
   List,
   ListTree,
-  Minimize2,
   Network,
   Table as TableIcon,
   UploadCloud,
   X,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
 import type { NodeMeta } from '@yunshu/shared';
 import { api, isOfflineError } from '../lib/api';
-import { extractMarkdownOutline, htmlToMarkdown, markdownToHtml, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
+import { extractMarkdownOutline, htmlToMarkdown, markdownToHtml, resolveMarkdownSource, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
 import { renderMermaidSvg } from '../lib/mermaidRender';
 import { isTempNodeId } from '../lib/offlineCache';
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import { useAppStore } from '../store/useAppStore';
+import { MediaLightbox } from './MediaLightbox';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
 export type MarkdownViewMode = 'edit' | 'split' | 'preview';
@@ -90,8 +88,11 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const [uploadingImg, setUploadingImg] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [resolvingConflict, setResolvingConflict] = useState(false);
-  const [zoomSvg, setZoomSvg] = useState<string | null>(null);
-  const [zoomScale, setZoomScale] = useState<number>(1);
+  const [lightbox, setLightbox] = useState<
+    | { kind: 'mermaid'; svgHtml: string; title?: string }
+    | { kind: 'image'; imageSrc: string; imageAlt?: string }
+    | null
+  >(null);
 
   const baseRevisionRef = useRef<number | undefined>(node.noteRevision);
   const pendingLocalWriteRef = useRef<Promise<boolean> | null>(null);
@@ -108,18 +109,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   latestMarkdownRef.current = markdown;
   latestTitleRef.current = title;
 
-  useEffect(() => {
-    if (!zoomSvg) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        setZoomSvg(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [zoomSvg]);
+
 
   const changeViewMode = (mode: MarkdownViewMode) => {
     setViewMode(mode);
@@ -239,7 +229,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       const draft = wk ? await loadDraft(wk, node.id).catch(() => null) : null;
       const hasPendingOps = useAppStore.getState().durableOps.some((o) => o.nodeId === node.id);
 
-      let resolvedMd = draft?.plainText || (draft?.contentHtml ? htmlToMarkdown(draft.contentHtml) : '');
+      let resolvedMd = resolveMarkdownSource(draft?.plainText, draft?.contentHtml);
       let resolvedTitle = draft?.title ?? node.title;
       let loadedOffline = false;
 
@@ -253,12 +243,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
           const serverRev = detail.node.noteRevision ?? 0;
           if (!hasPendingOps) {
             resolvedTitle = detail.node.title || node.title;
-            const serverPlain = (detail.plainText || '').replace(/\r\n/g, '\n');
-            resolvedMd = serverPlain.trim()
-              ? serverPlain
-              : detail.contentHtml
-              ? htmlToMarkdown(detail.contentHtml)
-              : '';
+            resolvedMd = resolveMarkdownSource(detail.plainText, detail.contentHtml);
             baseRevisionRef.current = serverRev;
             if (wk) {
               await saveDraftClean(wk, node.id, {
@@ -270,7 +255,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
             }
           } else if (draft) {
             resolvedTitle = draft.title;
-            resolvedMd = draft.plainText || (draft.contentHtml ? htmlToMarkdown(draft.contentHtml) : '');
+            resolvedMd = resolveMarkdownSource(draft.plainText, draft.contentHtml);
             baseRevisionRef.current = draft.baseRevision ?? serverRev;
           }
         } catch (err) {
@@ -489,8 +474,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
             body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="点击放大查看">${svg}</div>`;
             const host = body.querySelector('.mermaid-svg-host') as HTMLElement | null;
             const openZoom = () => {
-              setZoomScale(1);
-              setZoomSvg(svg);
+              setLightbox({ kind: 'mermaid', svgHtml: svg, title: 'Mermaid 架构图预览' });
             };
             if (host) host.onclick = openZoom;
             zoomBtn.disabled = false;
@@ -690,7 +674,15 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   };
 
   const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const anchor = (e.target as HTMLElement).closest('a');
+    const targetEl = e.target as HTMLElement;
+    const imgEl = targetEl.closest('img') as HTMLImageElement | null;
+    if (imgEl && imgEl.src && !targetEl.closest('.mermaid-svg-host')) {
+      e.preventDefault();
+      e.stopPropagation();
+      setLightbox({ kind: 'image', imageSrc: imgEl.src, imageAlt: imgEl.alt || '图片预览' });
+      return;
+    }
+    const anchor = targetEl.closest('a');
     if (!anchor) return;
     const href = anchor.getAttribute('href') || '';
     if (href.startsWith('#')) {
@@ -1150,68 +1142,16 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
         </div>
       </div>
 
-      {/* Mermaid 全屏缩放灯箱 */}
-      {zoomSvg && (
-        <div
-          className="fixed inset-0 z-[100] bg-black/75 backdrop-blur-sm flex flex-col"
-          onClick={() => setZoomSvg(null)}
-        >
-          <div
-            className="px-4 py-2.5 bg-neutral-900/95 border-b border-neutral-800 flex items-center justify-between text-xs text-slate-200 shrink-0"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-2 font-medium">
-              <Network className="w-4 h-4 text-blue-400" />
-              <span>Mermaid 架构图预览</span>
-              <span className="text-slate-400 font-mono">{Math.round(zoomScale * 100)}%</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setZoomScale((s) => Math.max(0.4, Number((s - 0.2).toFixed(2))))}
-                className="p-1.5 rounded hover:bg-neutral-800"
-                title="缩小"
-              >
-                <ZoomOut className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoomScale(1)}
-                className="p-1.5 rounded hover:bg-neutral-800"
-                title="恢复 100%"
-              >
-                <Minimize2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoomScale((s) => Math.min(3, Number((s + 0.25).toFixed(2))))}
-                className="p-1.5 rounded hover:bg-neutral-800"
-                title="放大"
-              >
-                <ZoomIn className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setZoomSvg(null)}
-                className="p-1.5 rounded hover:bg-neutral-800 ml-2"
-                title="关闭 (ESC)"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-          <div
-            className="flex-1 overflow-auto p-6 flex items-center justify-center"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div
-              className="mermaid-svg-host bg-white dark:bg-neutral-950 rounded-xl p-6 shadow-2xl border border-slate-200 dark:border-neutral-800 origin-center transition-transform"
-              style={{ transform: `scale(${zoomScale})` }}
-              dangerouslySetInnerHTML={{ __html: zoomSvg }}
-            />
-          </div>
-        </div>
-      )}
+      {/* 图片与 Mermaid 通用全屏灯箱（支持滚轮缩放、拖拽平移、ESC 关闭） */}
+      <MediaLightbox
+        open={Boolean(lightbox)}
+        kind={lightbox?.kind}
+        title={lightbox?.kind === 'mermaid' ? lightbox.title : lightbox?.imageAlt}
+        svgHtml={lightbox?.kind === 'mermaid' ? lightbox.svgHtml : undefined}
+        imageSrc={lightbox?.kind === 'image' ? lightbox.imageSrc : undefined}
+        imageAlt={lightbox?.kind === 'image' ? lightbox.imageAlt : undefined}
+        onClose={() => setLightbox(null)}
+      />
 
       <NoteHistoryDrawer
         open={historyOpen}

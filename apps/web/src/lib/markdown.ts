@@ -395,3 +395,35 @@ export function htmlToMarkdown(html: string): string {
   Array.from(doc.body.childNodes).forEach(walk);
   return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
+
+/**
+ * 兼容旧版画布编辑器保存过的 Markdown 文档：
+ * - 旧版本曾把 .md 用 NoteEditor 的画布包装（data-yunshu-canvas="1"）并将 plainText 覆盖为去格式纯文本；
+ * - 若检测到 contentHtml 含画布包装，或 plainText 不含 Markdown 块级标记但 contentHtml 含丰富结构，
+ *   则优先从 contentHtml 还原出结构化 Markdown；否则直接返回原始 plainText 源码（零转换损耗）。
+ */
+export function resolveMarkdownSource(
+  plainText: string | null | undefined,
+  contentHtml: string | null | undefined
+): string {
+  const plain = (plainText || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const html = (contentHtml || '').trim();
+
+  if (!plain.trim()) {
+    return html ? htmlToMarkdown(html) : '';
+  }
+
+  if (html && html.includes('data-yunshu-canvas="1"')) {
+    return htmlToMarkdown(html);
+  }
+
+  const hasMarkdownSyntax =
+    /(^|\n)\s*(#{1,6}\s+|```|~~~|>\s+|[-*+]\s+|\d+\.\s+|\|.+\|)/m.test(plain);
+  const hasRichHtmlStructure = /<(h[1-6]|table|ul|ol|pre|blockquote)\b/i.test(html);
+
+  if (!hasMarkdownSyntax && hasRichHtmlStructure) {
+    return htmlToMarkdown(html);
+  }
+
+  return plain;
+}
