@@ -31,6 +31,47 @@
       "nsis",
       "msi"
     ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "md",
+          "markdown"
+        ],
+        "name": "Markdown 文档",
+        "description": "使用云树笔记打开 Markdown 文档",
+        "mimeType": "text/markdown",
+        "role": "Editor"
+      },
+      {
+        "ext": [
+          "docx",
+          "doc"
+        ],
+        "name": "Word 文档",
+        "description": "使用云树笔记打开 Word 文档",
+        "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "role": "Editor"
+      },
+      {
+        "ext": [
+          "xlsx",
+          "xls"
+        ],
+        "name": "Excel 表格",
+        "description": "使用云树笔记打开 Excel 表格",
+        "mimeType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "role": "Editor"
+      },
+      {
+        "ext": [
+          "pdf"
+        ],
+        "name": "PDF 文档",
+        "description": "使用云树笔记打开 PDF 文档",
+        "mimeType": "application/pdf",
+        "role": "Viewer"
+      }
+    ],
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"

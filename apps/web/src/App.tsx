@@ -13,6 +13,7 @@ import { WorkspaceHome } from './components/WorkspaceHome';
 import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
+import { consumePendingLocalOpenFiles } from './lib/localFileOpen';
 import { useAppStore } from './store/useAppStore';
 
 function formatSyncTime(iso: string | null): string {
@@ -122,6 +123,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     void initAuth();
   }, [initAuth]);
+
+  // 桌面端通过系统「打开方式」或双击 md / word / excel / pdf 启动时自动接管并打开
+  useEffect(() => {
+    if (!user) return;
+    void consumePendingLocalOpenFiles();
+  }, [user]);
 
   const hasActionablePending = durableOps.some((o) => o.status === 'pending' || o.status === 'sending');
 
