@@ -93,6 +93,19 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   latestMarkdownRef.current = markdown;
   latestTitleRef.current = title;
 
+  useEffect(() => {
+    if (!zoomSvg) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setZoomSvg(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [zoomSvg]);
+
   const changeViewMode = (mode: MarkdownViewMode) => {
     setViewMode(mode);
     try {
@@ -1011,7 +1024,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
                 type="button"
                 onClick={() => setZoomSvg(null)}
                 className="p-1.5 rounded hover:bg-neutral-800 ml-2"
-                title="关闭"
+                title="关闭 (ESC)"
               >
                 <X className="w-4 h-4" />
               </button>

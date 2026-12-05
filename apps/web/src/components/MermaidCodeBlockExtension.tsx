@@ -21,6 +21,19 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes }) 
   const [zoomScale, setZoomScale] = useState<number>(1);
 
   useEffect(() => {
+    if (!zoomOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setZoomOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [zoomOpen]);
+
+  useEffect(() => {
     if (!isMermaid) return;
     const trimmed = codeText.trim();
     if (!trimmed) {
