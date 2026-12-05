@@ -172,7 +172,7 @@ export const SyncCenterDrawer: React.FC = () => {
       onClick={() => setOpen(false)}
     >
       <div
-        className="w-full sm:w-[460px] lg:w-[520px] max-w-[96vw] h-full bg-white dark:bg-neutral-950 border-l border-slate-200 dark:border-neutral-800 shadow-2xl flex flex-col overflow-hidden"
+        className="w-full sm:w-[460px] lg:w-[520px] sm:max-w-[96vw] h-full bg-white dark:bg-neutral-950 sm:border-l border-slate-200 dark:border-neutral-800 shadow-2xl flex flex-col overflow-hidden safe-area-shell"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}

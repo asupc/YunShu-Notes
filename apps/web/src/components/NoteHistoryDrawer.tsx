@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Clock, History, RotateCcw, X } from 'lucide-react';
+import { ArrowLeft, Clock, History, RotateCcw, X } from 'lucide-react';
 import type { NoteVersionDetail, NoteVersionSummary } from '@yunshu/shared';
 import { api } from '../lib/api';
 import { parseCanvasHtml, sortBlocksReadingOrder } from '../lib/canvasFormat';
@@ -146,6 +146,32 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, confirmRestoreOpen, onClose]);
 
+  // 兼容 Android 手机系统返回键 / 侧滑返回手势直接关闭抽屉
+  useEffect(() => {
+    if (!open) return;
+    let closedByPop = false;
+    try {
+      window.history.pushState({ yunshuDrawer: 'note-history' }, '');
+    } catch {
+      /* ignore */
+    }
+    const onPopState = () => {
+      closedByPop = true;
+      onClose();
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      window.removeEventListener('popstate', onPopState);
+      if (!closedByPop && window.history.state?.yunshuDrawer === 'note-history') {
+        try {
+          window.history.back();
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+  }, [open, onClose]);
+
   const previewBlocks = useMemo(() => {
     if (!detail) return [];
     return sortBlocksReadingOrder(parseCanvasHtml(detail.contentHtml || '', 680));
@@ -172,13 +198,22 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full sm:w-[660px] lg:w-[760px] max-w-[96vw] h-full bg-white dark:bg-neutral-950 border-l border-slate-200 dark:border-neutral-800 shadow-2xl flex flex-col overflow-hidden"
+        className="w-full sm:w-[660px] lg:w-[760px] sm:max-w-[96vw] h-full bg-white dark:bg-neutral-950 sm:border-l border-slate-200 dark:border-neutral-800 shadow-2xl flex flex-col overflow-hidden safe-area-shell"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 顶栏 */}
-        <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between gap-3 shrink-0 bg-slate-50/70 dark:bg-black">
+        {/* 顶栏（移动端带清晰返回按钮，适配刘海/状态栏安全区） */}
+        <div className="px-3 sm:px-5 py-3 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0 bg-slate-50/70 dark:bg-black">
           <div className="flex items-center gap-2 min-w-0">
-            <History className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+            <button
+              type="button"
+              onClick={onClose}
+              className="sm:hidden inline-flex items-center gap-1 px-2 py-1.5 -ml-1 rounded-md text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-200/70 dark:bg-neutral-900 active:bg-slate-300 dark:active:bg-neutral-800 shrink-0"
+              title="返回"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>返回</span>
+            </button>
+            <History className="hidden sm:block w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">
               版本历史 · {currentTitle}
             </h3>
@@ -189,10 +224,10 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-neutral-900"
+            className="p-2 sm:p-1.5 rounded-md text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-neutral-900 shrink-0"
             title="关闭"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5 sm:w-4 sm:h-4" />
           </button>
         </div>
 
