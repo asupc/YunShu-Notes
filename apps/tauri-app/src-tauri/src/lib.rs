@@ -22,7 +22,10 @@ pub fn run() {
             office_sync::open_office_node,
             onepkg::parse_onepkg_file,
             file_assoc::take_pending_open_files,
-            file_assoc::read_local_open_file
+            file_assoc::read_local_open_file,
+            file_assoc::read_local_markdown_meta,
+            file_assoc::write_local_markdown_file,
+            file_assoc::backup_local_markdown_conflict
         ])
         .run(tauri::generate_context!())
         .expect("启动云树笔记桌面端时发生异常");

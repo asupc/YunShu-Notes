@@ -1,6 +1,7 @@
 import type { NodeType } from '@yunshu/shared';
 import { api, isTauriRuntime, tauriInvoke } from './api';
 import { markdownToHtml } from './markdown';
+import { findLocalMarkdownLinkByPath, saveLocalMarkdownLink, sha256Text } from './localMdSync';
 import { useAppStore } from '../store/useAppStore';
 
 
@@ -42,9 +43,18 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
       const ext = payload.ext.toLowerCase();
 
       if (ext === 'md' || ext === 'markdown') {
-        const text = new TextDecoder('utf-8').decode(u8);
+        const wk = useAppStore.getState().workspaceKey;
+        const existingLink = findLocalMarkdownLinkByPath(wk, filePath);
+        if (existingLink && useAppStore.getState().nodes.some((n) => n.id === existingLink.nodeId)) {
+          useAppStore.getState().selectNode(existingLink.nodeId);
+          useAppStore.getState().showTip(`已定位到关联文档「${payload.fileName}」并检查双向同步`);
+          continue;
+        }
+
+        const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
         const html = markdownToHtml(text);
         const title = payload.fileName.replace(/\.(md|markdown)$/i, '') || '未命名 Markdown';
+        const contentHash = await sha256Text(text);
 
         if (useAppStore.getState().isOffline) {
           const created = await useAppStore.getState().createNodeDurable({
@@ -55,6 +65,15 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
             contentHtml: html,
             plainText: text,
           });
+          if (wk) {
+            saveLocalMarkdownLink(wk, {
+              nodeId: created.id,
+              localPath: filePath,
+              lastSyncedHash: contentHash,
+              lastSyncedRevision: 0,
+              lastSyncedAt: new Date().toISOString(),
+            });
+          }
           useAppStore.getState().selectNode(created.id);
         } else {
           const created = await api.createNode({
@@ -65,10 +84,19 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
             contentHtml: html,
             plainText: text,
           });
+          if (wk) {
+            saveLocalMarkdownLink(wk, {
+              nodeId: created.node.id,
+              localPath: filePath,
+              lastSyncedHash: contentHash,
+              lastSyncedRevision: created.noteRevision ?? created.node.noteRevision ?? 1,
+              lastSyncedAt: new Date().toISOString(),
+            });
+          }
           await useAppStore.getState().loadTree();
           useAppStore.getState().selectNode(created.node.id);
         }
-        useAppStore.getState().showTip(`已通过云树笔记打开「${payload.fileName}」`);
+        useAppStore.getState().showTip(`已导入并双向关联本地文件「${payload.fileName}」`);
         continue;
       }
 

@@ -10,8 +10,13 @@ import {
   FileCode2,
   Heading2,
   History,
+  CopyPlus,
+  HardDrive,
   Image as ImageIcon,
   Italic,
+  Link2,
+  RefreshCw,
+  Unlink,
   List,
   ListTree,
   Network,
@@ -21,10 +26,21 @@ import {
   X,
 } from 'lucide-react';
 import type { NodeMeta } from '@yunshu/shared';
-import { api, isOfflineError } from '../lib/api';
+import { api, isOfflineError, isTauriRuntime } from '../lib/api';
 import { extractMarkdownOutline, htmlToMarkdown, markdownToHtml, resolveMarkdownSource, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
 import { renderMermaidSvg } from '../lib/mermaidRender';
 import { isTempNodeId } from '../lib/offlineCache';
+import {
+  backupLocalMarkdownConflict,
+  forceWriteNoteToLocal,
+  getLocalMarkdownLink,
+  pushNoteToLocalMarkdown,
+  reconcileLinkedLocalMarkdown,
+  removeLocalMarkdownLink,
+  saveLocalMarkdownLink,
+  sha256Text,
+  type LocalMarkdownLink,
+} from '../lib/localMdSync';
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import { useAppStore } from '../store/useAppStore';
 import { formatFileSize } from './FileAttachmentExtension';
@@ -77,6 +93,9 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const resolveConflictUseLocal = useAppStore((s) => s.resolveConflictUseLocal);
   const resolveConflictUseServer = useAppStore((s) => s.resolveConflictUseServer);
   const nodeReloadSeq = useAppStore((s) => s.nodeReloadSeq[node.id] ?? 0);
+  const localMdConflict = useAppStore((s) => s.localMdConflicts[node.id] ?? null);
+  const setLocalMdConflict = useAppStore((s) => s.setLocalMdConflict);
+  const clearLocalMdConflict = useAppStore((s) => s.clearLocalMdConflict);
   const showTip = useAppStore((s) => s.showTip);
 
   const [viewMode, setViewMode] = useState<MarkdownViewMode>(loadSavedMdViewMode);
@@ -90,6 +109,8 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const [uploadingImg, setUploadingImg] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [resolvingConflict, setResolvingConflict] = useState(false);
+  const [localLink, setLocalLink] = useState<LocalMarkdownLink | null>(null);
+  const [syncingLocalFile, setSyncingLocalFile] = useState(false);
   const [lightbox, setLightbox] = useState<
     | { kind: 'mermaid'; svgHtml: string; title?: string }
     | { kind: 'image'; imageSrc: string; imageAlt?: string }
@@ -291,6 +312,47 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       latestMarkdownRef.current = resolvedMd;
       setLoadedNodeId(node.id);
       setSaveState(loadedOffline || hasPendingOps ? 'saved_local' : 'synced');
+
+      // 桌面端：检查该文档是否关联了本机 .md 文件，并自动执行三路双向同步
+      if (wk && isTauriRuntime()) {
+        const curLink = getLocalMarkdownLink(wk, node.id);
+        setLocalLink(curLink);
+        if (curLink && !hasPendingOps) {
+          try {
+            const rec = await reconcileLinkedLocalMarkdown(wk, node.id, resolvedMd, baseRevisionRef.current);
+            if (cancelled) return;
+            if (rec.status === 'wrote_local') {
+              setLocalLink(rec.link);
+              clearLocalMdConflict(node.id);
+              showTip('已将云端最新内容同步写回本地 Markdown 文件');
+            } else if (rec.status === 'pull_from_local') {
+              setLocalLink(rec.link);
+              clearLocalMdConflict(node.id);
+              setMarkdown(rec.localText);
+              latestMarkdownRef.current = rec.localText;
+              await saveNoteDraft({
+                nodeId: node.id,
+                title: resolvedTitle,
+                contentHtml: markdownToHtml(rec.localText),
+                plainText: rec.localText,
+                baseRevision: baseRevisionRef.current,
+                saveVersion: 'auto',
+              });
+              void replayDurableQueue({ silent: true });
+              showTip('检测到本地 Markdown 文件已更新，已同步到云树笔记');
+            } else if (rec.status === 'in_sync') {
+              setLocalLink(rec.link);
+              clearLocalMdConflict(node.id);
+            } else if (rec.status === 'conflict') {
+              setLocalMdConflict(rec.conflict);
+            }
+          } catch {
+            /* ignore local disk transient error */
+          }
+        }
+      } else {
+        setLocalLink(null);
+      }
     })();
 
     return () => {
@@ -335,6 +397,22 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       pendingLocalWriteRef.current = writePromise;
       const ok = await writePromise;
       if (!ok) return false;
+
+      // 桌面端：若已关联本机 .md 文件，笔记修改同步写回本地磁盘（写入前校验磁盘哈希防覆盖）
+      const wkNow = useAppStore.getState().workspaceKey;
+      if (wkNow && isTauriRuntime() && getLocalMarkdownLink(wkNow, targetNodeId)) {
+        try {
+          const pushRes = await pushNoteToLocalMarkdown(wkNow, targetNodeId, mdText, baseRevisionRef.current);
+          if (pushRes.status === 'synced') {
+            setLocalLink(pushRes.link);
+            clearLocalMdConflict(targetNodeId);
+          } else if (pushRes.status === 'conflict') {
+            setLocalMdConflict(pushRes.conflict);
+          }
+        } catch (err) {
+          showTip(err instanceof Error ? `写回本地文件失败：${err.message}` : '写回本地文件失败', 'error');
+        }
+      }
 
       if (triggerReplayNow) {
         const { remaining } = await replayDurableQueue({ silent: true });
@@ -649,6 +727,107 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     if (trimmed !== node.title) {
       void persistMarkdown(node.id, latestMarkdownRef.current, 'auto', trimmed, true);
     }
+  };
+
+  const handleManualLocalCheck = async () => {
+    const wk = useAppStore.getState().workspaceKey;
+    if (!wk || !localLink) return;
+    setSyncingLocalFile(true);
+    try {
+      const rec = await reconcileLinkedLocalMarkdown(wk, node.id, latestMarkdownRef.current, baseRevisionRef.current);
+      if (rec.status === 'in_sync') {
+        setLocalLink(rec.link);
+        clearLocalMdConflict(node.id);
+        showTip('云树笔记与本地 Markdown 文件内容一致');
+      } else if (rec.status === 'wrote_local') {
+        setLocalLink(rec.link);
+        clearLocalMdConflict(node.id);
+        showTip('已将云树笔记最新内容写回本地文件');
+      } else if (rec.status === 'pull_from_local') {
+        setLocalLink(rec.link);
+        clearLocalMdConflict(node.id);
+        setMarkdown(rec.localText);
+        latestMarkdownRef.current = rec.localText;
+        scheduleSave(rec.localText, true, 'auto');
+        showTip('已从本地文件拉取最新修改并同步上云');
+      } else if (rec.status === 'conflict') {
+        setLocalMdConflict(rec.conflict);
+        showTip('检测到笔记与本地文件同时修改，请在上方选择解决方案', 'error');
+      }
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '检查本地文件同步失败', 'error');
+    } finally {
+      setSyncingLocalFile(false);
+    }
+  };
+
+  const handleResolveLocalConflictUseNote = async () => {
+    const wk = useAppStore.getState().workspaceKey;
+    if (!wk) return;
+    setSyncingLocalFile(true);
+    try {
+      const updated = await forceWriteNoteToLocal(wk, node.id, latestMarkdownRef.current, baseRevisionRef.current);
+      if (updated) setLocalLink(updated);
+      clearLocalMdConflict(node.id);
+      showTip('已以云树笔记为准，覆盖更新本地 Markdown 文件');
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '写入本地文件失败', 'error');
+    } finally {
+      setSyncingLocalFile(false);
+    }
+  };
+
+  const handleResolveLocalConflictUseDisk = async () => {
+    const wk = useAppStore.getState().workspaceKey;
+    if (!wk || !localMdConflict) return;
+    setSyncingLocalFile(true);
+    try {
+      const diskText = localMdConflict.localText;
+      const diskHash = localMdConflict.localHash || (await sha256Text(diskText));
+      setMarkdown(diskText);
+      latestMarkdownRef.current = diskText;
+      saveLocalMarkdownLink(wk, {
+        nodeId: node.id,
+        localPath: localMdConflict.localPath,
+        lastSyncedHash: diskHash,
+        lastSyncedRevision: baseRevisionRef.current,
+        lastSyncedAt: new Date().toISOString(),
+      });
+      setLocalLink(getLocalMarkdownLink(wk, node.id));
+      clearLocalMdConflict(node.id);
+      await persistMarkdown(node.id, diskText, 'manual', undefined, true);
+      showTip('已以本地文件为准，更新云树笔记并同步上云');
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '同步本地文件到云端失败', 'error');
+    } finally {
+      setSyncingLocalFile(false);
+    }
+  };
+
+  const handleResolveLocalConflictKeepBoth = async () => {
+    const wk = useAppStore.getState().workspaceKey;
+    if (!wk || !localMdConflict) return;
+    setSyncingLocalFile(true);
+    try {
+      const backupPath = await backupLocalMarkdownConflict(localMdConflict.localPath);
+      const updated = await forceWriteNoteToLocal(wk, node.id, latestMarkdownRef.current, baseRevisionRef.current);
+      if (updated) setLocalLink(updated);
+      clearLocalMdConflict(node.id);
+      showTip(`已将本地原文件备份至 ${backupPath}，并用云端笔记更新了原文件`);
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '生成本地冲突备份失败', 'error');
+    } finally {
+      setSyncingLocalFile(false);
+    }
+  };
+
+  const handleUnlinkLocalFile = () => {
+    const wk = useAppStore.getState().workspaceKey;
+    if (!wk) return;
+    removeLocalMarkdownLink(wk, node.id);
+    setLocalLink(null);
+    clearLocalMdConflict(node.id);
+    showTip('已解除与本机 Markdown 文件的双向关联');
   };
 
   const handleExportMarkdown = () => {
@@ -1027,8 +1206,72 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
         );
       })()}
 
+      {/* 本地磁盘 Markdown 双向同步冲突解决横幅 */}
+      {localMdConflict && (
+        <div className="px-3 sm:px-5 py-2.5 border-b border-amber-300 dark:border-amber-800 bg-amber-50/95 dark:bg-amber-950/50 flex items-center justify-between gap-2 flex-wrap text-xs shrink-0">
+          <div className="flex items-start gap-2 text-amber-900 dark:text-amber-200 min-w-0">
+            <HardDrive className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="font-semibold">
+                {localMdConflict.kind === 'local_missing'
+                  ? '关联的本机 Markdown 文件已不存在或被移动'
+                  : '本机 Markdown 文件与云端笔记同时发生了修改（双向同步冲突）'}
+              </div>
+              <div className="text-[11px] text-amber-700/90 dark:text-amber-300/80 truncate" title={localMdConflict.localPath}>
+                文件：{localMdConflict.localPath}
+                {localMdConflict.kind === 'both_modified' &&
+                  ` · 云端 ${localMdConflict.noteText.length} 字 / 本地 ${localMdConflict.localText.length} 字`}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+            <button
+              type="button"
+              disabled={syncingLocalFile}
+              onClick={() => void handleResolveLocalConflictUseNote()}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-700 text-white font-medium disabled:opacity-50"
+            >
+              <UploadCloud className="w-3.5 h-3.5" />
+              {localMdConflict.kind === 'local_missing' ? '重新生成本地文件' : '以笔记为准（覆盖本地）'}
+            </button>
+            {localMdConflict.kind === 'both_modified' && (
+              <>
+                <button
+                  type="button"
+                  disabled={syncingLocalFile}
+                  onClick={() => void handleResolveLocalConflictUseDisk()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white font-medium disabled:opacity-50"
+                >
+                  <CloudDownload className="w-3.5 h-3.5" />
+                  以本地文件为准
+                </button>
+                <button
+                  type="button"
+                  disabled={syncingLocalFile}
+                  onClick={() => void handleResolveLocalConflictKeepBoth()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-400 dark:border-amber-700 bg-white dark:bg-neutral-900 text-amber-800 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 font-medium disabled:opacity-50"
+                  title="先将本地原文件备份为 .conflict-时间戳.md，再用云端笔记更新原文件"
+                >
+                  <CopyPlus className="w-3.5 h-3.5" />
+                  保留双方（备份本地副本）
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              disabled={syncingLocalFile}
+              onClick={handleUnlinkLocalFile}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded text-amber-800 dark:text-amber-300 hover:bg-amber-200/60 dark:hover:bg-amber-900/40"
+            >
+              <Unlink className="w-3 h-3" />
+              解除关联
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 标题栏 */}
-      <div className="px-4 sm:px-6 lg:px-8 pt-3.5 pb-2.5 border-b border-slate-100 dark:border-neutral-900 shrink-0 bg-white dark:bg-black flex items-baseline justify-between gap-4">
+      <div className="px-4 sm:px-6 lg:px-8 pt-3.5 pb-2.5 border-b border-slate-100 dark:border-neutral-900 shrink-0 bg-white dark:bg-black flex items-center justify-between gap-3 flex-wrap">
         <input
           type="text"
           value={title}
@@ -1038,11 +1281,37 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
           }}
           onBlur={handleTitleBlur}
           placeholder="输入 Markdown 文档标题..."
-          className="flex-1 min-w-0 text-xl sm:text-2xl font-bold bg-transparent outline-none text-slate-900 dark:text-slate-100"
+          className="flex-1 min-w-[200px] text-xl sm:text-2xl font-bold bg-transparent outline-none text-slate-900 dark:text-slate-100"
         />
-        <span className="hidden md:inline text-[11px] text-slate-400 dark:text-neutral-600 shrink-0 select-none">
-          Markdown · 支持 GFM 表格与 Mermaid 架构图
-        </span>
+        {localLink ? (
+          <div className="inline-flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-full bg-blue-50 dark:bg-blue-950/50 border border-blue-200/80 dark:border-blue-900 text-blue-700 dark:text-blue-300 max-w-full">
+            <Link2 className="w-3 h-3 shrink-0" />
+            <span className="truncate max-w-[240px]" title={`已双向关联本机文件：${localLink.localPath}`}>
+              双向同步：{localLink.localPath.split(/[\\/]/).pop()}
+            </span>
+            <button
+              type="button"
+              disabled={syncingLocalFile}
+              onClick={() => void handleManualLocalCheck()}
+              className="p-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-50"
+              title="立即核对并双向同步本机文件"
+            >
+              <RefreshCw className={`w-3 h-3 ${syncingLocalFile ? 'animate-spin' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={handleUnlinkLocalFile}
+              className="p-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 text-slate-400 hover:text-red-500"
+              title="解除本机文件关联"
+            >
+              <Unlink className="w-3 h-3" />
+            </button>
+          </div>
+        ) : (
+          <span className="hidden md:inline text-[11px] text-slate-400 dark:text-neutral-600 shrink-0 select-none">
+            Markdown · 支持 GFM 表格与 Mermaid 架构图
+          </span>
+        )}
       </div>
 
       {/* 主工作区：左侧目录大纲 + 纯文本 / 左右分屏 / 纯预览 */}

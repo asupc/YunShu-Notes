@@ -1,4 +1,5 @@
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::State;
@@ -14,8 +15,26 @@ pub struct LocalOpenFilePayload {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMarkdownMeta {
+    pub exists: bool,
+    pub size: u64,
+    pub sha256: String,
+    pub text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMarkdownWriteResult {
+    pub ok: bool,
+    pub sha256: String,
+    pub size: u64,
+}
+
 const SUPPORTED_EXTS: &[&str] = &["md", "markdown", "docx", "doc", "xlsx", "xls", "pdf"];
 const MAX_LOCAL_OPEN_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
+const MAX_LOCAL_MD_BYTES: u64 = 20 * 1024 * 1024; // 20 MB
 
 pub fn is_supported_extension(path: &Path) -> Option<String> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
@@ -24,6 +43,28 @@ pub fn is_supported_extension(path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+fn ensure_markdown_path(path: &Path) -> Result<(), String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if ext != "md" && ext != "markdown" {
+        return Err("安全限制：本地双向同步仅支持 .md / .markdown 文件".to_string());
+    }
+    Ok(())
+}
+
+fn normalize_newlines(raw: &str) -> String {
+    raw.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn sha256_hex_str(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 fn mime_for_ext(ext: &str) -> &'static str {
@@ -98,6 +139,106 @@ pub fn read_local_open_file(path: String) -> Result<LocalOpenFilePayload, String
         ext,
         bytes,
     })
+}
+
+/// 读取已关联本地 Markdown 文件的内容与规范化（LF）SHA-256 哈希
+#[tauri::command]
+pub fn read_local_markdown_meta(path: String) -> Result<LocalMarkdownMeta, String> {
+    let file_path = PathBuf::from(&path);
+    ensure_markdown_path(&file_path)?;
+    if !file_path.is_file() {
+        return Ok(LocalMarkdownMeta {
+            exists: false,
+            size: 0,
+            sha256: String::new(),
+            text: String::new(),
+        });
+    }
+    let meta = std::fs::metadata(&file_path).map_err(|e| format!("读取本地文件信息失败：{e}"))?;
+    if meta.len() > MAX_LOCAL_MD_BYTES {
+        return Err("本地 Markdown 文件超过 20 MB，已跳过自动同步".to_string());
+    }
+    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取本地 Markdown 文件失败：{e}"))?;
+    let raw_text = String::from_utf8_lossy(&bytes).to_string();
+    let normalized = normalize_newlines(&raw_text);
+    let sha256 = sha256_hex_str(&normalized);
+
+    Ok(LocalMarkdownMeta {
+        exists: true,
+        size: meta.len(),
+        sha256,
+        text: normalized,
+    })
+}
+
+/// 原子写回本地 Markdown 文件（仅限 .md / .markdown，先写临时文件再替换，防止中断损坏原文件）
+#[tauri::command]
+pub fn write_local_markdown_file(path: String, content: String) -> Result<LocalMarkdownWriteResult, String> {
+    let file_path = PathBuf::from(&path);
+    ensure_markdown_path(&file_path)?;
+    if let Some(parent) = file_path.parent() {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+    }
+
+    let normalized = normalize_newlines(&content);
+    let sha256 = sha256_hex_str(&normalized);
+    let bytes = normalized.as_bytes();
+    if bytes.len() as u64 > MAX_LOCAL_MD_BYTES {
+        return Err("内容超过 20 MB，拒绝写入本地文件".to_string());
+    }
+
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("note.md");
+    let tmp_path = file_path.with_file_name(format!(".{file_name}.yunshu-tmp"));
+
+    std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入本地临时文件失败：{e}"))?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &file_path) {
+        // Windows 目标文件已存在时 rename 可能失败，回退为直接覆写后删临时文件
+        std::fs::write(&file_path, bytes)
+            .map_err(|e| format!("覆盖写入本地文件失败：{e}（rename: {rename_err}）"))?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    Ok(LocalMarkdownWriteResult {
+        ok: true,
+        sha256,
+        size: bytes.len() as u64,
+    })
+}
+
+/// 冲突时将 A 设备本地 Markdown 原样备份到同目录（原文件名.conflict-<suffix>.md）
+#[tauri::command]
+pub fn backup_local_markdown_conflict(path: String, suffix: String) -> Result<String, String> {
+    let file_path = PathBuf::from(&path);
+    ensure_markdown_path(&file_path)?;
+    if !file_path.is_file() {
+        return Err("本地原文件不存在，无法生成冲突备份".to_string());
+    }
+    let stem = file_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("note");
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("md");
+    let safe_suffix: String = suffix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let final_suffix = if safe_suffix.is_empty() {
+        "backup".to_string()
+    } else {
+        safe_suffix
+    };
+    let backup_path = file_path.with_file_name(format!("{stem}.conflict-{final_suffix}.{ext}"));
+    std::fs::copy(&file_path, &backup_path).map_err(|e| format!("生成本地冲突备份失败：{e}"))?;
+    Ok(backup_path.to_string_lossy().to_string())
 }
 
 /// 在 Windows 当前用户注册表（HKCU，无需管理员权限）中注册为 md/word/excel/pdf 打开方式与默认应用候选项

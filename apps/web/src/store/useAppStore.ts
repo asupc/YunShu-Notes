@@ -13,6 +13,11 @@ import {
 import { api, getApiBase, getToken, isOfflineError, setToken, type ApiError } from '../lib/api';
 import { createTempNodeId, isTempNodeId } from '../lib/offlineCache';
 import {
+  migrateLocalMarkdownLinkNodeId,
+  syncAllLinkedLocalMarkdownOnPull,
+  type LocalMarkdownConflict,
+} from '../lib/localMdSync';
+import {
   ackDurableOperation,
   buildWorkspaceKey,
   clearNodeOperations,
@@ -213,6 +218,7 @@ interface AppState {
   durableOps: DurableOperation[];
   pendingCount: number;
   nodeReloadSeq: Record<string, number>;
+  localMdConflicts: Record<string, LocalMarkdownConflict>;
   lastSyncedAt: string | null;
   lastWriteConfirmedAt: string | null;
   syncError: string | null;
@@ -233,6 +239,8 @@ interface AppState {
   discardOperation: (opId: string) => Promise<void>;
   resolveConflictUseLocal: (opId: string) => Promise<boolean>;
   resolveConflictUseServer: (opId: string) => Promise<boolean>;
+  setLocalMdConflict: (conflict: LocalMarkdownConflict) => void;
+  clearLocalMdConflict: (nodeId: string) => void;
   manualSync: () => Promise<void>;
   tryReconnect: (silent?: boolean) => Promise<boolean>;
   markOffline: (tipText?: string) => void;
@@ -337,6 +345,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   durableOps: [],
   pendingCount: 0,
   nodeReloadSeq: {},
+  localMdConflicts: {},
   lastSyncedAt: null,
   lastWriteConfirmedAt: null,
   syncError: null,
@@ -645,6 +654,28 @@ export const useAppStore = create<AppState>((set, get) => ({
         isOffline: false,
         lastSyncedAt: new Date().toISOString(),
       });
+
+      // 桌面端：远端树同步完成后，自动检查并同步已关联的本地 Markdown 文件
+      if (workspaceKey) {
+        const pendingIds = new Set(ops.map((o) => o.nodeId));
+        void syncAllLinkedLocalMarkdownOnPull(workspaceKey, res.nodes, pendingIds).then(
+          ({ wroteLocalCount, pulledToNoteCount, conflicts }) => {
+            if (conflicts.length > 0) {
+              set((st) => {
+                const next = { ...st.localMdConflicts };
+                for (const c of conflicts) next[c.nodeId] = c;
+                return { localMdConflicts: next };
+              });
+              get().showTip(`检测到 ${conflicts.length} 个本地 Markdown 文件存在同步冲突，请打开文档处理`, 'error');
+            } else if (wroteLocalCount > 0) {
+              get().showTip(`已将云端最新修改同步写回本机 ${wroteLocalCount} 个 Markdown 文件`);
+            }
+            if (pulledToNoteCount > 0) {
+              void get().loadTree();
+            }
+          }
+        );
+      }
     } catch (err) {
       if (isOfflineError(err)) {
         set({ isOffline: true });
@@ -822,8 +853,9 @@ export const useAppStore = create<AppState>((set, get) => ({
               }
             }
 
-            // 若临时节点落地，同步迁移内存中的 activeNodeId 与本地最后选中项
+            // 若临时节点落地，同步迁移内存中的 activeNodeId、本地最后选中项与本机 Markdown 关联
             if (mappedFrom && mappedTo) {
+              migrateLocalMarkdownLinkNodeId(wk, mappedFrom, mappedTo);
               if (get().activeNodeId === mappedFrom) {
                 setScopedLastActive(wk, mappedTo);
                 set({ activeNodeId: mappedTo });
@@ -1336,6 +1368,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   clearLocateNode: () => set({ locateNodeId: null }),
+  setLocalMdConflict: (conflict) =>
+    set((s) => ({ localMdConflicts: { ...s.localMdConflicts, [conflict.nodeId]: conflict } })),
+  clearLocalMdConflict: (nodeId) =>
+    set((s) => {
+      if (!(nodeId in s.localMdConflicts)) return s;
+      const next = { ...s.localMdConflicts };
+      delete next[nodeId];
+      return { localMdConflicts: next };
+    }),
 
   toggleExpand: (id) =>
     set((s) => {
