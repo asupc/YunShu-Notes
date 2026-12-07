@@ -1,10 +1,12 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tauri::State;
 
 pub struct PendingOpenFiles(pub Mutex<Vec<String>>);
+pub struct AllowedDropPaths(pub Mutex<HashSet<String>>);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +139,69 @@ pub fn read_local_open_file(path: String) -> Result<LocalOpenFilePayload, String
         file_name,
         mime_type: mime_for_ext(&ext).to_string(),
         ext,
+        bytes,
+    })
+}
+
+
+/// 规范化本地路径（去除 Windows \\?\ 前缀）
+pub fn normalize_local_path(p: &Path) -> String {
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut text = resolved.to_string_lossy().to_string();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        text = stripped.to_string();
+    }
+    text
+}
+
+/// 仅允许读取由操作系统原生 DragDrop 事件登记过的本地文件（上限 100 MB）
+#[tauri::command]
+pub fn read_local_drop_file(
+    path: String,
+    allowed: State<'_, AllowedDropPaths>,
+) -> Result<LocalOpenFilePayload, String> {
+    let is_allowed = {
+        let guard = match allowed.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.contains(&path)
+    };
+    if !is_allowed {
+        return Err("拒绝读取未通过拖拽授权的本地文件".to_string());
+    }
+    let file_path = PathBuf::from(&path);
+    if !file_path.is_file() {
+        return Err(format!("本地文件不存在：{path}"));
+    }
+    let meta = std::fs::metadata(&file_path).map_err(|e| format!("读取文件信息失败：{e}"))?;
+    if meta.len() > MAX_LOCAL_OPEN_FILE_BYTES {
+        return Err("单个文件超过 100 MB 限制".to_string());
+    }
+    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取本地文件失败：{e}"))?;
+    let ext = file_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        _ => mime_for_ext(&ext),
+    };
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("未命名文件")
+        .to_string();
+
+    Ok(LocalOpenFilePayload {
+        file_name,
+        ext,
+        mime_type: mime_type.to_string(),
         bytes,
     })
 }

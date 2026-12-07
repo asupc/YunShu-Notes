@@ -2,7 +2,9 @@ mod file_assoc;
 mod office_sync;
 mod onepkg;
 
+use std::collections::HashSet;
 use std::sync::Mutex;
+use tauri::{DragDropEvent, Manager, WindowEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -10,6 +12,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(file_assoc::PendingOpenFiles(Mutex::new(initial_files)))
+        .manage(file_assoc::AllowedDropPaths(Mutex::new(HashSet::new())))
         .setup(|_app| {
             // Windows 启动时确保当前用户级文件关联（md/docx/doc/xlsx/xls/pdf）已注册
             std::thread::spawn(|| {
@@ -17,12 +20,47 @@ pub fn run() {
             });
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
+                let mut normalized_paths = Vec::new();
+                for p in paths {
+                    if p.is_file() {
+                        normalized_paths.push(file_assoc::normalize_local_path(p));
+                    }
+                }
+                if !normalized_paths.is_empty() {
+                    if let Some(allowed) = window.try_state::<file_assoc::AllowedDropPaths>() {
+                        let mut guard = match allowed.0.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        for p in &normalized_paths {
+                            guard.insert(p.clone());
+                        }
+                    }
+                    let payload = serde_json::json!({
+                        "paths": normalized_paths,
+                        "x": position.x,
+                        "y": position.y,
+                    });
+                    if let Ok(json) = serde_json::to_string(&payload) {
+                        let js = format!(
+                            "window.dispatchEvent(new CustomEvent('yunshu-native-file-drop', {{ detail: {json} }}));"
+                        );
+                        if let Some(webview) = window.app_handle().get_webview_window(window.label()) {
+                            let _ = webview.eval(&js);
+                        }
+                    }
+                }
+            }
+        })
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             office_sync::open_office_node,
             onepkg::parse_onepkg_file,
             file_assoc::take_pending_open_files,
             file_assoc::read_local_open_file,
+            file_assoc::read_local_drop_file,
             file_assoc::read_local_markdown_meta,
             file_assoc::write_local_markdown_file,
             file_assoc::backup_local_markdown_conflict
