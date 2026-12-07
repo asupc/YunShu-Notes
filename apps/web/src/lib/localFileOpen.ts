@@ -157,15 +157,142 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
 
 export interface NativeFileDropDetail {
   paths: string[];
+  dirPaths?: string[];
   x: number;
   y: number;
+}
+
+interface ScannedDropFolderPayload {
+  rootName: string;
+  files: Array<{ localPath: string; relativeDir: string; fileName: string }>;
+}
+
+async function importDroppedLocalFolder(dirPath: string, baseParentId: string | null): Promise<number> {
+  const scanned = await tauriInvoke<ScannedDropFolderPayload>('scan_local_drop_folder', { dirPath });
+  if (!scanned.files || scanned.files.length === 0) {
+    useAppStore.getState().showTip(`文件夹「${scanned.rootName}」下未找到 .md / .markdown 文件`, 'error');
+    return 0;
+  }
+  const wk = useAppStore.getState().workspaceKey;
+  const isOffline = useAppStore.getState().isOffline;
+
+  const createFolder = async (parentId: string | null, title: string): Promise<string> => {
+    if (isOffline) {
+      const c = await useAppStore.getState().createNodeDurable({
+        parentId,
+        title,
+        nodeType: 'folder',
+        section: 'notes',
+      });
+      return c.id;
+    }
+    const c = await api.createNode({ parentId, title, nodeType: 'folder', section: 'notes' });
+    return c.node.id;
+  };
+
+  const rootFolderId = await createFolder(baseParentId, scanned.rootName);
+  const folderIdMap = new Map<string, string>([['', rootFolderId]]);
+
+  const ensureFolderPath = async (relDir: string): Promise<string> => {
+    if (!relDir) return rootFolderId;
+    const cached = folderIdMap.get(relDir);
+    if (cached) return cached;
+    const parts = relDir.split('/').filter(Boolean);
+    let curPath = '';
+    let parentId = rootFolderId;
+    for (const part of parts) {
+      curPath = curPath ? `${curPath}/${part}` : part;
+      const existing = folderIdMap.get(curPath);
+      if (existing) {
+        parentId = existing;
+      } else {
+        parentId = await createFolder(parentId, part);
+        folderIdMap.set(curPath, parentId);
+      }
+    }
+    return parentId;
+  };
+
+  let imported = 0;
+  let lastNodeId: string | null = null;
+  for (const f of scanned.files) {
+    try {
+      const existingLink = findLocalMarkdownLinkByPath(wk, f.localPath);
+      if (existingLink && useAppStore.getState().nodes.some((n) => n.id === existingLink.nodeId)) {
+        lastNodeId = existingLink.nodeId;
+        imported += 1;
+        continue;
+      }
+      const payload = await tauriInvoke<LocalOpenFilePayload>('read_local_drop_file', { path: f.localPath });
+      const u8 = new Uint8Array(payload.bytes);
+      const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const html = markdownToHtml(text);
+      const title = f.fileName.replace(/\.(md|markdown)$/i, '') || '未命名 Markdown';
+      const contentHash = await sha256Text(text);
+      const parentId = await ensureFolderPath(f.relativeDir);
+
+      if (isOffline) {
+        const created = await useAppStore.getState().createNodeDurable({
+          parentId,
+          title,
+          nodeType: 'markdown',
+          section: 'notes',
+          contentHtml: html,
+          plainText: text,
+        });
+        if (wk) {
+          saveLocalMarkdownLink(wk, {
+            nodeId: created.id,
+            localPath: f.localPath,
+            lastSyncedHash: contentHash,
+            lastSyncedRevision: 0,
+            lastSyncedAt: new Date().toISOString(),
+          });
+        }
+        lastNodeId = created.id;
+      } else {
+        const created = await api.createNode({
+          parentId,
+          title,
+          nodeType: 'markdown',
+          section: 'notes',
+          contentHtml: html,
+          plainText: text,
+        });
+        if (wk) {
+          saveLocalMarkdownLink(wk, {
+            nodeId: created.node.id,
+            localPath: f.localPath,
+            lastSyncedHash: contentHash,
+            lastSyncedRevision: created.noteRevision ?? created.node.noteRevision ?? 1,
+            lastSyncedAt: new Date().toISOString(),
+          });
+        }
+        lastNodeId = created.node.id;
+      }
+      imported += 1;
+    } catch {
+      /* 单个文件失败不阻断目录导入 */
+    }
+  }
+
+  if (!isOffline) {
+    await useAppStore.getState().loadTree();
+  }
+  if (lastNodeId) {
+    useAppStore.getState().selectNode(lastNodeId);
+  }
+  useAppStore.getState().showTip(`已按目录挂载本地文件夹「${scanned.rootName}」（双向关联 ${imported} 篇 Markdown）`);
+  return imported;
 }
 
 export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promise<void> {
   if (!isTauriRuntime()) return;
   const store = useAppStore.getState();
   if (!store.user) return;
-  if (!Array.isArray(detail.paths) || detail.paths.length === 0) return;
+  const hasFiles = Array.isArray(detail.paths) && detail.paths.length > 0;
+  const hasDirs = Array.isArray(detail.dirPaths) && detail.dirPaths.length > 0;
+  if (!hasFiles && !hasDirs) return;
 
   const dpr = window.devicePixelRatio || 1;
   const cssX = detail.x / dpr;
@@ -174,7 +301,24 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
   const dropFolderAttr = hitEl?.closest('[data-drop-folder-id]')?.getAttribute('data-drop-folder-id');
   const resolvedFolderId = dropFolderAttr ? dropFolderAttr : null;
 
-  for (const filePath of detail.paths) {
+  if (hasDirs && detail.dirPaths) {
+    const targetNode = resolvedFolderId
+      ? useAppStore.getState().nodes.find((n) => n.id === resolvedFolderId)
+      : null;
+    const baseParentId = targetNode && targetNode.section !== 'docs' ? targetNode.id : null;
+    for (const dirPath of detail.dirPaths) {
+      try {
+        await importDroppedLocalFolder(dirPath, baseParentId);
+      } catch (err) {
+        useAppStore.getState().showTip(
+          err instanceof Error ? `拖入目录导入失败：${err.message}` : '拖入目录导入失败',
+          'error'
+        );
+      }
+    }
+  }
+
+  for (const filePath of detail.paths ?? []) {
     try {
       const payload = await tauriInvoke<LocalOpenFilePayload>('read_local_drop_file', { path: filePath });
       const u8 = new Uint8Array(payload.bytes);

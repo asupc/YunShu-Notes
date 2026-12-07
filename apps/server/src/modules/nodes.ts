@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { type NodeMeta, type NodeType, type WorkspaceSection, type NoteVersionChangeSource, type NoteVersionDetail, type NoteVersionSummary, rankBetween } from '@yunshu/shared';
-import { db } from '../db';
+import { db, fts5Available, getTrashRetentionDays, purgeExpiredTrash, setTrashRetentionDays } from '../db';
 import { requireAuth } from './auth';
 
 interface NodeRow {
@@ -275,6 +275,7 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     if (!auth) return;
     const { deleted } = req.query as { deleted?: string };
     const isDeleted = deleted === 'true' ? 1 : 0;
+    if (isDeleted === 1) purgeExpiredTrash(auth.userId);
     const orderSql = isDeleted ? 'ORDER BY deleted_at DESC, updated_at DESC' : 'ORDER BY rank ASC';
     const rows = db
       .prepare(
@@ -798,6 +799,30 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true, deletedCount: info.changes };
   });
 
+  // 回收站自动清理周期设置
+  app.get('/api/v1/trash/settings', async (req, reply) => {
+    const auth = await requireAuth(req, reply);
+    if (!auth) return;
+    const purgedCount = purgeExpiredTrash(auth.userId);
+    return {
+      retentionDays: getTrashRetentionDays(auth.userId),
+      purgedCount,
+    };
+  });
+
+  app.patch('/api/v1/trash/settings', async (req, reply) => {
+    const auth = await requireAuth(req, reply);
+    if (!auth) return;
+    const body = (req.body || {}) as { retentionDays?: number };
+    const days = Number(body.retentionDays);
+    if (![0, 7, 30, 90].includes(days)) {
+      return reply.code(400).send({ error: 'retentionDays 仅支持 0、7、30 或 90' });
+    }
+    const retentionDays = setTrashRetentionDays(auth.userId, days);
+    const purgedCount = purgeExpiredTrash(auth.userId);
+    return { ok: true, retentionDays, purgedCount };
+  });
+
   // 一键清空回收站
   app.delete('/api/v1/trash', async (req, reply) => {
     const auth = await requireAuth(req, reply);
@@ -808,7 +833,7 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true, deletedCount: info.changes };
   });
 
-  // 全文检索（按路径切分精准查祖先面包屑，避免全表扫描）
+  // 全文检索（优先 SQLite FTS5 BM25 索引 + CJK 子串 LIKE 回退融合，按路径精准查祖先面包屑）
   app.get('/api/v1/search', async (req, reply) => {
     const auth = await requireAuth(req, reply);
     if (!auth) return;
@@ -820,28 +845,66 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
       ? types.split(',').filter((t) => ['folder', 'note', 'markdown', 'docx', 'xlsx', 'pdf'].includes(t))
       : [];
 
-    const pattern = `%${keyword}%`;
     const typeClause =
-      typeList.length > 0 ? `AND node_type IN (${typeList.map(() => '?').join(',')})` : '';
+      typeList.length > 0 ? `AND n.node_type IN (${typeList.map(() => '?').join(',')})` : '';
 
-    const rows = db
-      .prepare(
-        `SELECT id, path, title, node_type, plain_text, updated_at
-         FROM nodes
-         WHERE user_id = ? AND is_deleted = 0
-           AND (title LIKE ? OR plain_text LIKE ?)
-           ${typeClause}
-         ORDER BY (CASE WHEN title LIKE ? THEN 0 ELSE 1 END), updated_at DESC
-         LIMIT 30`
-      )
-      .all(auth.userId, pattern, pattern, ...typeList, pattern) as Array<{
+    type SearchRow = {
       id: string;
       path: string;
       title: string;
       node_type: NodeType;
       plain_text: string;
       updated_at: string;
-    }>;
+    };
+
+    const mergedMap = new Map<string, SearchRow>();
+
+    if (fts5Available) {
+      const ftsTokens = keyword
+        .split(/\s+/)
+        .map((t) => t.replace(/["'*^():-]/g, '').trim())
+        .filter(Boolean);
+      if (ftsTokens.length > 0) {
+        const ftsMatch = ftsTokens.map((t) => `"${t}"*`).join(' AND ');
+        try {
+          const ftsRows = db
+            .prepare(
+              `SELECT n.id, n.path, n.title, n.node_type, n.plain_text, n.updated_at
+               FROM nodes_fts f
+               JOIN nodes n ON n.id = f.node_id
+               WHERE f.user_id = ? AND n.user_id = ? AND n.is_deleted = 0
+                 AND nodes_fts MATCH ?
+                 ${typeClause}
+               ORDER BY bm25(nodes_fts, 4.0, 1.0), n.updated_at DESC
+               LIMIT 40`
+            )
+            .all(auth.userId, auth.userId, ftsMatch, ...typeList) as SearchRow[];
+          for (const r of ftsRows) mergedMap.set(r.id, r);
+        } catch {
+          // FTS5 语法异常时自动回退至 LIKE
+        }
+      }
+    }
+
+    if (mergedMap.size < 40) {
+      const pattern = `%${keyword}%`;
+      const likeRows = db
+        .prepare(
+          `SELECT n.id, n.path, n.title, n.node_type, n.plain_text, n.updated_at
+           FROM nodes n
+           WHERE n.user_id = ? AND n.is_deleted = 0
+             AND (n.title LIKE ? OR n.plain_text LIKE ?)
+             ${typeClause}
+           ORDER BY (CASE WHEN n.title LIKE ? THEN 0 ELSE 1 END), n.updated_at DESC
+           LIMIT 40`
+        )
+        .all(auth.userId, pattern, pattern, ...typeList, pattern) as SearchRow[];
+      for (const r of likeRows) {
+        if (!mergedMap.has(r.id)) mergedMap.set(r.id, r);
+      }
+    }
+
+    const rows = Array.from(mergedMap.values()).slice(0, 40);
 
     // 仅收集命中路径上的祖先 ID 一次主键查询
     const ancestorIds = new Set<string>();

@@ -13,6 +13,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(file_assoc::PendingOpenFiles(Mutex::new(initial_files)))
         .manage(file_assoc::AllowedDropPaths(Mutex::new(HashSet::new())))
+        .manage(file_assoc::LocalMdWatcherState(Mutex::new(None)))
         .setup(|_app| {
             // Windows 启动时确保当前用户级文件关联（md/docx/doc/xlsx/xls/pdf）已注册
             std::thread::spawn(|| {
@@ -23,12 +24,15 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::DragDrop(DragDropEvent::Drop { paths, position }) = event {
                 let mut normalized_paths = Vec::new();
+                let mut normalized_dirs = Vec::new();
                 for p in paths {
                     if p.is_file() {
                         normalized_paths.push(file_assoc::normalize_local_path(p));
+                    } else if p.is_dir() {
+                        normalized_dirs.push(file_assoc::normalize_local_path(p));
                     }
                 }
-                if !normalized_paths.is_empty() {
+                if !normalized_paths.is_empty() || !normalized_dirs.is_empty() {
                     if let Some(allowed) = window.try_state::<file_assoc::AllowedDropPaths>() {
                         let mut guard = match allowed.0.lock() {
                             Ok(g) => g,
@@ -37,9 +41,13 @@ pub fn run() {
                         for p in &normalized_paths {
                             guard.insert(p.clone());
                         }
+                        for d in &normalized_dirs {
+                            guard.insert(d.clone());
+                        }
                     }
                     let payload = serde_json::json!({
                         "paths": normalized_paths,
+                        "dirPaths": normalized_dirs,
                         "x": position.x,
                         "y": position.y,
                     });
@@ -64,7 +72,10 @@ pub fn run() {
             file_assoc::read_local_markdown_meta,
             file_assoc::write_local_markdown_file,
             file_assoc::backup_local_markdown_conflict,
-            file_assoc::reveal_local_file_in_explorer
+            file_assoc::reveal_local_file_in_explorer,
+            file_assoc::watch_local_markdown_files,
+            file_assoc::read_local_relative_asset,
+            file_assoc::scan_local_drop_folder
         ])
         .run(tauri::generate_context!())
         .expect("启动云树笔记桌面端时发生异常");

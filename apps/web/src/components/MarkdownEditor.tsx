@@ -38,6 +38,7 @@ import {
   pushNoteToLocalMarkdown,
   reconcileLinkedLocalMarkdown,
   removeLocalMarkdownLink,
+  readLocalRelativeImage,
   revealLocalMarkdownInExplorer,
   saveLocalMarkdownLink,
   sha256Text,
@@ -793,6 +794,105 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     }
   };
 
+  // 监听桌面端本地文件外部保存事件（notify 防抖派发），自动拉取或触发冲突提醒
+  useEffect(() => {
+    if (!localLink) return;
+    const onExternalChanged = (ev: Event) => {
+      const changedPath = (ev as CustomEvent<{ path?: string }>).detail?.path;
+      if (!changedPath) return;
+      if (changedPath.toLowerCase() !== localLink.localPath.toLowerCase()) return;
+      void (async () => {
+        const wk = useAppStore.getState().workspaceKey;
+        if (!wk) return;
+        try {
+          const rec = await reconcileLinkedLocalMarkdown(wk, node.id, latestMarkdownRef.current, baseRevisionRef.current);
+          if (rec.status === 'pull_from_local') {
+            setLocalLink(rec.link);
+            clearLocalMdConflict(node.id);
+            setMarkdown(rec.localText);
+            latestMarkdownRef.current = rec.localText;
+            dirtyRef.current = true;
+            await persistMarkdown(node.id, rec.localText, 'auto', latestTitleRef.current || node.title, false);
+            showTip('检测到外部修改了本地 Markdown，已自动同步到云树笔记');
+          } else if (rec.status === 'conflict') {
+            setLocalMdConflict(rec.conflict);
+            showTip('检测到本地文件外部修改与当前笔记冲突，请选择合并方案', 'error');
+          }
+        } catch {
+          /* ignore transient lock while external editor writes */
+        }
+      })();
+    };
+    window.addEventListener('yunshu-local-md-changed', onExternalChanged);
+    return () => window.removeEventListener('yunshu-local-md-changed', onExternalChanged);
+  }, [localLink, node.id, node.title, clearLocalMdConflict, setLocalMdConflict, persistMarkdown, showTip]);
+
+  // 桌面端预览自动解析本地 Markdown 相对路径图片（./assets/xxx.png 等）
+  useEffect(() => {
+    if (!localLink?.localPath || !previewBodyRef.current) return;
+    let cancelled = false;
+    const imgs = Array.from(previewBodyRef.current.querySelectorAll('img'));
+    for (const img of imgs) {
+      const rawSrc = img.getAttribute('src') || '';
+      if (!rawSrc || /^(https?:|data:|blob:|\/api\/)/i.test(rawSrc)) continue;
+      void readLocalRelativeImage(localLink.localPath, rawSrc).then((asset) => {
+        if (cancelled || !asset) return;
+        img.setAttribute('data-local-rel-src', rawSrc);
+        img.setAttribute('src', asset.dataUrl);
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [localLink?.localPath, renderedHtml, viewMode]);
+
+  const handleUploadLocalImagesToCloud = async () => {
+    if (!localLink?.localPath) return;
+    const md = latestMarkdownRef.current;
+    const regex = /!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+    const matches = Array.from(md.matchAll(regex));
+    const relTargets = Array.from(
+      new Set(
+        matches
+          .map((m) => m[2])
+          .filter((src) => src && !/^(https?:|data:|blob:|\/api\/)/i.test(src))
+      )
+    );
+    if (relTargets.length === 0) {
+      showTip('当前文档未检测到需要上传的本地相对路径图片');
+      return;
+    }
+    setUploadingImg(true);
+    try {
+      let nextMd = md;
+      let uploaded = 0;
+      for (const rel of relTargets) {
+        const asset = await readLocalRelativeImage(localLink.localPath, rel);
+        if (!asset) continue;
+        const binStr = atob(asset.dataUrl.split(',')[1] || '');
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i += 1) bytes[i] = binStr.charCodeAt(i);
+        const file = new File([bytes], asset.fileName, { type: asset.mimeType });
+        const { url } = await api.uploadImage(file);
+        nextMd = nextMd.split(`(${rel})`).join(`(${url})`);
+        uploaded += 1;
+      }
+      if (uploaded > 0) {
+        setMarkdown(nextMd);
+        latestMarkdownRef.current = nextMd;
+        dirtyRef.current = true;
+        await persistMarkdown(node.id, nextMd, 'manual', latestTitleRef.current || node.title, false);
+        showTip(`已将 ${uploaded} 张本地相对路径图片上传为云端附件并更新引用`);
+      } else {
+        showTip('未找到可读取的本地图片文件', 'error');
+      }
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '上传本地图片失败', 'error');
+    } finally {
+      setUploadingImg(false);
+    }
+  };
+
   const handleManualLocalCheck = async () => {
     const wk = useAppStore.getState().workspaceKey;
     if (!wk || !localLink) return;
@@ -1371,6 +1471,15 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
               title={`在文件管理器中打开所在目录：${localLink.localPath}`}
             >
               <FolderOpen className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              disabled={uploadingImg}
+              onClick={() => void handleUploadLocalImagesToCloud()}
+              className="px-1 py-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60 font-medium disabled:opacity-50 shrink-0"
+              title="将本文中的本地相对路径图片（如 ./assets/xxx.png）批量上传到云端并替换链接"
+            >
+              本地图转云端
             </button>
             <button
               type="button"

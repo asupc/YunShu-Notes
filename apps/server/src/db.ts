@@ -187,3 +187,85 @@ export function getInstanceId(): string {
 }
 
 getInstanceId();
+
+// 初始化 SQLite FTS5 全文检索虚拟表与自动同步触发器
+export let fts5Available = false;
+try {
+  db.exec(`
+    CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts USING fts5(
+      node_id UNINDEXED,
+      user_id UNINDEXED,
+      title,
+      plain_text,
+      tokenize='unicode61'
+    );
+
+    CREATE TRIGGER IF NOT EXISTS trg_nodes_fts_insert
+    AFTER INSERT ON nodes
+    WHEN NEW.is_deleted = 0
+    BEGIN
+      INSERT INTO nodes_fts(node_id, user_id, title, plain_text)
+      VALUES (NEW.id, NEW.user_id, NEW.title, NEW.plain_text);
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_nodes_fts_update
+    AFTER UPDATE OF title, plain_text, is_deleted ON nodes
+    BEGIN
+      DELETE FROM nodes_fts WHERE node_id = OLD.id;
+      INSERT INTO nodes_fts(node_id, user_id, title, plain_text)
+      SELECT NEW.id, NEW.user_id, NEW.title, NEW.plain_text
+      WHERE NEW.is_deleted = 0;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_nodes_fts_delete
+    AFTER DELETE ON nodes
+    BEGIN
+      DELETE FROM nodes_fts WHERE node_id = OLD.id;
+    END;
+  `);
+
+  const ftsCount = (db.prepare('SELECT COUNT(1) AS c FROM nodes_fts').get() as { c: number }).c;
+  const activeCount = (db.prepare('SELECT COUNT(1) AS c FROM nodes WHERE is_deleted = 0').get() as { c: number }).c;
+  if (ftsCount === 0 && activeCount > 0) {
+    db.exec(`
+      INSERT INTO nodes_fts(node_id, user_id, title, plain_text)
+      SELECT id, user_id, title, plain_text FROM nodes WHERE is_deleted = 0
+    `);
+  }
+  fts5Available = true;
+} catch {
+  fts5Available = false;
+}
+
+const ALLOWED_TRASH_RETENTION = new Set([0, 7, 30, 90]);
+
+export function getTrashRetentionDays(userId: string): number {
+  const key = `trash_retention_days:${userId}`;
+  const row = db.prepare('SELECT value FROM app_meta WHERE key = ?').get(key) as { value: string } | undefined;
+  const parsed = row ? Number(row.value) : 30;
+  return ALLOWED_TRASH_RETENTION.has(parsed) ? parsed : 30;
+}
+
+export function setTrashRetentionDays(userId: string, days: number): number {
+  const safeDays = ALLOWED_TRASH_RETENTION.has(days) ? days : 30;
+  const key = `trash_retention_days:${userId}`;
+  db.prepare(
+    'INSERT INTO app_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+  ).run(key, String(safeDays));
+  return safeDays;
+}
+
+export function purgeExpiredTrash(userId: string): number {
+  const days = getTrashRetentionDays(userId);
+  if (days <= 0) return 0;
+  const info = db
+    .prepare(
+      `DELETE FROM nodes
+       WHERE user_id = ?
+         AND is_deleted = 1
+         AND deleted_at IS NOT NULL
+         AND datetime(deleted_at) <= datetime('now', '-' || ? || ' days')`
+    )
+    .run(userId, days);
+  return info.changes;
+}

@@ -61,9 +61,49 @@ function readLinkMap(workspaceKey: string): Record<string, LocalMarkdownLink> {
 
 export const LOCAL_MD_LINKS_CHANGED_EVENT = 'yunshu-local-md-links-changed';
 
-function notifyLocalMdLinksChanged(): void {
+function notifyLocalMdLinksChanged(workspaceKey?: string): void {
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new Event(LOCAL_MD_LINKS_CHANGED_EVENT));
+  }
+  if (workspaceKey) {
+    void syncWatchedLocalMarkdownFiles(workspaceKey);
+  }
+}
+
+const relativeAssetCache = new Map<
+  string,
+  { dataUrl: string; mimeType: string; fileName: string; resolvedPath: string }
+>();
+
+export async function syncWatchedLocalMarkdownFiles(workspaceKey: string | null | undefined): Promise<void> {
+  if (!isTauriRuntime() || !workspaceKey) return;
+  const paths = listLocalMarkdownLinks(workspaceKey).map((l) => l.localPath);
+  try {
+    await tauriInvoke<number>('watch_local_markdown_files', { paths });
+  } catch {
+    /* 旧版客户端未包含监听命令时静默忽略 */
+  }
+}
+
+export async function readLocalRelativeImage(
+  mdPath: string,
+  relPath: string
+): Promise<{ dataUrl: string; mimeType: string; fileName: string; resolvedPath: string } | null> {
+  if (!isTauriRuntime() || !mdPath || !relPath) return null;
+  const cacheKey = `${mdPath}::${relPath}`;
+  const cached = relativeAssetCache.get(cacheKey);
+  if (cached) return cached;
+  try {
+    const res = await tauriInvoke<{ base64: string; mimeType: string; fileName: string; resolvedPath: string }>(
+      'read_local_relative_asset',
+      { mdPath, relPath }
+    );
+    const dataUrl = `data:${res.mimeType};base64,${res.base64}`;
+    const entry = { dataUrl, mimeType: res.mimeType, fileName: res.fileName, resolvedPath: res.resolvedPath };
+    relativeAssetCache.set(cacheKey, entry);
+    return entry;
+  } catch {
+    return null;
   }
 }
 
@@ -73,7 +113,7 @@ function writeLinkMap(workspaceKey: string, map: Record<string, LocalMarkdownLin
   } catch {
     /* ignore */
   }
-  notifyLocalMdLinksChanged();
+  notifyLocalMdLinksChanged(workspaceKey);
 }
 
 export async function revealLocalMarkdownInExplorer(localPath: string): Promise<void> {

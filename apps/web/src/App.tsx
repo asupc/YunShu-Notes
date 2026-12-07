@@ -14,6 +14,7 @@ import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
 import { consumePendingLocalOpenFiles, handleNativeFileDrop, type NativeFileDropDetail } from './lib/localFileOpen';
+import { findLocalMarkdownLinkByPath, syncWatchedLocalMarkdownFiles } from './lib/localMdSync';
 import { useAppStore } from './store/useAppStore';
 
 function formatSyncTime(iso: string | null): string {
@@ -137,8 +138,25 @@ export const App: React.FC = () => {
       const detail = (ev as CustomEvent<NativeFileDropDetail>).detail;
       if (detail) void handleNativeFileDrop(detail);
     };
+    const onExternalMdChanged = (ev: Event) => {
+      const changedPath = (ev as CustomEvent<{ path?: string }>).detail?.path;
+      const wk = useAppStore.getState().workspaceKey;
+      if (!changedPath || !wk) return;
+      const link = findLocalMarkdownLinkByPath(wk, changedPath);
+      if (!link) return;
+      if (useAppStore.getState().activeNodeId === link.nodeId) return;
+      const targetNode = useAppStore.getState().nodes.find((n) => n.id === link.nodeId);
+      if (targetNode) {
+        useAppStore.getState().showTip(`检测到本地文件「${targetNode.title}」在外部被修改，点击即可同步`);
+      }
+    };
+    void syncWatchedLocalMarkdownFiles(useAppStore.getState().workspaceKey);
     window.addEventListener('yunshu-native-file-drop', onNativeDrop);
-    return () => window.removeEventListener('yunshu-native-file-drop', onNativeDrop);
+    window.addEventListener('yunshu-local-md-changed', onExternalMdChanged);
+    return () => {
+      window.removeEventListener('yunshu-native-file-drop', onNativeDrop);
+      window.removeEventListener('yunshu-local-md-changed', onExternalMdChanged);
+    };
   }, [user]);
 
   const hasActionablePending = durableOps.some((o) => o.status === 'pending' || o.status === 'sending');
@@ -175,7 +193,10 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      if (
+        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') ||
+        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f')
+      ) {
         e.preventDefault();
         setSearchOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {

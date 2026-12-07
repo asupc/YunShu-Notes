@@ -113,8 +113,18 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
         inputRef.current?.select();
       }
     };
+    const onFindInDoc = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ query?: string }>).detail;
+      if (detail?.query && detail.query.trim()) {
+        setQuery(detail.query.trim());
+      }
+    };
     window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
+    window.addEventListener('yunshu-find-in-doc', onFindInDoc);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('yunshu-find-in-doc', onFindInDoc);
+    };
   }, []);
 
   // 组件卸载时清理 CSS 高亮

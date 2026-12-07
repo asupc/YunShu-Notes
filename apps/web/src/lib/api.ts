@@ -431,6 +431,15 @@ export const api = {
     return data as { ok: boolean; sha256: string; fileName: string; size: number; mimeType: string; url: string };
   },
 
+  getTrashSettings: () =>
+    request<{ retentionDays: number; purgedCount: number }>('/api/v1/trash/settings'),
+
+  updateTrashSettings: (retentionDays: number) =>
+    request<{ ok: boolean; retentionDays: number; purgedCount: number }>('/api/v1/trash/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ retentionDays }),
+    }),
+
   pauseMigrationJob: (jobId: string) =>
     request<{ ok: boolean }>(`/api/v1/migrations/${jobId}/pause`, { method: 'POST' }),
 };

@@ -71,12 +71,18 @@ export const TrashDrawer: React.FC = () => {
     null
   );
   const [emptyConfirmOpen, setEmptyConfirmOpen] = useState(false);
+  const [retentionDays, setRetentionDays] = useState<number>(30);
+  const [savingRetention, setSavingRetention] = useState(false);
 
   const fetchTrash = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await api.getTree(true);
+      const [res, settings] = await Promise.all([
+        api.getTree(true),
+        api.getTrashSettings().catch(() => ({ retentionDays: 30, purgedCount: 0 })),
+      ]);
       setItems(res.nodes);
+      setRetentionDays(settings.retentionDays);
     } catch (err) {
       showTip(err instanceof Error ? err.message : '加载回收站失败', 'error');
     } finally {
@@ -197,6 +203,35 @@ export const TrashDrawer: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <select
+              disabled={isOffline || savingRetention}
+              value={retentionDays}
+              onChange={async (e) => {
+                const nextDays = Number(e.target.value);
+                setSavingRetention(true);
+                try {
+                  const res = await api.updateTrashSettings(nextDays);
+                  setRetentionDays(res.retentionDays);
+                  if (res.purgedCount > 0) await fetchTrash();
+                  showTip(
+                    res.retentionDays === 0
+                      ? '已关闭回收站自动清理'
+                      : `已设置回收站 ${res.retentionDays} 天后自动清理`
+                  );
+                } catch (err) {
+                  showTip(err instanceof Error ? err.message : '更新自动清理周期失败', 'error');
+                } finally {
+                  setSavingRetention(false);
+                }
+              }}
+              className="text-[11px] px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-600 dark:text-slate-300 outline-none"
+              title="自动清理周期"
+            >
+              <option value={0}>不自动清理</option>
+              <option value={7}>7 天自动清理</option>
+              <option value={30}>30 天自动清理</option>
+              <option value={90}>90 天自动清理</option>
+            </select>
             <button
               type="button"
               disabled={loading || isOffline}

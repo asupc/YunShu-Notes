@@ -1,12 +1,15 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::State;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager, State};
 
 pub struct PendingOpenFiles(pub Mutex<Vec<String>>);
 pub struct AllowedDropPaths(pub Mutex<HashSet<String>>);
+pub struct LocalMdWatcherState(pub Mutex<Option<RecommendedWatcher>>);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -488,3 +491,315 @@ pub fn register_windows_file_associations_silent() {
 
 #[cfg(not(target_os = "windows"))]
 pub fn register_windows_file_associations_silent() {}
+
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalRelativeAssetPayload {
+    pub base64: String,
+    pub mime_type: String,
+    pub file_name: String,
+    pub resolved_path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedDropMdFile {
+    pub local_path: String,
+    pub relative_dir: String,
+    pub file_name: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedDropFolderPayload {
+    pub root_name: String,
+    pub files: Vec<ScannedDropMdFile>,
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+fn path_compare_key(p: &Path) -> String {
+    let norm = normalize_local_path(p);
+    #[cfg(target_os = "windows")]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        norm
+    }
+}
+
+/// 监听所有已关联的本地 Markdown 文件，外部修改保存后向前端派发 yunshu-local-md-changed 事件（350ms 防抖）
+#[tauri::command]
+pub fn watch_local_markdown_files(
+    app: AppHandle,
+    state: State<LocalMdWatcherState>,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    let mut target_map: HashMap<String, String> = HashMap::new();
+    let mut parent_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let pb = PathBuf::from(trimmed);
+        if ensure_markdown_path(&pb).is_err() {
+            continue;
+        }
+        if let Some(parent) = pb.parent() {
+            if parent.exists() {
+                parent_dirs.insert(parent.to_path_buf());
+                target_map.insert(path_compare_key(&pb), trimmed.to_string());
+            }
+        }
+    }
+
+    let mut guard = match state.0.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+
+    if target_map.is_empty() {
+        *guard = None;
+        return Ok(0);
+    }
+
+    let watched_count = target_map.len();
+    let last_emitted: Mutex<HashMap<String, Instant>> = Mutex::new(HashMap::new());
+    let app_handle = app.clone();
+
+    let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
+        let Ok(event) = res else {
+            return;
+        };
+        let is_write_like = matches!(
+            event.kind,
+            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+        );
+        if !is_write_like {
+            return;
+        }
+        for ev_path in event.paths {
+            let key = path_compare_key(&ev_path);
+            let Some(original_path) = target_map.get(&key) else {
+                continue;
+            };
+            let now = Instant::now();
+            {
+                let mut map = match last_emitted.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(prev) = map.get(&key) {
+                    if now.duration_since(*prev) < Duration::from_millis(350) {
+                        continue;
+                    }
+                }
+                map.insert(key.clone(), now);
+            }
+            let payload = serde_json::json!({ "path": original_path });
+            if let Ok(json) = serde_json::to_string(&payload) {
+                let js = format!(
+                    "window.dispatchEvent(new CustomEvent('yunshu-local-md-changed', {{ detail: {json} }}));"
+                );
+                for (_, webview) in app_handle.webview_windows() {
+                    let _ = webview.eval(&js);
+                }
+            }
+        }
+    })
+    .map_err(|e| format!("创建本地文件监听器失败：{e}"))?;
+
+    for dir in parent_dirs {
+        let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
+    }
+
+    *guard = Some(watcher);
+    Ok(watched_count)
+}
+
+/// 读取与本地 Markdown 同目录/相对路径下的本地图片，供桌面端预览或一键上传至云端
+#[tauri::command]
+pub fn read_local_relative_asset(
+    md_path: String,
+    rel_path: String,
+) -> Result<LocalRelativeAssetPayload, String> {
+    let md_pb = PathBuf::from(&md_path);
+    ensure_markdown_path(&md_pb)?;
+    let base_dir = md_pb
+        .parent()
+        .ok_or_else(|| "无法解析 Markdown 文件所在目录".to_string())?;
+
+    let cleaned = rel_path
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if cleaned.is_empty() {
+        return Err("相对路径为空".to_string());
+    }
+
+    let candidate = if Path::new(cleaned).is_absolute() {
+        PathBuf::from(cleaned)
+    } else {
+        base_dir.join(cleaned)
+    };
+
+    if !candidate.exists() || !candidate.is_file() {
+        return Err(format!("未找到本地图片：{}", candidate.display()));
+    }
+
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let mime_type = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
+        _ => return Err("仅支持读取常见图片格式的相对路径资源".to_string()),
+    };
+
+    let meta = std::fs::metadata(&candidate).map_err(|e| format!("读取图片元信息失败：{e}"))?;
+    if meta.len() > MAX_LOCAL_MD_BYTES {
+        return Err("本地图片超过 20MB 限制".to_string());
+    }
+
+    let bytes = std::fs::read(&candidate).map_err(|e| format!("读取本地图片失败：{e}"))?;
+    let file_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_string();
+
+    Ok(LocalRelativeAssetPayload {
+        base64: encode_base64(&bytes),
+        mime_type: mime_type.to_string(),
+        file_name,
+        resolved_path: normalize_local_path(&candidate),
+    })
+}
+
+fn scan_dir_recursive(
+    root: &Path,
+    current: &Path,
+    depth: usize,
+    out: &mut Vec<ScannedDropMdFile>,
+) {
+    const MAX_DEPTH: usize = 6;
+    const MAX_FILES: usize = 120;
+    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    for p in paths {
+        if out.len() >= MAX_FILES {
+            break;
+        }
+        let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') || name == "node_modules" || name == "target" || name == "dist" {
+            continue;
+        }
+        if p.is_dir() {
+            scan_dir_recursive(root, &p, depth + 1, out);
+        } else if p.is_file() && ensure_markdown_path(&p).is_ok() {
+            let rel_parent = p
+                .parent()
+                .and_then(|par| par.strip_prefix(root).ok())
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            out.push(ScannedDropMdFile {
+                local_path: normalize_local_path(&p),
+                relative_dir: rel_parent,
+                file_name: name.to_string(),
+            });
+        }
+    }
+}
+
+/// 递归扫描拖入的本地文件夹中的 Markdown 文件，并将它们加入拖拽白名单以便导入与双向同步
+#[tauri::command]
+pub fn scan_local_drop_folder(
+    allowed: State<AllowedDropPaths>,
+    dir_path: String,
+) -> Result<ScannedDropFolderPayload, String> {
+    let pb = PathBuf::from(&dir_path);
+    let normalized = normalize_local_path(&pb);
+
+    {
+        let guard = match allowed.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.contains(&normalized) {
+            return Err("安全限制：仅允许扫描通过拖拽传入的本地文件夹".to_string());
+        }
+    }
+
+    if !pb.exists() || !pb.is_dir() {
+        return Err("目标路径不是有效的本地文件夹".to_string());
+    }
+
+    let root_name = pb
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("导入目录")
+        .to_string();
+
+    let mut files = Vec::new();
+    scan_dir_recursive(&pb, &pb, 0, &mut files);
+
+    {
+        let mut guard = match allowed.0.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for f in &files {
+            guard.insert(f.local_path.clone());
+        }
+    }
+
+    Ok(ScannedDropFolderPayload { root_name, files })
+}
