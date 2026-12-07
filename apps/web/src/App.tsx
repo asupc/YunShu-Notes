@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Columns2, FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, Pin, RefreshCw, Settings, X } from 'lucide-react';
+import { Columns2, FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, Pin, RefreshCw, X } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { MarkdownEditor } from './components/MarkdownEditor';
 import { NoteEditor } from './components/NoteEditor';
@@ -106,6 +106,9 @@ export const App: React.FC = () => {
   const closeTab = useAppStore((s) => s.closeTab);
   const closeOtherTabs = useAppStore((s) => s.closeOtherTabs);
   const closeAllTabs = useAppStore((s) => s.closeAllTabs);
+  const closeLeftTabs = useAppStore((s) => s.closeLeftTabs);
+  const closeRightTabs = useAppStore((s) => s.closeRightTabs);
+  const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
   const pinnedTabIds = useAppStore((s) => s.pinnedTabIds);
   const togglePinTab = useAppStore((s) => s.togglePinTab);
   const reorderTabs = useAppStore((s) => s.reorderTabs);
@@ -164,17 +167,22 @@ export const App: React.FC = () => {
     void syncWatchedLocalMarkdownFiles(useAppStore.getState().workspaceKey);
     window.addEventListener('yunshu-native-file-drop', onNativeDrop);
     const onOpenSettings = () => setSettingsOpen(true);
+    const onPendingOpenFiles = () => {
+      void consumePendingLocalOpenFiles();
+    };
     const onOpenLocalOnly = (ev: Event) => {
       const detail = (ev as CustomEvent<LocalOnlyFileSession>).detail;
       if (detail?.localPath) setLocalOnlySession(detail);
     };
     window.addEventListener('yunshu-local-md-changed', onExternalMdChanged);
     window.addEventListener('yunshu-open-settings', onOpenSettings);
+    window.addEventListener('yunshu-pending-open-files', onPendingOpenFiles);
     window.addEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
     return () => {
       window.removeEventListener('yunshu-native-file-drop', onNativeDrop);
       window.removeEventListener('yunshu-local-md-changed', onExternalMdChanged);
       window.removeEventListener('yunshu-open-settings', onOpenSettings);
+      window.removeEventListener('yunshu-pending-open-files', onPendingOpenFiles);
       window.removeEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
     };
   }, [user]);
@@ -208,6 +216,20 @@ export const App: React.FC = () => {
   useEffect(() => {
     setLocalOnlySession(null);
   }, [activeNodeId, homeVisible]);
+
+  useEffect(() => {
+    if (!tabMenu) return;
+    const closeMenu = () => setTabMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setTabMenu(null);
+    };
+    window.addEventListener('click', closeMenu);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', closeMenu);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [tabMenu]);
 
   useEffect(() => {
     if (isSplitLayout && mobileDrawerOpen) {
@@ -444,16 +466,7 @@ export const App: React.FC = () => {
           </button>
 
           <span className="text-slate-500 hidden md:inline">{user.displayName}</span>
-                  <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-700 dark:text-slate-200 text-xs shrink-0"
-            title="系统设置（文件关联、云同步策略、外观与回收站）"
-          >
-            <Settings className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">设置</span>
-          </button>
-</div>
+        </div>
       </header>
 
       {/* 主体：PC/平板横屏常驻可调宽分栏 + 平板竖屏/手机侧滑抽屉 + 全宽编辑区 */}
@@ -545,6 +558,16 @@ export const App: React.FC = () => {
                           setDraggingTabId(null);
                         }}
                         onDragEnd={() => setDraggingTabId(null)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setTabMenu({ tabId: tn.id, x: e.clientX, y: e.clientY });
+                        }}
+                        onMouseDown={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                          }
+                        }}
                         onAuxClick={(e) => {
                           if (e.button === 1 && !isPinnedTab) {
                             e.preventDefault();
@@ -699,6 +722,99 @@ export const App: React.FC = () => {
 
       <SearchModal />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+
+      {tabMenu && (() => {
+        const idx = openTabIds.indexOf(tabMenu.tabId);
+        const isPinnedTarget = pinnedTabIds.includes(tabMenu.tabId);
+        const hasLeftClosable = openTabIds.slice(0, Math.max(0, idx)).some((id) => !pinnedTabIds.includes(id));
+        const hasRightClosable = idx >= 0 && openTabIds.slice(idx + 1).some((id) => !pinnedTabIds.includes(id));
+        const hasOtherClosable = openTabIds.some((id) => id !== tabMenu.tabId && !pinnedTabIds.includes(id));
+        const left = Math.min(tabMenu.x, window.innerWidth - 176);
+        const top = Math.min(tabMenu.y, window.innerHeight - 230);
+        return (
+          <div
+            style={{ left: `${left}px`, top: `${top}px` }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-40 py-1 rounded-lg bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-xl text-xs text-slate-700 dark:text-slate-200"
+          >
+            <button
+              type="button"
+              disabled={isPinnedTarget}
+              onClick={() => {
+                setTabMenu(null);
+                void flushCurrentEditor().then((ok) => {
+                  if (ok) closeTab(tabMenu.tabId);
+                });
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-40"
+            >
+              关闭当前
+            </button>
+            <button
+              type="button"
+              disabled={!hasLeftClosable}
+              onClick={() => {
+                setTabMenu(null);
+                void flushCurrentEditor().then((ok) => {
+                  if (ok) closeLeftTabs(tabMenu.tabId);
+                });
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-40"
+            >
+              关闭左侧
+            </button>
+            <button
+              type="button"
+              disabled={!hasRightClosable}
+              onClick={() => {
+                setTabMenu(null);
+                void flushCurrentEditor().then((ok) => {
+                  if (ok) closeRightTabs(tabMenu.tabId);
+                });
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-40"
+            >
+              关闭右侧
+            </button>
+            <button
+              type="button"
+              disabled={!hasOtherClosable}
+              onClick={() => {
+                setTabMenu(null);
+                void flushCurrentEditor().then((ok) => {
+                  if (ok) closeOtherTabs(tabMenu.tabId);
+                });
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-neutral-900 disabled:opacity-40"
+            >
+              关闭其他
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTabMenu(null);
+                void flushCurrentEditor().then((ok) => {
+                  if (ok) closeAllTabs();
+                });
+              }}
+              className="w-full text-left px-3 py-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/50"
+            >
+              关闭所有
+            </button>
+            <div className="my-1 border-t border-slate-200 dark:border-neutral-800" />
+            <button
+              type="button"
+              onClick={() => {
+                setTabMenu(null);
+                togglePinTab(tabMenu.tabId);
+              }}
+              className="w-full text-left px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-neutral-900"
+            >
+              {isPinnedTarget ? '取消固定标签' : '固定标签'}
+            </button>
+          </div>
+        );
+      })()}
       <TrashDrawer />
       <SyncCenterDrawer />
       <InboxDrawer />

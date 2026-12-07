@@ -45,6 +45,34 @@ import {
 const LAST_ACTIVE_PREFIX = 'yunshu_last_active_';
 const OPEN_TABS_PREFIX = 'yunshu_open_tabs_';
 const PINNED_TABS_PREFIX = 'yunshu_pinned_tabs_';
+const LOCAL_OPENED_FILES_KEY = 'yunshu_local_opened_files_v1';
+
+export interface LocalOpenedFileEntry {
+  id: string;
+  localPath: string;
+  fileName: string;
+  ext: string;
+  kind: 'text' | 'pdf' | 'office';
+  openedAt: string;
+}
+
+function loadLocalOpenedFiles(): LocalOpenedFileEntry[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_OPENED_FILES_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalOpenedFiles(list: LocalOpenedFileEntry[]): void {
+  try {
+    localStorage.setItem(LOCAL_OPENED_FILES_KEY, JSON.stringify(list.slice(0, 60)));
+  } catch {
+    /* ignore */
+  }
+}
 
 function getScopedPinnedTabs(workspaceKey: string | null): string[] {
   if (!workspaceKey) return [];
@@ -244,6 +272,7 @@ interface AppState {
   openTabIds: string[];
   pinnedTabIds: string[];
   splitNodeId: string | null;
+  localOpenedFiles: LocalOpenedFileEntry[];
   homeVisible: boolean;
   expandedIds: Record<string, boolean>;
   recents: RecentEntry[];
@@ -320,6 +349,11 @@ interface AppState {
   closeTab: (id: string) => void;
   closeOtherTabs: (id: string) => void;
   closeAllTabs: () => void;
+  closeLeftTabs: (id: string) => void;
+  closeRightTabs: (id: string) => void;
+  registerLocalOpenedFile: (entry: Omit<LocalOpenedFileEntry, 'id' | 'openedAt'>) => LocalOpenedFileEntry;
+  removeLocalOpenedFile: (localPath: string) => void;
+  clearLocalOpenedFiles: () => void;
   togglePinTab: (id: string) => void;
   reorderTabs: (fromId: string, toId: string) => void;
   setSplitNodeId: (id: string | null) => void;
@@ -380,6 +414,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   openTabIds: [],
   pinnedTabIds: [],
   splitNodeId: null,
+  localOpenedFiles: loadLocalOpenedFiles(),
   homeVisible: false,
   expandedIds: loadSavedExpandedIds(),
   recents: [],
@@ -1494,6 +1529,66 @@ export const useAppStore = create<AppState>((set, get) => ({
       homeVisible: nextActive === null,
       splitNodeId: null,
     });
+  },
+
+  closeLeftTabs: (targetId) => {
+    const wk = get().workspaceKey;
+    const tabs = get().openTabIds;
+    const idx = tabs.indexOf(targetId);
+    if (idx <= 0) return;
+    const pinnedSet = new Set(get().pinnedTabIds);
+    const nextTabs = tabs.filter((tid, i) => i >= idx || pinnedSet.has(tid));
+    const curActive = get().activeNodeId;
+    const nextActive = curActive && nextTabs.includes(curActive) ? curActive : targetId;
+    setScopedOpenTabs(wk, nextTabs);
+    setScopedLastActive(wk, nextActive);
+    set({
+      openTabIds: nextTabs,
+      activeNodeId: nextActive,
+      homeVisible: nextTabs.length === 0,
+    });
+  },
+
+  closeRightTabs: (targetId) => {
+    const wk = get().workspaceKey;
+    const tabs = get().openTabIds;
+    const idx = tabs.indexOf(targetId);
+    if (idx < 0 || idx >= tabs.length - 1) return;
+    const pinnedSet = new Set(get().pinnedTabIds);
+    const nextTabs = tabs.filter((tid, i) => i <= idx || pinnedSet.has(tid));
+    const curActive = get().activeNodeId;
+    const nextActive = curActive && nextTabs.includes(curActive) ? curActive : targetId;
+    setScopedOpenTabs(wk, nextTabs);
+    setScopedLastActive(wk, nextActive);
+    set({
+      openTabIds: nextTabs,
+      activeNodeId: nextActive,
+      homeVisible: nextTabs.length === 0,
+    });
+  },
+
+  registerLocalOpenedFile: (entry) => {
+    const id = `local:${entry.localPath}`;
+    const full: LocalOpenedFileEntry = {
+      ...entry,
+      id,
+      openedAt: new Date().toISOString(),
+    };
+    const nextList = [full, ...get().localOpenedFiles.filter((x) => x.localPath.toLowerCase() !== entry.localPath.toLowerCase())];
+    saveLocalOpenedFiles(nextList);
+    set({ localOpenedFiles: nextList });
+    return full;
+  },
+
+  removeLocalOpenedFile: (localPath) => {
+    const nextList = get().localOpenedFiles.filter((x) => x.localPath.toLowerCase() !== localPath.toLowerCase());
+    saveLocalOpenedFiles(nextList);
+    set({ localOpenedFiles: nextList });
+  },
+
+  clearLocalOpenedFiles: () => {
+    saveLocalOpenedFiles([]);
+    set({ localOpenedFiles: [] });
   },
 
   togglePinTab: (id) => {

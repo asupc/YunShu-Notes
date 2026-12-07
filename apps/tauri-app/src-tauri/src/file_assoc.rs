@@ -103,27 +103,28 @@ fn mime_for_ext(ext: &str) -> &'static str {
 }
 
 /// 从启动命令行参数中收集所有存在且受支持的本地文件路径
-pub fn collect_supported_file_args() -> Vec<String> {
+pub fn collect_supported_file_args_from_strs(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
-    for raw in std::env::args_os().skip(1) {
-        let s = raw.to_string_lossy();
-        if s.starts_with('-') {
+    for raw in args.iter().skip(1) {
+        if raw.starts_with('-') {
             continue;
         }
-        let candidate = PathBuf::from(&raw);
+        let candidate = PathBuf::from(raw);
         if candidate.is_file() && is_supported_extension(&candidate).is_some() {
-            let resolved = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-            let mut text = resolved.to_string_lossy().to_string();
-            // 去除 Windows canonicalize 产生的 \\?\ 前缀，便于展示与兼容
-            if let Some(stripped) = text.strip_prefix(r"\\?\") {
-                text = stripped.to_string();
-            }
+            let text = normalize_local_path(&candidate);
             if !out.contains(&text) {
                 out.push(text);
             }
         }
     }
     out
+}
+
+pub fn collect_supported_file_args() -> Vec<String> {
+    let args: Vec<String> = std::env::args_os()
+        .map(|s| s.to_string_lossy().to_string())
+        .collect();
+    collect_supported_file_args_from_strs(&args)
 }
 
 /// 取出启动时通过系统「打开方式」传入的待打开文件列表

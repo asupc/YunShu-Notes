@@ -45,3 +45,6 @@ strip = "symbols"
 # opt-level=0 下执行很慢，单独提到 2 可显著缩短 release 构建时间（不影响产物大小）
 [profile.release.build-override]
 opt-level = 2
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = "2"

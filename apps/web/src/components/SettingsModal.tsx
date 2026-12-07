@@ -175,7 +175,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             ))}
           </nav>
 
-          <div className="flex-1 min-w-0 overflow-y-auto p-4 sm:p-6 space-y-5">
+          <div className={`flex-1 min-w-0 p-4 sm:p-6 ${tab === 'sync_trash' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-5'}`}>
             {tab === 'file_assoc' && (
               <>
                 <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -406,7 +406,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             )}
 
             {tab === 'sync_trash' && (
-              <div className="space-y-5">
+              <div className="flex-1 min-h-0 flex flex-col gap-4">
                 <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 space-y-2 text-xs">
                   <div className="font-bold text-slate-900 dark:text-slate-100">账号与云端服务器</div>
                   <div className="text-slate-500">当前账号：{user?.displayName}（{user?.email}）</div>
@@ -447,8 +447,8 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                   </select>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 space-y-2.5">
-                  <div className="flex items-center justify-between">
+                <div className="flex-1 min-h-0 flex flex-col rounded-xl border border-slate-200 dark:border-neutral-800 p-4 gap-2.5 overflow-hidden">
+                  <div className="flex items-center justify-between shrink-0">
                     <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
                       本机已绑定双向同步文件（{localLinks.length}）
                     </div>
@@ -457,7 +457,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                   {localLinks.length === 0 ? (
                     <div className="text-xs text-slate-400 py-3">当前设备尚未绑定任何本地双向同步文件</div>
                   ) : (
-                    <div className="space-y-1.5 max-h-60 overflow-y-auto">
+                    <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-0.5">
                       {localLinks.map((link) => (
                         <div
                           key={link.nodeId}

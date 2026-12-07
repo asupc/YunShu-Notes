@@ -19,14 +19,18 @@ import {
   Moon,
   Pin,
   Plus,
+  HardDrive,
   Search,
+  Settings,
   Sun,
+  X,
   Trash2,
   Upload,
 } from 'lucide-react';
 import type { NodeMeta, NodeTreeItem, NodeType, TagSummary, WorkspaceSection } from '@yunshu/shared';
 import { api, sha256File } from '../lib/api';
 import { LOCAL_MD_LINKS_CHANGED_EVENT, listLocalMarkdownLinks, revealLocalMarkdownInExplorer, type LocalMarkdownLink } from '../lib/localMdSync';
+import { openLocalFileEntryFromDisk } from '../lib/localFileOpen';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
 import { ConfirmDialog, MoveNodeDialog, RenameDialog, type MoveFolderOption } from './AppDialog';
@@ -142,6 +146,16 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const isOffline = useAppStore((s) => s.isOffline);
   const [fileDropRoot, setFileDropRoot] = useState(false);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [localTabActive, setLocalTabActive] = useState(false);
+  const localOpenedFiles = useAppStore((s) => s.localOpenedFiles);
+  const removeLocalOpenedFile = useAppStore((s) => s.removeLocalOpenedFile);
+  const clearLocalOpenedFiles = useAppStore((s) => s.clearLocalOpenedFiles);
+
+  useEffect(() => {
+    const onLocalOpened = () => setLocalTabActive(true);
+    window.addEventListener('yunshu-open-local-only-file', onLocalOpened);
+    return () => window.removeEventListener('yunshu-open-local-only-file', onLocalOpened);
+  }, []);
   const [workspaceTags, setWorkspaceTags] = useState<TagSummary[]>([]);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
@@ -837,33 +851,53 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           <kbd className="px-1 py-0.5 text-[10px] bg-slate-100 dark:bg-neutral-800 rounded">Ctrl+K</kbd>
         </button>
 
-        {/* 笔记 / 文档 独立目录 Tab 切换 */}
-        <div className="grid grid-cols-2 p-0.5 rounded-lg bg-slate-200/70 dark:bg-neutral-900 border border-slate-200/80 dark:border-neutral-800">
+        {/* 笔记 / 文档 / 本地电脑 独立目录 Tab 切换 */}
+        <div className="grid grid-cols-3 p-0.5 rounded-lg bg-slate-200/70 dark:bg-neutral-900 border border-slate-200/80 dark:border-neutral-800">
           <button
             type="button"
-            onClick={() => setActiveTab('notes')}
-            className={`flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-colors ${
-              activeTab === 'notes'
+            onClick={() => {
+              setLocalTabActive(false);
+              setActiveTab('notes');
+            }}
+            className={`flex items-center justify-center gap-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+              !localTabActive && activeTab === 'notes'
                 ? 'bg-white dark:bg-black text-blue-600 dark:text-blue-400 shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5" />
+            <BookOpen className="w-3.5 h-3.5 shrink-0" />
             <span>笔记</span>
             <span className="text-[10px] opacity-70">{noteCount}</span>
           </button>
           <button
             type="button"
-            onClick={() => setActiveTab('docs')}
-            className={`flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-md transition-colors ${
-              activeTab === 'docs'
+            onClick={() => {
+              setLocalTabActive(false);
+              setActiveTab('docs');
+            }}
+            className={`flex items-center justify-center gap-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+              !localTabActive && activeTab === 'docs'
                 ? 'bg-white dark:bg-black text-blue-600 dark:text-blue-400 shadow-sm'
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
             }`}
           >
-            <Files className="w-3.5 h-3.5" />
+            <Files className="w-3.5 h-3.5 shrink-0" />
             <span>文档</span>
             <span className="text-[10px] opacity-70">{docCount}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setLocalTabActive(true)}
+            className={`flex items-center justify-center gap-1 py-1.5 text-xs font-medium rounded-md transition-colors ${
+              localTabActive
+                ? 'bg-white dark:bg-black text-amber-600 dark:text-amber-400 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+            }`}
+            title="本地电脑打开的文件（未自动上传至云端）"
+          >
+            <HardDrive className="w-3.5 h-3.5 shrink-0" />
+            <span>本地</span>
+            <span className="text-[10px] opacity-70">{localOpenedFiles.length}</span>
           </button>
         </div>
 
@@ -980,7 +1014,77 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           }}
           onDrop={(e) => void handleFileDropOnRoot(e)}
         >
-          {currentTree.length === 0 ? (
+          {localTabActive ? (
+            <div className="px-2 space-y-1">
+              <div className="px-1.5 py-1 flex items-center justify-between text-[11px] text-slate-400">
+                <span>本地电脑打开记录（不上传云端）</span>
+                {localOpenedFiles.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => clearLocalOpenedFiles()}
+                    className="hover:text-red-500"
+                    title="清空本地记录（不删除本机文件）"
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+              {localOpenedFiles.length === 0 ? (
+                <div className="px-3 py-8 text-center text-xs text-slate-400 leading-relaxed">
+                  暂无仅本地打开的文件
+                  <br />
+                  在「设置 → 文件关联与云同步」中关闭自动上传的类型，通过系统打开或拖入后会出现在这里
+                </div>
+              ) : (
+                localOpenedFiles.map((lf) => (
+                  <div
+                    key={lf.id}
+                    onClick={() => void openLocalFileEntryFromDisk(lf.localPath)}
+                    title={lf.localPath}
+                    className="group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-900 cursor-pointer"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                      {lf.kind === 'text' ? (
+                        <FileCode2 className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                      ) : lf.ext === 'xlsx' || lf.ext === 'xls' ? (
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 text-red-500 shrink-0" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{lf.fileName}</div>
+                        <div className="truncate text-[10px] text-slate-400 font-mono">{lf.localPath}</div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void revealLocalMarkdownInExplorer(lf.localPath);
+                        }}
+                        className="p-1 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-800 text-slate-500"
+                        title="打开所在本地目录"
+                      >
+                        <FolderOpen className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeLocalOpenedFile(lf.localPath);
+                        }}
+                        className="p-1 rounded hover:bg-red-100 dark:hover:bg-red-950/60 text-slate-400 hover:text-red-500"
+                        title="从本地列表移除"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : currentTree.length === 0 ? (
             <div className="px-4 py-8 text-center text-xs text-slate-400 leading-relaxed">
               {activeTab === 'notes' ? (
                 <>
@@ -1027,6 +1131,14 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
             title="回收站"
           >
             <Trash2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => window.dispatchEvent(new Event('yunshu-open-settings'))}
+            className="p-1.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-900"
+            title="系统设置（文件关联、云同步策略、外观与回收站）"
+          >
+            <Settings className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"

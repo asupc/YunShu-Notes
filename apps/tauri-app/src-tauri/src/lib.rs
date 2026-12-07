@@ -10,7 +10,35 @@ use tauri::{DragDropEvent, Manager, WindowEvent};
 pub fn run() {
     let initial_files = file_assoc::collect_supported_file_args();
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        // 将二次启动传入的文件路径转发给已有主实例并立即通知前端打开
+        let new_files = file_assoc::collect_supported_file_args_from_strs(&args);
+        if !new_files.is_empty() {
+            if let Some(pending) = app.try_state::<file_assoc::PendingOpenFiles>() {
+                let mut guard = match pending.0.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                for f in new_files {
+                    if !guard.contains(&f) {
+                        guard.push(f);
+                    }
+                }
+            }
+        }
+        // 唤起并聚焦已有主窗口，确保任何时候只存在一个进程
+        if let Some(win) = app.get_webview_window("main").or_else(|| app.webview_windows().values().next().cloned()) {
+            let _ = win.unminimize();
+            let _ = win.show();
+            let _ = win.set_focus();
+            let _ = win.eval("window.dispatchEvent(new Event('yunshu-pending-open-files'));");
+        }
+    }));
+
+    builder
         .manage(file_assoc::PendingOpenFiles(Mutex::new(initial_files)))
         .manage(file_assoc::AllowedDropPaths(Mutex::new(HashSet::new())))
         .manage(file_assoc::LocalMdWatcherState(Mutex::new(None)))

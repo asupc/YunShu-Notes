@@ -24,6 +24,69 @@ interface LocalOpenFilePayload {
  * 桌面端通过系统「打开方式」或双击 md / word / excel / pdf 启动云树笔记时，
  * 自动读取本地文件并导入打开到对应工作区（笔记区或文档区）。
  */
+
+function dispatchLocalOnlyFile(
+  filePath: string,
+  payload: LocalOpenFilePayload,
+  u8: Uint8Array,
+  kind: 'text' | 'pdf' | 'office'
+): void {
+  const ext = payload.ext.toLowerCase();
+  useAppStore.getState().registerLocalOpenedFile({
+    localPath: filePath,
+    fileName: payload.fileName,
+    ext,
+    kind,
+  });
+  let content = '';
+  let blobUrl: string | undefined;
+  if (kind === 'text') {
+    content = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  } else if (kind === 'pdf') {
+    const copy = new Uint8Array(u8.byteLength);
+    copy.set(u8);
+    blobUrl = URL.createObjectURL(new Blob([copy], { type: 'application/pdf' }));
+  }
+  window.dispatchEvent(
+    new CustomEvent('yunshu-open-local-only-file', {
+      detail: {
+        localPath: filePath,
+        fileName: payload.fileName,
+        ext,
+        kind,
+        content,
+        fileSize: u8.byteLength,
+        blobUrl,
+        rawBytes: kind === 'text' ? undefined : u8,
+        mimeType: payload.mimeType,
+      },
+    })
+  );
+}
+
+/**
+ * 从左侧「本地电脑」列表直接重新读取并打开本机文件
+ */
+export async function openLocalFileEntryFromDisk(localPath: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const payload = await tauriInvoke<LocalOpenFilePayload>('read_local_open_file', { path: localPath });
+    const u8 = new Uint8Array(payload.bytes);
+    const ext = payload.ext.toLowerCase();
+    const kind: 'text' | 'pdf' | 'office' = isTextSyncExtension(ext)
+      ? 'text'
+      : ext === 'pdf'
+      ? 'pdf'
+      : 'office';
+    dispatchLocalOnlyFile(localPath, payload, u8, kind);
+  } catch (err) {
+    useAppStore.getState().showTip(
+      err instanceof Error ? `打开本地文件失败：${err.message}` : '打开本地文件失败',
+      'error'
+    );
+  }
+}
+
 export async function consumePendingLocalOpenFiles(): Promise<void> {
   if (!isTauriRuntime()) return;
   const store = useAppStore.getState();
@@ -54,12 +117,8 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
 
         const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
         if (!shouldUploadExtToCloud(ext)) {
-          window.dispatchEvent(
-            new CustomEvent('yunshu-open-local-only-file', {
-              detail: { localPath: filePath, fileName: payload.fileName, ext, content: text },
-            })
-          );
-          useAppStore.getState().showTip(`已按设置为「.${ext}」仅本地打开（未上传云端）`);
+          dispatchLocalOnlyFile(filePath, payload, u8, 'text');
+          useAppStore.getState().showTip(`已在「本地电脑」中打开「${payload.fileName}」（未上传云端）`);
           continue;
         }
 
@@ -115,9 +174,8 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
       }
 
       if (!shouldUploadExtToCloud(ext)) {
-        useAppStore
-          .getState()
-          .showTip(`已按设置跳过自动上传「${payload.fileName}」到云端，可在「系统设置 → 文件关联与云同步」中开启`);
+        dispatchLocalOnlyFile(filePath, payload, u8, ext === 'pdf' ? 'pdf' : 'office');
+        useAppStore.getState().showTip(`已在「本地电脑」中打开「${payload.fileName}」（未上传云端）`);
         continue;
       }
       if (useAppStore.getState().isOffline) {
@@ -355,12 +413,8 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
 
         const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
         if (!shouldUploadExtToCloud(ext)) {
-          window.dispatchEvent(
-            new CustomEvent('yunshu-open-local-only-file', {
-              detail: { localPath: filePath, fileName: payload.fileName, ext, content: text },
-            })
-          );
-          useAppStore.getState().showTip(`已按设置为「.${ext}」仅本地打开（未上传云端）`);
+          dispatchLocalOnlyFile(filePath, payload, u8, 'text');
+          useAppStore.getState().showTip(`已在「本地电脑」中打开「${payload.fileName}」（未上传云端）`);
           continue;
         }
 
@@ -422,9 +476,8 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
 
       if (['docx', 'doc', 'xlsx', 'xls', 'pdf'].includes(ext)) {
         if (!shouldUploadExtToCloud(ext)) {
-          useAppStore
-            .getState()
-            .showTip(`已按设置跳过自动上传「${payload.fileName}」到云端，可在系统设置中开启`);
+          dispatchLocalOnlyFile(filePath, payload, u8, ext === 'pdf' ? 'pdf' : 'office');
+          useAppStore.getState().showTip(`已在「本地电脑」中打开「${payload.fileName}」（未上传云端）`);
           continue;
         }
         if (useAppStore.getState().isOffline) {
