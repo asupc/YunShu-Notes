@@ -51,6 +51,18 @@ export type MarkdownViewMode = 'edit' | 'split' | 'preview';
 
 const MD_VIEW_MODE_KEY = 'yunshu_md_view_mode';
 const MD_TOC_OPEN_KEY = 'yunshu_md_toc_open';
+const MD_TOC_WIDTH_KEY = 'yunshu_md_toc_width';
+const DEFAULT_TOC_WIDTH = 248;
+
+function loadSavedTocWidth(): number {
+  try {
+    const raw = Number(localStorage.getItem(MD_TOC_WIDTH_KEY));
+    if (Number.isFinite(raw) && raw >= 160 && raw <= 480) return raw;
+  } catch {
+    /* ignore */
+  }
+  return DEFAULT_TOC_WIDTH;
+}
 
 function loadSavedTocOpen(): boolean {
   try {
@@ -100,6 +112,10 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
 
   const [viewMode, setViewMode] = useState<MarkdownViewMode>(loadSavedMdViewMode);
   const [tocOpen, setTocOpen] = useState<boolean>(loadSavedTocOpen);
+  const [tocWidth, setTocWidth] = useState<number>(loadSavedTocWidth);
+  const [isResizingToc, setIsResizingToc] = useState<boolean>(false);
+  const latestTocWidthRef = useRef<number>(tocWidth);
+  latestTocWidthRef.current = tocWidth;
   const [activeHeadingIdx, setActiveHeadingIdx] = useState<number>(0);
   const [splitRatio, setSplitRatio] = useState<number>(50);
   const [title, setTitle] = useState(node.title);
@@ -562,12 +578,12 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
         void renderMermaidSvg(rawCode.trim(), diagramId, theme)
           .then((svg) => {
             if (cancelled) return;
-            body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="点击放大查看">${svg}</div>`;
+            body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="双击放大查看">${svg}</div>`;
             const host = body.querySelector('.mermaid-svg-host') as HTMLElement | null;
             const openZoom = () => {
               setLightbox({ kind: 'mermaid', svgHtml: svg, title: 'Mermaid 架构图预览' });
             };
-            if (host) host.onclick = openZoom;
+            if (host) host.ondblclick = openZoom;
             zoomBtn.disabled = false;
             zoomBtn.onclick = openZoom;
           })
@@ -691,6 +707,51 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     const maxPv = pv.scrollHeight - pv.clientHeight;
     if (maxTa > 0 && maxPv > 0) {
       pv.scrollTop = (ta.scrollTop / maxTa) * maxPv;
+    }
+  };
+
+  const handleTocResizeStart = (e: React.PointerEvent) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startW = latestTocWidthRef.current;
+    setIsResizingToc(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'col-resize';
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.cancelable) ev.preventDefault();
+      const maxAllowed = Math.min(480, Math.max(240, Math.floor(window.innerWidth * 0.45)));
+      const next = Math.max(160, Math.min(maxAllowed, Math.round(startW + (ev.clientX - startX))));
+      latestTocWidthRef.current = next;
+      setTocWidth(next);
+    };
+    const onUp = () => {
+      setIsResizingToc(false);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      try {
+        localStorage.setItem(MD_TOC_WIDTH_KEY, String(latestTocWidthRef.current));
+      } catch {
+        /* ignore */
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const handleResetTocWidth = () => {
+    latestTocWidthRef.current = DEFAULT_TOC_WIDTH;
+    setTocWidth(DEFAULT_TOC_WIDTH);
+    try {
+      localStorage.setItem(MD_TOC_WIDTH_KEY, String(DEFAULT_TOC_WIDTH));
+    } catch {
+      /* ignore */
     }
   };
 
@@ -1325,7 +1386,8 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
             />
             <aside
               aria-label="文档目录"
-              className="fixed md:static inset-y-0 left-0 z-40 md:z-auto w-[240px] lg:w-[256px] max-w-[78vw] h-full shrink-0 border-r border-slate-200 dark:border-neutral-800 bg-slate-50/95 md:bg-slate-50/60 dark:bg-neutral-950 flex flex-col overflow-hidden shadow-xl md:shadow-none"
+              style={{ width: `${tocWidth}px` }}
+              className="fixed md:relative inset-y-0 left-0 z-40 md:z-auto max-w-[78vw] h-full shrink-0 border-r border-slate-200 dark:border-neutral-800 bg-slate-50/95 md:bg-slate-50/60 dark:bg-neutral-950 flex flex-col overflow-hidden shadow-xl md:shadow-none"
             >
               <div className="px-3 py-2 border-b border-slate-200/80 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -1364,6 +1426,25 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
                   );
                 })}
               </nav>
+              {/* 桌面端目录右侧拖拽调宽手柄（双击恢复默认 248px） */}
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="拖拽调整文档目录宽度"
+                onPointerDown={handleTocResizeStart}
+                onDoubleClick={handleResetTocWidth}
+                style={{ touchAction: 'none' }}
+                title="左右拖动调整目录宽度（双击恢复默认）"
+                className="hidden md:flex group absolute top-0 -right-[4px] bottom-0 w-[8px] z-20 cursor-col-resize items-center justify-center"
+              >
+                <div
+                  className={`h-full transition-all ${
+                    isResizingToc
+                      ? 'w-[3px] bg-blue-500'
+                      : 'w-[2px] bg-transparent group-hover:bg-blue-500/70'
+                  }`}
+                />
+              </div>
             </aside>
           </>
         )}

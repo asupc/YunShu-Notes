@@ -147,10 +147,10 @@ const CodeBlockNodeView: React.FC<NodeViewProps> = ({ node, updateAttributes }) 
             ) : svgHtml ? (
               <div
                 className="mermaid-svg-host flex justify-center cursor-zoom-in"
-                onClick={() => {
+                onDoubleClick={() => {
                   setZoomOpen(true);
                 }}
-                title="点击放大查看"
+                title="双击放大查看"
                 dangerouslySetInnerHTML={{ __html: svgHtml }}
               />
             ) : (

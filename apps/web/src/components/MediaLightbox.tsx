@@ -12,7 +12,7 @@ interface MediaLightboxProps {
 }
 
 const MIN_SCALE = 0.25;
-const MAX_SCALE = 4;
+const MAX_SCALE = 6;
 
 export const MediaLightbox: React.FC<MediaLightboxProps> = ({
   open,
@@ -28,12 +28,52 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
   const [dragging, setDragging] = useState<boolean>(false);
   const dragStartRef = useRef<{ x: number; y: number; origX: number; origY: number } | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const mermaidBoxRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
     setScale(1);
     setOffset({ x: 0, y: 0 });
   }, [open, imageSrc, svgHtml]);
+
+  // 修复 Mermaid SVG 在 flex 容器内 width="100%" 塌缩成 300px 的问题：
+  // 读取 viewBox 真实宽高并按当前视口（88vw x 78vh）等比适配为清晰的 100% 基准尺寸
+  useEffect(() => {
+    if (!open || kind !== 'mermaid' || !svgHtml) return;
+    const box = mermaidBoxRef.current;
+    if (!box) return;
+    const svg = box.querySelector('svg');
+    if (!svg) return;
+
+    let vbW = 0;
+    let vbH = 0;
+    const vb = svg.getAttribute('viewBox');
+    if (vb) {
+      const parts = vb.trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+        vbW = parts[2];
+        vbH = parts[3];
+      }
+    }
+    if (!vbW || !vbH) {
+      const rect = svg.getBoundingClientRect();
+      vbW = rect.width || 900;
+      vbH = rect.height || 600;
+    }
+
+    const availW = Math.max(480, window.innerWidth * 0.88 - 48);
+    const availH = Math.max(360, window.innerHeight * 0.78 - 48);
+    const fitScale = Math.min(availW / vbW, availH / vbH);
+    const baseScale = fitScale < 1 ? fitScale : Math.min(fitScale, 1.35);
+    const targetW = Math.round(vbW * baseScale);
+    const targetH = Math.round(vbH * baseScale);
+
+    svg.style.maxWidth = 'none';
+    svg.style.width = `${targetW}px`;
+    svg.style.height = `${targetH}px`;
+    svg.setAttribute('width', String(targetW));
+    svg.setAttribute('height', String(targetH));
+  }, [open, kind, svgHtml]);
 
   useEffect(() => {
     if (!open) return;
@@ -181,7 +221,8 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
         >
           {kind === 'mermaid' && svgHtml ? (
             <div
-              className="mermaid-svg-host bg-white dark:bg-neutral-950 rounded-xl p-6 shadow-2xl border border-slate-200 dark:border-neutral-800"
+              ref={mermaidBoxRef}
+              className="bg-white dark:bg-neutral-950 rounded-xl p-6 shadow-2xl border border-slate-200 dark:border-neutral-800"
               dangerouslySetInnerHTML={{ __html: svgHtml }}
             />
           ) : imageSrc ? (
