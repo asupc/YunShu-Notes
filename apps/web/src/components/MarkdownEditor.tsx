@@ -47,6 +47,7 @@ import {
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import { useAppStore } from '../store/useAppStore';
 import { formatFileSize } from './FileAttachmentExtension';
+import { isCodeOrPlainTextFileName } from '../lib/appSettings';
 import { handleYunshuUri } from '../lib/deepLink';
 import { DocumentFindBar } from './DocumentFindBar';
 import { KnowledgeFooterBar } from './KnowledgeFooterBar';
@@ -127,6 +128,13 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const [title, setTitle] = useState(node.title);
   const [markdown, setMarkdown] = useState('');
   const [loadedNodeId, setLoadedNodeId] = useState<string | null>(null);
+
+  // 打开云同步的纯文本/源码文件（如 .txt / .java / .cs / .cpp / .cshtml / .html）时自动切至纯文本源码视图
+  useEffect(() => {
+    if (isCodeOrPlainTextFileName(node.title)) {
+      setViewMode('edit');
+    }
+  }, [node.id, node.title]);
   const [saveState, setSaveState] = useState<'synced' | 'saving_local' | 'saved_local' | 'local_error'>('synced');
   const [uploadingImg, setUploadingImg] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);

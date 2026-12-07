@@ -1,5 +1,6 @@
 import type { NodeType } from '@yunshu/shared';
 import { api, isTauriRuntime, tauriInvoke } from './api';
+import { isTextSyncExtension, shouldUploadExtToCloud } from './appSettings';
 import { markdownToHtml } from './markdown';
 import { findLocalMarkdownLinkByPath, saveLocalMarkdownLink, sha256Text } from './localMdSync';
 import { useAppStore } from '../store/useAppStore';
@@ -42,7 +43,7 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
       const u8 = new Uint8Array(payload.bytes);
       const ext = payload.ext.toLowerCase();
 
-      if (ext === 'md' || ext === 'markdown') {
+      if (isTextSyncExtension(ext)) {
         const wk = useAppStore.getState().workspaceKey;
         const existingLink = findLocalMarkdownLinkByPath(wk, filePath);
         if (existingLink && useAppStore.getState().nodes.some((n) => n.id === existingLink.nodeId)) {
@@ -52,8 +53,21 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
         }
 
         const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        const html = markdownToHtml(text);
-        const title = payload.fileName.replace(/\.(md|markdown)$/i, '') || '未命名 Markdown';
+        if (!shouldUploadExtToCloud(ext)) {
+          window.dispatchEvent(
+            new CustomEvent('yunshu-open-local-only-file', {
+              detail: { localPath: filePath, fileName: payload.fileName, ext, content: text },
+            })
+          );
+          useAppStore.getState().showTip(`已按设置为「.${ext}」仅本地打开（未上传云端）`);
+          continue;
+        }
+
+        const isMd = ext === 'md' || ext === 'markdown';
+        const html = isMd
+          ? markdownToHtml(text)
+          : `<pre><code>${text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</code></pre>`;
+        const title = isMd ? payload.fileName.replace(/\.(md|markdown)$/i, '') || '未命名 Markdown' : payload.fileName;
         const contentHash = await sha256Text(text);
 
         if (useAppStore.getState().isOffline) {
@@ -100,6 +114,12 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
         continue;
       }
 
+      if (!shouldUploadExtToCloud(ext)) {
+        useAppStore
+          .getState()
+          .showTip(`已按设置跳过自动上传「${payload.fileName}」到云端，可在「系统设置 → 文件关联与云同步」中开启`);
+        continue;
+      }
       if (useAppStore.getState().isOffline) {
         useAppStore.getState().showTip(`当前处于离线模式，暂无法导入文档「${payload.fileName}」`, 'error');
         continue;
@@ -324,7 +344,7 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
       const u8 = new Uint8Array(payload.bytes);
       const ext = payload.ext.toLowerCase();
 
-      if (ext === 'md' || ext === 'markdown') {
+      if (isTextSyncExtension(ext)) {
         const wk = useAppStore.getState().workspaceKey;
         const existingLink = findLocalMarkdownLinkByPath(wk, filePath);
         if (existingLink && useAppStore.getState().nodes.some((n) => n.id === existingLink.nodeId)) {
@@ -334,8 +354,21 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
         }
 
         const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        const html = markdownToHtml(text);
-        const title = payload.fileName.replace(/\.(md|markdown)$/i, '') || '未命名 Markdown';
+        if (!shouldUploadExtToCloud(ext)) {
+          window.dispatchEvent(
+            new CustomEvent('yunshu-open-local-only-file', {
+              detail: { localPath: filePath, fileName: payload.fileName, ext, content: text },
+            })
+          );
+          useAppStore.getState().showTip(`已按设置为「.${ext}」仅本地打开（未上传云端）`);
+          continue;
+        }
+
+        const isMd = ext === 'md' || ext === 'markdown';
+        const html = isMd
+          ? markdownToHtml(text)
+          : `<pre><code>${text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</code></pre>`;
+        const title = isMd ? payload.fileName.replace(/\.(md|markdown)$/i, '') || '未命名 Markdown' : payload.fileName;
         const contentHash = await sha256Text(text);
 
         const targetNode = resolvedFolderId
@@ -388,6 +421,12 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
       }
 
       if (['docx', 'doc', 'xlsx', 'xls', 'pdf'].includes(ext)) {
+        if (!shouldUploadExtToCloud(ext)) {
+          useAppStore
+            .getState()
+            .showTip(`已按设置跳过自动上传「${payload.fileName}」到云端，可在系统设置中开启`);
+          continue;
+        }
         if (useAppStore.getState().isOffline) {
           useAppStore.getState().showTip(`当前处于离线模式，暂无法拖入文档「${payload.fileName}」`, 'error');
           continue;

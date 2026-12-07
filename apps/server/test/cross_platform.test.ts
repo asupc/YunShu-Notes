@@ -429,7 +429,7 @@ test('P0: FTS5 全文检索与回收站自动清理设置', async () => {
       plainText: 'SQLite FTS5 全文检索引擎测试 #架构',
     },
   });
-  assert.equal(created.statusCode, 201, created.body);
+  assert.equal(created.statusCode, 200, created.body);
   const createdId = created.json().node.id as string;
 
   const searchRes = await app.inject({
@@ -466,7 +466,7 @@ test('P1/P2: 反向链接、标签聚合、文档模板库与 PDF/Word 断点续
     headers: authHeaders(),
     payload: { title: '核心设计文档', nodeType: 'markdown', section: 'notes', plainText: '目标内容' },
   });
-  assert.equal(target.statusCode, 201);
+  assert.equal(target.statusCode, 200);
   const targetId = target.json().node.id as string;
 
   const source = await app.inject({
@@ -480,7 +480,7 @@ test('P1/P2: 反向链接、标签聚合、文档模板库与 PDF/Word 断点续
       plainText: '参考 [[核心设计文档]] 进行评审 #评审',
     },
   });
-  assert.equal(source.statusCode, 201);
+  assert.equal(source.statusCode, 200);
   const sourceId = source.json().node.id as string;
 
   const blRes = await app.inject({

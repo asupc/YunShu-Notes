@@ -1,11 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Columns2, FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, Pin, RefreshCw, X } from 'lucide-react';
+import { Columns2, FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, Pin, RefreshCw, Settings, X } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { MarkdownEditor } from './components/MarkdownEditor';
 import { NoteEditor } from './components/NoteEditor';
 import { FolderGridView } from './components/FolderGridView';
 import { OfficePreview } from './components/OfficePreview';
+import { LocalTextEditor, type LocalOnlyFileSession } from './components/LocalTextEditor';
 import { SearchModal } from './components/SearchModal';
+import { SettingsModal } from './components/SettingsModal';
 import { SplitPreviewPane } from './components/SplitPreviewPane';
 import { InboxDrawer } from './components/InboxDrawer';
 import { SyncCenterDrawer } from './components/SyncCenterDrawer';
@@ -110,6 +112,8 @@ export const App: React.FC = () => {
   const splitNodeId = useAppStore((s) => s.splitNodeId);
   const setSplitNodeId = useAppStore((s) => s.setSplitNodeId);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [localOnlySession, setLocalOnlySession] = useState<LocalOnlyFileSession | null>(null);
   const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const setMobileDrawerOpen = useAppStore((s) => s.setMobileDrawerOpen);
@@ -159,10 +163,19 @@ export const App: React.FC = () => {
     };
     void syncWatchedLocalMarkdownFiles(useAppStore.getState().workspaceKey);
     window.addEventListener('yunshu-native-file-drop', onNativeDrop);
+    const onOpenSettings = () => setSettingsOpen(true);
+    const onOpenLocalOnly = (ev: Event) => {
+      const detail = (ev as CustomEvent<LocalOnlyFileSession>).detail;
+      if (detail?.localPath) setLocalOnlySession(detail);
+    };
     window.addEventListener('yunshu-local-md-changed', onExternalMdChanged);
+    window.addEventListener('yunshu-open-settings', onOpenSettings);
+    window.addEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
     return () => {
       window.removeEventListener('yunshu-native-file-drop', onNativeDrop);
       window.removeEventListener('yunshu-local-md-changed', onExternalMdChanged);
+      window.removeEventListener('yunshu-open-settings', onOpenSettings);
+      window.removeEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
     };
   }, [user]);
 
@@ -191,6 +204,10 @@ export const App: React.FC = () => {
       window.clearInterval(timer);
     };
   }, [user, isOffline, hasActionablePending, authExpired, needsServerUpgrade, tryReconnect]);
+
+  useEffect(() => {
+    setLocalOnlySession(null);
+  }, [activeNodeId, homeVisible]);
 
   useEffect(() => {
     if (isSplitLayout && mobileDrawerOpen) {
@@ -427,7 +444,16 @@ export const App: React.FC = () => {
           </button>
 
           <span className="text-slate-500 hidden md:inline">{user.displayName}</span>
-        </div>
+                  <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-700 dark:text-slate-200 text-xs shrink-0"
+            title="系统设置（文件关联、云同步策略、外观与回收站）"
+          >
+            <Settings className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">设置</span>
+          </button>
+</div>
       </header>
 
       {/* 主体：PC/平板横屏常驻可调宽分栏 + 平板竖屏/手机侧滑抽屉 + 全宽编辑区 */}
@@ -626,8 +652,17 @@ export const App: React.FC = () => {
 
           <div className="flex-1 min-h-0 flex overflow-hidden">
             <div className="flex-1 min-w-0 h-full flex overflow-hidden">
-              <EditorErrorBoundary resetKey={activeNode?.id ?? ''}>
-                {!activeNode || homeVisible ? (
+              <EditorErrorBoundary resetKey={localOnlySession?.localPath ?? activeNode?.id ?? ''}>
+                {localOnlySession ? (
+                  <LocalTextEditor
+                    session={localOnlySession}
+                    onClose={() => setLocalOnlySession(null)}
+                    onPromotedToCloud={(nodeId) => {
+                      setLocalOnlySession(null);
+                      selectNode(nodeId, { recordRecent: true });
+                    }}
+                  />
+                ) : !activeNode || homeVisible ? (
                   <WorkspaceHome />
                 ) : activeNode.nodeType === 'folder' ? (
                   <FolderGridView folder={activeNode} />
@@ -663,6 +698,7 @@ export const App: React.FC = () => {
       </div>
 
       <SearchModal />
+      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <TrashDrawer />
       <SyncCenterDrawer />
       <InboxDrawer />

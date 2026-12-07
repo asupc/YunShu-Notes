@@ -1,0 +1,249 @@
+export interface FileTypeGroupDef {
+  id: string;
+  label: string;
+  description: string;
+  extensions: string[];
+  defaultUploadToCloud: boolean;
+  defaultRegisterAssoc: boolean;
+  supportsTwoWayTextSync: boolean;
+}
+
+export const FILE_TYPE_GROUPS: FileTypeGroupDef[] = [
+  {
+    id: 'markdown',
+    label: 'Markdown 文档',
+    description: '支持本地与云端双向实时同步、三方冲突解决与图表渲染',
+    extensions: ['md', 'markdown'],
+    defaultUploadToCloud: true,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: true,
+  },
+  {
+    id: 'plain_text',
+    label: '纯文本与日志',
+    description: '打开后可选择同步至云端（同 Markdown 双向同步）或仅本地编辑',
+    extensions: ['txt', 'log', 'csv'],
+    defaultUploadToCloud: true,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: true,
+  },
+  {
+    id: 'config',
+    label: '配置与结构化数据',
+    description: 'JSON / XML / YAML / INI / TOML 等配置文件',
+    extensions: ['json', 'xml', 'yaml', 'yml', 'ini', 'toml', 'properties', 'conf', 'cfg', 'env'],
+    defaultUploadToCloud: false,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: true,
+  },
+  {
+    id: 'code_backend',
+    label: '后端与系统源码',
+    description: 'Java / C# / C++ / C / Python / Rust / Go / SQL / Shell 等',
+    extensions: [
+      'java',
+      'cs',
+      'cpp',
+      'cc',
+      'cxx',
+      'c',
+      'h',
+      'hpp',
+      'py',
+      'rs',
+      'go',
+      'rb',
+      'php',
+      'sql',
+      'sh',
+      'bash',
+      'bat',
+      'cmd',
+      'ps1',
+    ],
+    defaultUploadToCloud: false,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: true,
+  },
+  {
+    id: 'code_web',
+    label: '前端与页面模板',
+    description: 'CSHTML / HTML / CSS / JS / TS / Vue / Svelte 等',
+    extensions: [
+      'cshtml',
+      'razor',
+      'html',
+      'htm',
+      'css',
+      'scss',
+      'less',
+      'js',
+      'mjs',
+      'cjs',
+      'ts',
+      'tsx',
+      'jsx',
+      'vue',
+      'svelte',
+    ],
+    defaultUploadToCloud: false,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: true,
+  },
+  {
+    id: 'word',
+    label: 'Word 文档',
+    description: '支持在线预览、ONLYOFFICE 编辑、断点续读与划词摘录回链',
+    extensions: ['docx', 'doc'],
+    defaultUploadToCloud: true,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: false,
+  },
+  {
+    id: 'excel',
+    label: 'Excel 表格',
+    description: '支持多 Sheet 零依赖在线预览与本机 Office 联动回传',
+    extensions: ['xlsx', 'xls'],
+    defaultUploadToCloud: true,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: false,
+  },
+  {
+    id: 'pdf',
+    label: 'PDF 文档',
+    description: '支持高清阅读、页码断点续读与摘录回链',
+    extensions: ['pdf'],
+    defaultUploadToCloud: true,
+    defaultRegisterAssoc: true,
+    supportsTwoWayTextSync: false,
+  },
+];
+
+export interface FileTypeGroupSetting {
+  uploadToCloud: boolean;
+  registerAssoc: boolean;
+}
+
+export interface YunShuAppSettings {
+  defaultMarkdownViewMode: 'edit' | 'split' | 'preview';
+  groupRules: Record<string, FileTypeGroupSetting>;
+  /** 按具体扩展名（不含点、小写）独立覆写是否打开后上传云端 */
+  extUploadOverrides: Record<string, boolean>;
+}
+
+const SETTINGS_STORAGE_KEY = 'yunshu_app_settings_v1';
+export const APP_SETTINGS_CHANGED_EVENT = 'yunshu-app-settings-changed';
+
+export const TEXT_SYNC_EXT_SET = new Set(
+  FILE_TYPE_GROUPS.filter((g) => g.supportsTwoWayTextSync).flatMap((g) => g.extensions)
+);
+
+export function buildDefaultSettings(): YunShuAppSettings {
+  const groupRules: Record<string, FileTypeGroupSetting> = {};
+  for (const g of FILE_TYPE_GROUPS) {
+    groupRules[g.id] = {
+      uploadToCloud: g.defaultUploadToCloud,
+      registerAssoc: g.defaultRegisterAssoc,
+    };
+  }
+  const savedMode = localStorage.getItem('yunshu_md_view_mode');
+  const defaultMarkdownViewMode =
+    savedMode === 'edit' || savedMode === 'split' || savedMode === 'preview' ? savedMode : 'split';
+  return {
+    defaultMarkdownViewMode,
+    groupRules,
+    extUploadOverrides: {},
+  };
+}
+
+export function loadAppSettings(): YunShuAppSettings {
+  const defaults = buildDefaultSettings();
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<YunShuAppSettings>;
+    const mergedRules: Record<string, FileTypeGroupSetting> = { ...defaults.groupRules };
+    if (parsed.groupRules && typeof parsed.groupRules === 'object') {
+      for (const g of FILE_TYPE_GROUPS) {
+        const cur = parsed.groupRules[g.id];
+        if (cur && typeof cur === 'object') {
+          mergedRules[g.id] = {
+            uploadToCloud: typeof cur.uploadToCloud === 'boolean' ? cur.uploadToCloud : g.defaultUploadToCloud,
+            registerAssoc: typeof cur.registerAssoc === 'boolean' ? cur.registerAssoc : g.defaultRegisterAssoc,
+          };
+        }
+      }
+    }
+    const extUploadOverrides: Record<string, boolean> = {};
+    if (parsed.extUploadOverrides && typeof parsed.extUploadOverrides === 'object') {
+      for (const [k, v] of Object.entries(parsed.extUploadOverrides)) {
+        if (typeof v === 'boolean') extUploadOverrides[k.toLowerCase()] = v;
+      }
+    }
+    return {
+      defaultMarkdownViewMode:
+        parsed.defaultMarkdownViewMode === 'edit' ||
+        parsed.defaultMarkdownViewMode === 'split' ||
+        parsed.defaultMarkdownViewMode === 'preview'
+          ? parsed.defaultMarkdownViewMode
+          : defaults.defaultMarkdownViewMode,
+      groupRules: mergedRules,
+      extUploadOverrides,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveAppSettings(next: YunShuAppSettings): YunShuAppSettings {
+  try {
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+    localStorage.setItem('yunshu_md_view_mode', next.defaultMarkdownViewMode);
+  } catch {
+    /* ignore */
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(APP_SETTINGS_CHANGED_EVENT, { detail: next }));
+  }
+  return next;
+}
+
+export function isTextSyncExtension(ext: string): boolean {
+  return TEXT_SYNC_EXT_SET.has(ext.trim().replace(/^\./, '').toLowerCase());
+}
+
+export function isCodeOrPlainTextFileName(titleOrName: string): boolean {
+  const m = titleOrName.trim().toLowerCase().match(/\.([a-z0-9]+)$/);
+  if (!m) return false;
+  const ext = m[1];
+  return TEXT_SYNC_EXT_SET.has(ext) && ext !== 'md' && ext !== 'markdown';
+}
+
+export function findGroupForExt(ext: string): FileTypeGroupDef | null {
+  const clean = ext.trim().replace(/^\./, '').toLowerCase();
+  return FILE_TYPE_GROUPS.find((g) => g.extensions.includes(clean)) ?? null;
+}
+
+/**
+ * 判断指定扩展名在通过系统打开方式或拖拽打开时，是否自动上传到云端（并开启本地+云双向同步）
+ */
+export function shouldUploadExtToCloud(ext: string, settings?: YunShuAppSettings): boolean {
+  const s = settings ?? loadAppSettings();
+  const clean = ext.trim().replace(/^\./, '').toLowerCase();
+  if (typeof s.extUploadOverrides[clean] === 'boolean') {
+    return s.extUploadOverrides[clean];
+  }
+  const group = findGroupForExt(clean);
+  if (!group) return false;
+  return s.groupRules[group.id]?.uploadToCloud ?? group.defaultUploadToCloud;
+}
+
+export function getRegisteredAssociationExtensions(settings?: YunShuAppSettings): string[] {
+  const s = settings ?? loadAppSettings();
+  const exts: string[] = [];
+  for (const g of FILE_TYPE_GROUPS) {
+    const enabled = s.groupRules[g.id]?.registerAssoc ?? g.defaultRegisterAssoc;
+    if (enabled) exts.push(...g.extensions);
+  }
+  return Array.from(new Set(exts));
+}

@@ -37,7 +37,25 @@ pub struct LocalMarkdownWriteResult {
     pub size: u64,
 }
 
-const SUPPORTED_EXTS: &[&str] = &["md", "markdown", "docx", "doc", "xlsx", "xls", "pdf"];
+const TEXT_SYNC_EXTS: &[&str] = &[
+    "md", "markdown",
+    "txt", "log", "csv",
+    "json", "xml", "yaml", "yml", "ini", "toml", "properties", "conf", "cfg", "env",
+    "java", "cs", "cpp", "cc", "cxx", "c", "h", "hpp",
+    "cshtml", "razor", "html", "htm", "css", "scss", "less",
+    "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte",
+    "py", "rs", "go", "rb", "php", "sql", "sh", "bash", "bat", "cmd", "ps1",
+];
+const SUPPORTED_EXTS: &[&str] = &[
+    "md", "markdown",
+    "txt", "log", "csv",
+    "json", "xml", "yaml", "yml", "ini", "toml", "properties", "conf", "cfg", "env",
+    "java", "cs", "cpp", "cc", "cxx", "c", "h", "hpp",
+    "cshtml", "razor", "html", "htm", "css", "scss", "less",
+    "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte",
+    "py", "rs", "go", "rb", "php", "sql", "sh", "bash", "bat", "cmd", "ps1",
+    "docx", "doc", "xlsx", "xls", "pdf",
+];
 const MAX_LOCAL_OPEN_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
 const MAX_LOCAL_MD_BYTES: u64 = 20 * 1024 * 1024; // 20 MB
 
@@ -56,8 +74,8 @@ fn ensure_markdown_path(path: &Path) -> Result<(), String> {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if ext != "md" && ext != "markdown" {
-        return Err("安全限制：本地双向同步仅支持 .md / .markdown 文件".to_string());
+    if !TEXT_SYNC_EXTS.contains(&ext.as_str()) {
+        return Err(format!("安全限制：本地双向同步暂不支持 .{ext} 文件"));
     }
     Ok(())
 }
@@ -802,4 +820,54 @@ pub fn scan_local_drop_folder(
     }
 
     Ok(ScannedDropFolderPayload { root_name, files })
+}
+
+
+/// 允许用户在设置页面按勾选的扩展名列表即时刷新 Windows 当前用户文件关联（HKCU，无需管理员权限）
+#[tauri::command]
+pub fn apply_windows_file_associations(extensions: Vec<String>) -> Result<usize, String> {
+    let clean_exts: Vec<String> = extensions
+        .into_iter()
+        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && SUPPORTED_EXTS.contains(&e.as_str()))
+        .collect();
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+        let exe_path = std::env::current_exe().map_err(|e| format!("获取程序路径失败：{e}"))?;
+        let exe_str = exe_path.to_string_lossy().to_string();
+        let open_cmd = format!("\"{exe_str}\" \"%1\"");
+        let icon_val = format!("\"{exe_str}\",0");
+
+        let run_reg = |args: &[&str]| {
+            let _ = Command::new("reg")
+                .args(args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        };
+
+        run_reg(&["add", r"HKCU\Software\Classes\YunShuNotes.Document", "/ve", "/d", "云树笔记文档", "/f"]);
+        run_reg(&["add", r"HKCU\Software\Classes\YunShuNotes.Document\DefaultIcon", "/ve", "/d", &icon_val, "/f"]);
+        run_reg(&["add", r"HKCU\Software\Classes\YunShuNotes.Document\shell\open\command", "/ve", "/d", &open_cmd, "/f"]);
+        run_reg(&["add", r"HKCU\Software\YunShuNotes\Capabilities", "/v", "ApplicationName", "/d", "云树笔记", "/f"]);
+        run_reg(&["add", r"HKCU\Software\YunShuNotes\Capabilities", "/v", "ApplicationDescription", "/d", "云树笔记 — 跨端无限层级笔记、代码文本与 Office / PDF 文档管理", "/f"]);
+        run_reg(&["add", r"HKCU\Software\RegisteredApplications", "/v", "YunShuNotes", "/d", r"Software\YunShuNotes\Capabilities", "/f"]);
+
+        for ext in &clean_exts {
+            let dot_ext = format!(".{ext}");
+            let open_with_key = format!(r"HKCU\Software\Classes\{dot_ext}\OpenWithProgids");
+            run_reg(&["add", &open_with_key, "/v", "YunShuNotes.Document", "/t", "REG_NONE", "/f"]);
+            run_reg(&["add", r"HKCU\Software\YunShuNotes\Capabilities\FileAssociations", "/v", &dot_ext, "/d", "YunShuNotes.Document", "/f"]);
+        }
+        return Ok(clean_exts.len());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(clean_exts.len())
+    }
 }

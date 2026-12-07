@@ -11,6 +11,7 @@ import {
   Moon,
   RefreshCw,
   Search,
+  Settings,
   Sun,
   Trash2,
   X,
@@ -187,6 +188,14 @@ export const SearchModal: React.FC = () => {
         keywords: 'trash 回收站 删除 恢复',
         icon: <Trash2 className="w-4 h-4 text-red-500 shrink-0" />,
         run: () => setTrashOpen(true),
+      },
+      {
+        id: 'cmd-settings',
+        label: '打开系统设置',
+        hint: '配置文件关联、按类型云端同步策略、外观与回收站',
+        keywords: 'settings 设置 配置 文件关联 打开方式',
+        icon: <Settings className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />,
+        run: () => window.dispatchEvent(new Event('yunshu-open-settings')),
       },
       {
         id: 'cmd-theme',
