@@ -56,11 +56,15 @@ export interface LocalOpenedFileEntry {
   openedAt: string;
 }
 
+function sortLocalOpenedFilesByTime(list: LocalOpenedFileEntry[]): LocalOpenedFileEntry[] {
+  return [...list].sort((a, b) => (a.openedAt || '').localeCompare(b.openedAt || ''));
+}
+
 function loadLocalOpenedFiles(): LocalOpenedFileEntry[] {
   try {
     const raw = localStorage.getItem(LOCAL_OPENED_FILES_KEY);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? sortLocalOpenedFilesByTime(parsed) : [];
   } catch {
     return [];
   }
@@ -1588,12 +1592,32 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   registerLocalOpenedFile: (entry) => {
     const id = `local:${entry.localPath}`;
+    const existingList = get().localOpenedFiles;
+    const existingIdx = existingList.findIndex((x) => x.localPath.toLowerCase() === entry.localPath.toLowerCase());
+    if (existingIdx >= 0) {
+      // 已在列表中时保持原打开时间与显示顺序，不因点击激活而移动位置
+      const prev = existingList[existingIdx];
+      const updated: LocalOpenedFileEntry = {
+        ...prev,
+        fileName: entry.fileName,
+        ext: entry.ext,
+        kind: entry.kind,
+      };
+      if (prev.fileName !== updated.fileName || prev.ext !== updated.ext || prev.kind !== updated.kind) {
+        const nextList = [...existingList];
+        nextList[existingIdx] = updated;
+        saveLocalOpenedFiles(nextList);
+        set({ localOpenedFiles: nextList });
+      }
+      return updated;
+    }
+
     const full: LocalOpenedFileEntry = {
       ...entry,
       id,
       openedAt: new Date().toISOString(),
     };
-    const nextList = [full, ...get().localOpenedFiles.filter((x) => x.localPath.toLowerCase() !== entry.localPath.toLowerCase())];
+    const nextList = sortLocalOpenedFilesByTime([...existingList, full]);
     saveLocalOpenedFiles(nextList);
     set({ localOpenedFiles: nextList });
     return full;
