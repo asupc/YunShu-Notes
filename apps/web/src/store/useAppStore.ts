@@ -552,7 +552,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         activeTab: nextTab,
         activeNodeId: nextActiveId,
         openTabIds: (() => {
+          const localIdSet = new Set(loadLocalOpenedFiles().map((f) => f.id));
           const saved = getScopedOpenTabs(lastWk).filter((id) => {
+            if (id.startsWith('local:')) return localIdSet.has(id);
             const n = byId.get(id);
             return Boolean(n && n.nodeType !== 'folder');
           });
@@ -706,7 +708,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       const state = get();
       let nextActiveId = state.activeNodeId;
-      if (nextActiveId && !byId.has(nextActiveId)) {
+      if (nextActiveId && !nextActiveId.startsWith('local:') && !byId.has(nextActiveId)) {
         nextActiveId = null;
         setScopedLastActive(workspaceKey, null);
       }
@@ -741,8 +743,10 @@ export const useAppStore = create<AppState>((set, get) => ({
         saveExpandedIds(nextExpanded);
       }
 
+      const localIdSet = new Set(state.localOpenedFiles.map((f) => f.id));
       const baseTabs = state.openTabIds.length > 0 ? state.openTabIds : getScopedOpenTabs(workspaceKey);
       const validTabs = baseTabs.filter((id) => {
+        if (id.startsWith('local:')) return localIdSet.has(id);
         const n = byId.get(id);
         return Boolean(n && n.nodeType !== 'folder');
       });
@@ -1395,13 +1399,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     const ops = await get().refreshDurableOps();
     const overlaid = overlayPendingOpsOnNodes(get().nodes, ops);
     const validIdSet = new Set(overlaid.map((n) => n.id));
-    const nextTabs = get().openTabIds.filter((tid) => validIdSet.has(tid));
+    const localIdSet = new Set(get().localOpenedFiles.map((f) => f.id));
+    const nextTabs = get().openTabIds.filter((tid) => (tid.startsWith('local:') ? localIdSet.has(tid) : validIdSet.has(tid)));
     setScopedOpenTabs(wk, nextTabs);
     const prevActiveId = get().activeNodeId;
-    const nextActiveId =
-      prevActiveId && validIdSet.has(prevActiveId)
-        ? prevActiveId
-        : nextTabs[nextTabs.length - 1] ?? null;
+    const prevStillValid = prevActiveId
+      ? prevActiveId.startsWith('local:')
+        ? localIdSet.has(prevActiveId)
+        : validIdSet.has(prevActiveId)
+      : false;
+    const nextActiveId = prevStillValid ? prevActiveId : nextTabs[nextTabs.length - 1] ?? null;
     setScopedLastActive(wk, nextActiveId);
     set({
       nodes: overlaid,
@@ -1443,7 +1450,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         saveExpandedIds(nextExpanded);
       }
       let nextTabs = s.openTabIds;
-      if (id && target && target.nodeType !== 'folder') {
+      const isLocal = Boolean(id && id.startsWith('local:'));
+      if (id && (isLocal || (target && target.nodeType !== 'folder'))) {
         if (!s.openTabIds.includes(id)) {
           nextTabs = [...s.openTabIds, id].slice(-20);
           setScopedOpenTabs(wk, nextTabs);
@@ -1492,9 +1500,20 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (activeNodeId === id && !homeVisible) {
       const nextId = nextTabs[idx] ?? nextTabs[idx - 1] ?? null;
       setScopedLastActive(wk, nextId);
+      const nextNode = nextId && !nextId.startsWith('local:') ? get().nodes.find((n) => n.id === nextId) : null;
+      const nextSection: WorkspaceSection = nextNode
+        ? nextNode.section === 'docs'
+          ? 'docs'
+          : 'notes'
+        : get().activeTab;
+      if (nextSection !== get().activeTab) localStorage.setItem(ACTIVE_TAB_KEY, nextSection);
+      const nextExpanded = nextNode ? expandAncestors(get().nodes, nextNode.id, get().expandedIds) : get().expandedIds;
+      if (nextExpanded !== get().expandedIds) saveExpandedIds(nextExpanded);
       set({
         openTabIds: nextTabs,
         activeNodeId: nextId,
+        activeTab: nextSection,
+        expandedIds: nextExpanded,
         homeVisible: nextId === null,
       });
     } else {
@@ -1581,14 +1600,29 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   removeLocalOpenedFile: (localPath) => {
+    const targetId = `local:${localPath}`;
     const nextList = get().localOpenedFiles.filter((x) => x.localPath.toLowerCase() !== localPath.toLowerCase());
     saveLocalOpenedFiles(nextList);
     set({ localOpenedFiles: nextList });
+    if (get().openTabIds.includes(targetId)) {
+      get().closeTab(targetId);
+    }
   },
 
   clearLocalOpenedFiles: () => {
+    const wk = get().workspaceKey;
     saveLocalOpenedFiles([]);
-    set({ localOpenedFiles: [] });
+    const nextTabs = get().openTabIds.filter((tid) => !tid.startsWith('local:'));
+    const curActive = get().activeNodeId;
+    const nextActive = curActive && curActive.startsWith('local:') ? nextTabs[nextTabs.length - 1] ?? null : curActive;
+    setScopedOpenTabs(wk, nextTabs);
+    setScopedLastActive(wk, nextActive);
+    set({
+      localOpenedFiles: [],
+      openTabIds: nextTabs,
+      activeNodeId: nextActive,
+      homeVisible: nextActive === null,
+    });
   },
 
   togglePinTab: (id) => {
