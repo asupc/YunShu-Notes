@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BookmarkPlus, ChevronDown, ChevronUp, Hash, Link2, Plus, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Hash, Link2, Plus, X } from 'lucide-react';
 import type { BacklinkItem } from '@yunshu/shared';
 import { api } from '../lib/api';
 import { useAppStore } from '../store/useAppStore';
@@ -9,16 +9,12 @@ export const TAGS_CHANGED_EVENT = 'yunshu-tags-changed';
 interface Props {
   nodeId: string;
   nodeTitle: string;
-  nodeType: 'note' | 'markdown';
-  getCurrentContent: () => { contentHtml: string; plainText: string };
   contentVersionKey: string | number;
 }
 
 export const KnowledgeFooterBar: React.FC<Props> = ({
   nodeId,
   nodeTitle,
-  nodeType,
-  getCurrentContent,
   contentVersionKey,
 }) => {
   const isOffline = useAppStore((s) => s.isOffline);
@@ -32,7 +28,6 @@ export const KnowledgeFooterBar: React.FC<Props> = ({
   const [tagInput, setTagInput] = useState('');
   const [backlinks, setBacklinks] = useState<BacklinkItem[]>([]);
   const [backlinksOpen, setBacklinksOpen] = useState(false);
-  const [savingTpl, setSavingTpl] = useState(false);
 
   const refreshMeta = useCallback(async () => {
     if (isOffline || nodeId.startsWith('tmp_')) return;
@@ -83,28 +78,6 @@ export const KnowledgeFooterBar: React.FC<Props> = ({
       window.dispatchEvent(new Event(TAGS_CHANGED_EVENT));
     } catch (err) {
       showTip(err instanceof Error ? err.message : '移除标签失败', 'error');
-    }
-  };
-
-  const handleSaveAsTemplate = async () => {
-    if (isOffline) {
-      showTip('离线模式下暂无法保存模板', 'error');
-      return;
-    }
-    setSavingTpl(true);
-    try {
-      const { contentHtml, plainText } = getCurrentContent();
-      await api.createTemplate({
-        title: `${nodeTitle || '未命名'} 模板`,
-        nodeType,
-        contentHtml,
-        plainText,
-      });
-      showTip(`已将「${nodeTitle || '当前文档'}」存为模板`);
-    } catch (err) {
-      showTip(err instanceof Error ? err.message : '保存模板失败', 'error');
-    } finally {
-      setSavingTpl(false);
     }
   };
 
@@ -180,17 +153,6 @@ export const KnowledgeFooterBar: React.FC<Props> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <button
-            type="button"
-            disabled={savingTpl || isOffline}
-            onClick={() => void handleSaveAsTemplate()}
-            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-neutral-800 disabled:opacity-40"
-            title="将当前文档保存为可复用模板"
-          >
-            <BookmarkPlus className="w-3 h-3" />
-            <span>存为模板</span>
-          </button>
-
           <button
             type="button"
             onClick={() => setBacklinksOpen((v) => !v)}

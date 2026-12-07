@@ -253,16 +253,6 @@ export interface TagSummary {
   nodeIds: string[];
 }
 
-export interface NoteTemplateItem {
-  id: string;
-  title: string;
-  nodeType: 'note' | 'markdown';
-  contentHtml: string;
-  plainText: string;
-  isBuiltin?: boolean;
-  createdAt: string;
-}
-
 export interface ReadingProgress {
   nodeId: string;
   page?: number;

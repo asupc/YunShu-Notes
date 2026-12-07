@@ -1921,11 +1921,6 @@ ${bodyHtml}
       <KnowledgeFooterBar
         nodeId={node.id}
         nodeTitle={title || node.title}
-        nodeType="markdown"
-        getCurrentContent={() => ({
-          contentHtml: markdownToHtml(latestMarkdownRef.current),
-          plainText: latestMarkdownRef.current,
-        })}
         contentVersionKey={`${node.id}:${saveState}:${markdown.length}`}
       />
 

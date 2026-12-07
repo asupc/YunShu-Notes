@@ -1761,11 +1761,6 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       <KnowledgeFooterBar
         nodeId={node.id}
         nodeTitle={title || node.title}
-        nodeType="note"
-        getCurrentContent={() => {
-          const s = serializeCanvasBlocks(latestBlocksRef.current);
-          return { contentHtml: s.contentHtml, plainText: s.plainText };
-        }}
         contentVersionKey={`${node.id}:${saveState}:${blocks.length}`}
       />
 

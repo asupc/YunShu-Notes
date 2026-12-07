@@ -1,47 +1,7 @@
-import crypto from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { BacklinkItem, NodeType, NoteTemplateItem, ReadingProgress, TagSummary } from '@yunshu/shared';
+import type { BacklinkItem, NodeType, ReadingProgress, TagSummary } from '@yunshu/shared';
 import { db } from '../db';
 import { requireAuth } from './auth';
-
-const BUILTIN_TEMPLATES: NoteTemplateItem[] = [
-  {
-    id: 'builtin-weekly',
-    title: '工作周报',
-    nodeType: 'markdown',
-    isBuiltin: true,
-    createdAt: '2026-01-01T00:00:00.000Z',
-    contentHtml: '',
-    plainText: `# {{title}}（{{date}}）\n\n## 本周完成\n- [x] \n- [ ] \n\n## 关键指标与进展\n| 事项 | 当前状态 | 说明 |\n| :--- | :--- | :--- |\n|  | 进行中 |  |\n\n## 风险与阻塞\n- \n\n## 下周计划\n1. \n2. \n\n#周报\n`,
-  },
-  {
-    id: 'builtin-meeting',
-    title: '会议纪要',
-    nodeType: 'markdown',
-    isBuiltin: true,
-    createdAt: '2026-01-01T00:00:00.000Z',
-    contentHtml: '',
-    plainText: `# {{title}}\n\n- **时间**：{{datetime}}（{{weekday}}）\n- **参会人**：\n- **主题**：\n\n## 讨论要点\n1. \n\n## 决议与待办（Action Items）\n- [ ] 负责人：｜截止时间：\n\n#会议纪要\n`,
-  },
-  {
-    id: 'builtin-rfc',
-    title: '技术架构设计',
-    nodeType: 'markdown',
-    isBuiltin: true,
-    createdAt: '2026-01-01T00:00:00.000Z',
-    contentHtml: '',
-    plainText: `# {{title}}\n\n> 日期：{{date}}\n\n## 1. 背景与目标\n- \n\n## 2. 总体架构\n\`\`\`mermaid\ngraph LR\n  Client[客户端] --> API[网关/服务端]\n  API --> DB[(数据库)]\n\`\`\`\n\n## 3. 核心数据结构与接口\n- \n\n## 4. 风险评估与回滚方案\n- \n\n#架构设计\n`,
-  },
-  {
-    id: 'builtin-postmortem',
-    title: '故障复盘报告',
-    nodeType: 'markdown',
-    isBuiltin: true,
-    createdAt: '2026-01-01T00:00:00.000Z',
-    contentHtml: '',
-    plainText: `# {{title}}（{{date}}）\n\n## 影响范围与持续时间\n- **影响模块**：\n- **故障时长**：\n\n## 时间线\n- \`HH:MM\` 告警触发\n- \`HH:MM\` 定位原因并恢复\n\n## 根因分析（5 Whys）\n1. \n\n## 改进措施\n- [ ] 短期止血：\n- [ ] 长期防呆：\n\n#故障复盘\n`,
-  },
-];
 
 function extractInlineTags(text: string): string[] {
   if (!text) return [];
@@ -217,82 +177,6 @@ export async function registerKnowledgeRoutes(app: FastifyInstance) {
     })();
 
     return { ok: true, manualTags: cleanTags };
-  });
-
-  // 3. 文档模板库（内置模板 + 用户自定义模板）
-  app.get('/api/v1/templates', async (req, reply) => {
-    const auth = await requireAuth(req, reply);
-    if (!auth) return;
-    const rows = db
-      .prepare(
-        `SELECT id, title, node_type, content_html, plain_text, created_at
-         FROM note_templates
-         WHERE user_id = ?
-         ORDER BY created_at DESC`
-      )
-      .all(auth.userId) as Array<{
-      id: string;
-      title: string;
-      node_type: 'note' | 'markdown';
-      content_html: string;
-      plain_text: string;
-      created_at: string;
-    }>;
-
-    const custom: NoteTemplateItem[] = rows.map((r) => ({
-      id: r.id,
-      title: r.title,
-      nodeType: r.node_type,
-      contentHtml: r.content_html,
-      plainText: r.plain_text,
-      isBuiltin: false,
-      createdAt: r.created_at,
-    }));
-
-    return { templates: [...custom, ...BUILTIN_TEMPLATES] };
-  });
-
-  app.post('/api/v1/templates', async (req, reply) => {
-    const auth = await requireAuth(req, reply);
-    if (!auth) return;
-    const body = (req.body || {}) as {
-      title?: string;
-      nodeType?: 'note' | 'markdown';
-      contentHtml?: string;
-      plainText?: string;
-    };
-    const title = (body.title || '').trim().slice(0, 80);
-    if (!title) return reply.code(400).send({ error: '模板名称不能为空' });
-    const nodeType = body.nodeType === 'note' ? 'note' : 'markdown';
-    const id = crypto.randomUUID();
-    const now = new Date().toISOString();
-
-    db.prepare(
-      `INSERT INTO note_templates (id, user_id, title, node_type, content_html, plain_text, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(id, auth.userId, title, nodeType, body.contentHtml ?? '', body.plainText ?? '', now);
-
-    const template: NoteTemplateItem = {
-      id,
-      title,
-      nodeType,
-      contentHtml: body.contentHtml ?? '',
-      plainText: body.plainText ?? '',
-      isBuiltin: false,
-      createdAt: now,
-    };
-    return reply.code(201).send({ template });
-  });
-
-  app.delete('/api/v1/templates/:id', async (req, reply) => {
-    const auth = await requireAuth(req, reply);
-    if (!auth) return;
-    const { id } = req.params as { id: string };
-    const info = db
-      .prepare('DELETE FROM note_templates WHERE id = ? AND user_id = ?')
-      .run(id, auth.userId);
-    if (info.changes === 0) return reply.code(404).send({ error: '自定义模板不存在' });
-    return { ok: true };
   });
 
   // 4. PDF & Word 断点续读进度持久化（跨端同步）

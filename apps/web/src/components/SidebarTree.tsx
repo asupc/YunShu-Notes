@@ -35,7 +35,6 @@ import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
 import { ConfirmDialog, MoveNodeDialog, RenameDialog, type MoveFolderOption } from './AppDialog';
 import { TAGS_CHANGED_EVENT } from './KnowledgeFooterBar';
-import { TemplateModal } from './TemplateModal';
 
 function NodeIcon({ type }: { type: NodeType }) {
   switch (type) {
@@ -145,7 +144,6 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const [fileDropNodeId, setFileDropNodeId] = useState<string | null>(null);
   const isOffline = useAppStore((s) => s.isOffline);
   const [fileDropRoot, setFileDropRoot] = useState(false);
-  const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [localTabActive, setLocalTabActive] = useState(false);
   const localOpenedFiles = useAppStore((s) => s.localOpenedFiles);
   const removeLocalOpenedFile = useAppStore((s) => s.removeLocalOpenedFile);
@@ -913,27 +911,18 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           </button>
         </div>
 
-        {/* 快捷模板入口 + #标签聚合筛选 */}
-        <div className="flex items-center justify-between gap-1.5">
-          <button
-            type="button"
-            onClick={() => setTemplateModalOpen(true)}
-            className="flex-1 inline-flex items-center justify-center gap-1 py-1 px-2 text-[11px] font-medium rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
-            title="从内置或自定义模板快速新建文档"
-          >
-            <span>从模板新建</span>
-          </button>
-          {selectedTag && (
+        {selectedTag && (
+          <div className="flex items-center justify-end">
             <button
               type="button"
               onClick={() => setSelectedTag(null)}
-              className="px-2 py-1 text-[11px] rounded-md bg-blue-600 text-white hover:bg-blue-700 shrink-0"
+              className="px-2 py-0.5 text-[11px] rounded-md bg-blue-600 text-white hover:bg-blue-700 shrink-0"
               title="清除标签筛选"
             >
-              #{selectedTag} ×
+              清除筛选：#{selectedTag} ×
             </button>
-          )}
-        </div>
+          </div>
+        )}
 
         {workspaceTags.length > 0 && (
           <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
@@ -1417,8 +1406,6 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         }}
         onCancel={() => setMoveTarget(null)}
       />
-
-      <TemplateModal open={templateModalOpen} onClose={() => setTemplateModalOpen(false)} />
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

@@ -459,7 +459,7 @@ test('P0: FTS5 全文检索与回收站自动清理设置', async () => {
   assert.equal(getTrash.json().retentionDays, 7);
 });
 
-test('P1/P2: 反向链接、标签聚合、文档模板库与 PDF/Word 断点续读', async () => {
+test('P1/P2: 反向链接、标签聚合与 PDF/Word 断点续读', async () => {
   const target = await app.inject({
     method: 'POST',
     url: '/api/v1/nodes',
@@ -502,22 +502,6 @@ test('P1/P2: 反向链接、标签聚合、文档模板库与 PDF/Word 断点续
   const allTags = await app.inject({ method: 'GET', url: '/api/v1/tags', headers: authHeaders() });
   assert.equal(allTags.statusCode, 200);
   assert.ok((allTags.json().tags as Array<{ tag: string }>).some((t) => t.tag === '核心'));
-
-  const createTpl = await app.inject({
-    method: 'POST',
-    url: '/api/v1/templates',
-    headers: authHeaders(),
-    payload: { title: '自定义日报', nodeType: 'markdown', contentHtml: '', plainText: '# {{title}} {{date}}' },
-  });
-  assert.equal(createTpl.statusCode, 201);
-  const tplId = createTpl.json().template.id as string;
-
-  const listTpl = await app.inject({ method: 'GET', url: '/api/v1/templates', headers: authHeaders() });
-  assert.equal(listTpl.statusCode, 200);
-  assert.ok((listTpl.json().templates as Array<{ id: string }>).length >= 5);
-
-  const delTpl = await app.inject({ method: 'DELETE', url: `/api/v1/templates/${tplId}`, headers: authHeaders() });
-  assert.equal(delTpl.statusCode, 200);
 
   const saveProg = await app.inject({
     method: 'PUT',

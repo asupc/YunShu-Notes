@@ -10,7 +10,6 @@ import type {
   NoteVersionDetail,
   NoteVersionSummary,
   BacklinkItem,
-  NoteTemplateItem,
   ReadingProgress,
   SearchHit,
   TagSummary,
@@ -458,23 +457,6 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ tags }),
     }),
-
-  listTemplates: () =>
-    request<{ templates: NoteTemplateItem[] }>('/api/v1/templates'),
-
-  createTemplate: (payload: {
-    title: string;
-    nodeType: 'note' | 'markdown';
-    contentHtml: string;
-    plainText: string;
-  }) =>
-    request<{ template: NoteTemplateItem }>('/api/v1/templates', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  deleteTemplate: (id: string) =>
-    request<{ ok: boolean }>(`/api/v1/templates/${id}`, { method: 'DELETE' }),
 
   getReadingProgress: (nodeId: string) =>
     request<{ progress: ReadingProgress | null }>(`/api/v1/nodes/${nodeId}/reading-progress`),
