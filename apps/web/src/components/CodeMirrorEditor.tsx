@@ -74,6 +74,37 @@ const lightTheme = EditorView.theme(
   { dark: false }
 );
 
+const pureBlackDarkTheme = [
+  oneDark,
+  EditorView.theme(
+    {
+      '&': {
+        backgroundColor: '#000000',
+      },
+      '.cm-scroller': {
+        backgroundColor: '#000000',
+      },
+      '.cm-gutters': {
+        backgroundColor: '#000000',
+        borderRight: '1px solid #262626',
+        color: '#64748b',
+      },
+      '.cm-activeLine': {
+        backgroundColor: 'rgba(255, 255, 255, 0.06)',
+      },
+      '.cm-activeLineGutter': {
+        backgroundColor: '#0a0a0a',
+        color: '#93c5fd',
+      },
+      '.cm-panels': {
+        backgroundColor: '#0a0a0a',
+        color: '#e2e8f0',
+      },
+    },
+    { dark: true }
+  ),
+];
+
 export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, onSave, readOnly = false }) => {
   const theme = useAppStore((s) => s.theme);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -116,7 +147,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         baseEditorTheme,
         EditorState.readOnly.of(readOnly),
-        themeCompartmentRef.current.of(theme === 'dark' ? oneDark : lightTheme),
+        themeCompartmentRef.current.of(theme === 'dark' ? pureBlackDarkTheme : lightTheme),
         wrapCompartmentRef.current.of(wordWrap ? EditorView.lineWrapping : []),
         langCompartmentRef.current.of([]),
         keymap.of([
@@ -184,7 +215,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: themeCompartmentRef.current.reconfigure(theme === 'dark' ? oneDark : lightTheme),
+      effects: themeCompartmentRef.current.reconfigure(theme === 'dark' ? pureBlackDarkTheme : lightTheme),
     });
   }, [theme]);
 
@@ -212,7 +243,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   }, [fileName]);
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white dark:bg-[#282c34]">
+    <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white dark:bg-black">
       <div ref={hostRef} className="flex-1 min-h-0 overflow-hidden" />
       <div className="h-6 px-3 border-t border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-950 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 select-none shrink-0">
         <div className="flex items-center gap-3">
