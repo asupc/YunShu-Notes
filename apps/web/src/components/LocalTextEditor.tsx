@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { CloudUpload, FileCode2, FileSpreadsheet, FileText, FolderOpen, Save, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { CloudUpload, FileCode2, FileSpreadsheet, FileText, FolderOpen, X } from 'lucide-react';
 import type { NodeType } from '@yunshu/shared';
 import { api } from '../lib/api';
 import {
@@ -10,6 +10,7 @@ import {
 } from '../lib/localMdSync';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
+import { MoveNodeDialog, type MoveFolderOption } from './AppDialog';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
 
 export interface LocalOnlyFileSession {
@@ -47,12 +48,30 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [promoting, setPromoting] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
 
   const showTip = useAppStore((s) => s.showTip);
   const isOffline = useAppStore((s) => s.isOffline);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
   const createNodeDurable = useAppStore((s) => s.createNodeDurable);
   const loadTree = useAppStore((s) => s.loadTree);
+  const notesTree = useAppStore((s) => s.notesTree);
+  const docsTree = useAppStore((s) => s.docsTree);
+
+  const cloudFolderOptions = useMemo<MoveFolderOption[]>(() => {
+    const tree = session.kind === 'text' ? notesTree : docsTree;
+    const out: MoveFolderOption[] = [];
+    const walk = (items: typeof tree, depth: number) => {
+      for (const item of items) {
+        if (item.nodeType === 'folder') {
+          out.push({ id: item.id, title: item.title, depth });
+          if (item.children.length > 0) walk(item.children, depth + 1);
+        }
+      }
+    };
+    walk(tree, 0);
+    return out;
+  }, [session.kind, notesTree, docsTree]);
 
   useEffect(() => {
     setContent(session.content);
@@ -85,7 +104,8 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const handlePromoteToCloud = async () => {
+  const handlePromoteToCloud = async (targetParentId: string | null) => {
+    setFolderPickerOpen(false);
     setPromoting(true);
     try {
       if (session.kind === 'text') {
@@ -103,7 +123,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
 
         if (isOffline) {
           const created = await createNodeDurable({
-            parentId: null,
+            parentId: targetParentId,
             title,
             nodeType: 'markdown',
             section: 'notes',
@@ -123,7 +143,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
           onPromotedToCloud(created.id);
         } else {
           const created = await api.createNode({
-            parentId: null,
+            parentId: targetParentId,
             title,
             nodeType: 'markdown',
             section: 'notes',
@@ -161,7 +181,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
       bytesCopy.set(session.rawBytes);
       const file = new File([bytesCopy], session.fileName, { type: session.mimeType || 'application/octet-stream' });
       const created = await api.createNode({
-        parentId: null,
+        parentId: targetParentId,
         title: session.fileName,
         nodeType,
         section: 'docs',
@@ -225,22 +245,15 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
 
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
           {session.kind === 'text' && (
-            <button
-              type="button"
-              disabled={saving || !dirty}
-              onClick={() => void handleSaveLocal()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40"
-              title="保存到本机磁盘 (Ctrl+S)"
-            >
-              <Save className="w-3.5 h-3.5" />
-              <span>{saving ? '保存中...' : dirty ? '保存本地 *' : '已保存'}</span>
-            </button>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 px-1.5 select-none">
+              {saving ? '正在保存...' : dirty ? '未保存（Ctrl+S 保存）' : '已保存'}
+            </span>
           )}
 
           <button
             type="button"
             disabled={promoting}
-            onClick={() => void handlePromoteToCloud()}
+            onClick={() => setFolderPickerOpen(true)}
             className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
             title={session.kind === 'text' ? '上传到云树笔记并开启本地+云双向同步' : '上传到云端文档库'}
           >
@@ -308,7 +321,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
               <button
                 type="button"
                 disabled={promoting}
-                onClick={() => void handlePromoteToCloud()}
+                onClick={() => setFolderPickerOpen(true)}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
               >
                 <CloudUpload className="w-3.5 h-3.5" />
@@ -318,6 +331,15 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
           </div>
         </div>
       )}
+
+      <MoveNodeDialog
+        open={folderPickerOpen}
+        nodeTitle={`选择「${session.fileName}」要保存的云端目录`}
+        currentParentId={null}
+        folders={cloudFolderOptions}
+        onCancel={() => setFolderPickerOpen(false)}
+        onConfirm={(parentId) => void handlePromoteToCloud(parentId)}
+      />
     </div>
   );
 };

@@ -16,7 +16,7 @@ import { WorkspaceHome } from './components/WorkspaceHome';
 import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
-import { consumePendingLocalOpenFiles, handleNativeFileDrop, type NativeFileDropDetail } from './lib/localFileOpen';
+import { consumePendingLocalOpenFiles, handleNativeFileDrop, openLocalFileEntryFromDisk, type NativeFileDropDetail } from './lib/localFileOpen';
 import { findLocalMarkdownLinkByPath, syncWatchedLocalMarkdownFiles } from './lib/localMdSync';
 import { useAppStore } from './store/useAppStore';
 
@@ -116,7 +116,8 @@ export const App: React.FC = () => {
   const setSplitNodeId = useAppStore((s) => s.setSplitNodeId);
   const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [localOnlySession, setLocalOnlySession] = useState<LocalOnlyFileSession | null>(null);
+  const localOpenedFiles = useAppStore((s) => s.localOpenedFiles);
+  const [localSessionMap, setLocalSessionMap] = useState<Record<string, LocalOnlyFileSession>>({});
   const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const setMobileDrawerOpen = useAppStore((s) => s.setMobileDrawerOpen);
@@ -172,7 +173,12 @@ export const App: React.FC = () => {
     };
     const onOpenLocalOnly = (ev: Event) => {
       const detail = (ev as CustomEvent<LocalOnlyFileSession>).detail;
-      if (detail?.localPath) setLocalOnlySession(detail);
+      if (!detail?.localPath) return;
+      const tabId = `local:${detail.localPath}`;
+      setLocalSessionMap((prev) => ({ ...prev, [tabId]: detail }));
+      void useAppStore.getState().flushCurrentEditor().then((ok) => {
+        if (ok) useAppStore.getState().selectNode(tabId, { recordRecent: false });
+      });
     };
     window.addEventListener('yunshu-local-md-changed', onExternalMdChanged);
     window.addEventListener('yunshu-open-settings', onOpenSettings);
@@ -213,9 +219,15 @@ export const App: React.FC = () => {
     };
   }, [user, isOffline, hasActionablePending, authExpired, needsServerUpgrade, tryReconnect]);
 
+  // 当切换到尚未载入内存的本地文件 Tab（如重启恢复的标签）时自动从本机磁盘读取
   useEffect(() => {
-    setLocalOnlySession(null);
-  }, [activeNodeId, homeVisible]);
+    if (homeVisible || !activeNodeId || !activeNodeId.startsWith('local:')) return;
+    if (localSessionMap[activeNodeId]) return;
+    const localPath = activeNodeId.slice('local:'.length);
+    if (localPath) {
+      void openLocalFileEntryFromDisk(localPath);
+    }
+  }, [activeNodeId, homeVisible, localSessionMap]);
 
   useEffect(() => {
     if (!tabMenu) return;
@@ -513,9 +525,40 @@ export const App: React.FC = () => {
         <main className={`flex-1 min-w-0 flex flex-col overflow-hidden ${isResizingSidebar ? 'pointer-events-none select-none' : ''}`}>
           {/* 多文档标签栏（已打开文档一键切换、中键关闭、关闭其他/全部） */}
           {(() => {
-            const tabNodes = openTabIds
-              .map((tid) => nodes.find((n) => n.id === tid))
-              .filter((n): n is NonNullable<typeof n> => Boolean(n && n.nodeType !== 'folder'));
+            type UnifiedTab = {
+              id: string;
+              title: string;
+              isLocal: boolean;
+              kind: 'markdown' | 'xlsx' | 'pdf' | 'docx' | 'note' | 'local_text';
+            };
+            const tabNodes: UnifiedTab[] = [];
+            for (const tid of openTabIds) {
+              if (tid.startsWith('local:')) {
+                const lf = localOpenedFiles.find((f) => f.id === tid);
+                const cached = localSessionMap[tid];
+                const fileName = lf?.fileName || cached?.fileName || tid.slice('local:'.length).split(/[\\/]/).pop() || '本地文件';
+                const ext = (lf?.ext || cached?.ext || '').toLowerCase();
+                const kind: UnifiedTab['kind'] =
+                  ext === 'xlsx' || ext === 'xls'
+                    ? 'xlsx'
+                    : ext === 'pdf'
+                    ? 'pdf'
+                    : ext === 'docx' || ext === 'doc'
+                    ? 'docx'
+                    : 'local_text';
+                tabNodes.push({ id: tid, title: fileName, isLocal: true, kind });
+              } else {
+                const n = nodes.find((x) => x.id === tid && !x.isDeleted && x.nodeType !== 'folder');
+                if (n) {
+                  tabNodes.push({
+                    id: n.id,
+                    title: n.title,
+                    isLocal: false,
+                    kind: n.nodeType === 'folder' ? 'note' : n.nodeType,
+                  });
+                }
+              }
+            }
             if (tabNodes.length === 0) return null;
             return (
               <div className="h-9 shrink-0 flex items-center border-b border-slate-200 dark:border-neutral-800 bg-slate-100/70 dark:bg-neutral-950 px-1.5 gap-1 overflow-x-auto no-scrollbar">
@@ -523,21 +566,22 @@ export const App: React.FC = () => {
                   {tabNodes.map((tn) => {
                     const isCurrent = !homeVisible && activeNodeId === tn.id;
                     const Icon =
-                      tn.nodeType === 'markdown'
+                      tn.kind === 'markdown' || tn.kind === 'local_text'
                         ? FileCode
-                        : tn.nodeType === 'xlsx'
+                        : tn.kind === 'xlsx'
                         ? FileSpreadsheet
                         : FileText;
-                    const iconCls =
-                      tn.nodeType === 'markdown'
-                        ? 'text-violet-500'
-                        : tn.nodeType === 'xlsx'
-                        ? 'text-emerald-600'
-                        : tn.nodeType === 'pdf'
-                        ? 'text-red-500'
-                        : tn.nodeType === 'docx'
-                        ? 'text-blue-600'
-                        : 'text-sky-500';
+                    const iconCls = tn.isLocal
+                      ? 'text-amber-500'
+                      : tn.kind === 'markdown'
+                      ? 'text-violet-500'
+                      : tn.kind === 'xlsx'
+                      ? 'text-emerald-600'
+                      : tn.kind === 'pdf'
+                      ? 'text-red-500'
+                      : tn.kind === 'docx'
+                      ? 'text-blue-600'
+                      : 'text-sky-500';
                     const isPinnedTab = pinnedTabIds.includes(tn.id);
                     const isSplitTab = splitNodeId === tn.id;
                     return (
@@ -607,6 +651,7 @@ export const App: React.FC = () => {
                         >
                           <Pin className="w-2.5 h-2.5" />
                         </button>
+                        {!tn.isLocal && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -622,6 +667,7 @@ export const App: React.FC = () => {
                         >
                           <Columns2 className="w-3 h-3" />
                         </button>
+                        )}
                         {!isPinnedTab && (
                           <button
                             type="button"
@@ -675,16 +721,23 @@ export const App: React.FC = () => {
 
           <div className="flex-1 min-h-0 flex overflow-hidden">
             <div className="flex-1 min-w-0 h-full flex overflow-hidden">
-              <EditorErrorBoundary resetKey={localOnlySession?.localPath ?? activeNode?.id ?? ''}>
-                {localOnlySession ? (
-                  <LocalTextEditor
-                    session={localOnlySession}
-                    onClose={() => setLocalOnlySession(null)}
-                    onPromotedToCloud={(nodeId) => {
-                      setLocalOnlySession(null);
-                      selectNode(nodeId, { recordRecent: true });
-                    }}
-                  />
+              <EditorErrorBoundary resetKey={activeNodeId ?? ''}>
+                {!homeVisible && activeNodeId?.startsWith('local:') ? (
+                  localSessionMap[activeNodeId] ? (
+                    <LocalTextEditor
+                      session={localSessionMap[activeNodeId]}
+                      onClose={() => closeTab(activeNodeId)}
+                      onPromotedToCloud={(nodeId) => {
+                        const oldLocalId = activeNodeId;
+                        closeTab(oldLocalId);
+                        selectNode(nodeId, { recordRecent: true });
+                      }}
+                    />
+                  ) : (
+                    <div className="flex-1 flex items-center justify-center text-xs text-slate-400">
+                      正在读取本地文件...
+                    </div>
+                  )
                 ) : !activeNode || homeVisible ? (
                   <WorkspaceHome />
                 ) : activeNode.nodeType === 'folder' ? (

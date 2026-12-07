@@ -151,11 +151,23 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const removeLocalOpenedFile = useAppStore((s) => s.removeLocalOpenedFile);
   const clearLocalOpenedFiles = useAppStore((s) => s.clearLocalOpenedFiles);
 
+  const homeVisible = useAppStore((s) => s.homeVisible);
+
+  // 导航树选中状态与分区自动跟随当前激活文档（含切换多 Tab、本地文件、双链与搜索跳转）
   useEffect(() => {
-    const onLocalOpened = () => setLocalTabActive(true);
-    window.addEventListener('yunshu-open-local-only-file', onLocalOpened);
-    return () => window.removeEventListener('yunshu-open-local-only-file', onLocalOpened);
-  }, []);
+    if (homeVisible || !activeNodeId) return;
+    if (activeNodeId.startsWith('local:')) {
+      setLocalTabActive(true);
+      return;
+    }
+    setLocalTabActive(false);
+    window.setTimeout(() => {
+      const container = treeScrollRef.current;
+      if (!container) return;
+      const el = container.querySelector(`[data-drop-node-id="${activeNodeId}"]`) as HTMLElement | null;
+      el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }, 60);
+  }, [activeNodeId, homeVisible]);
   const [workspaceTags, setWorkspaceTags] = useState<TagSummary[]>([]);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
@@ -696,7 +708,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
 
   const renderItem = (item: NodeTreeItem, depth: number) => {
     const isExpanded = Boolean(expandedIds[item.id]);
-    const isActive = activeNodeId === item.id;
+    const isActive = !homeVisible && activeNodeId === item.id;
     const isDraggingSource = pointerDrag?.sourceNode.id === item.id;
     const isMoveDropTarget = pointerDrag?.highlightNodeId === item.id;
     const isMoveInvalid = isMoveDropTarget && pointerDrag?.status === 'invalid';
@@ -1036,12 +1048,18 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
                   在「设置 → 文件关联与云同步」中关闭自动上传的类型，通过系统打开或拖入后会出现在这里
                 </div>
               ) : (
-                localOpenedFiles.map((lf) => (
+                localOpenedFiles.map((lf) => {
+                  const isLocalActive = !homeVisible && activeNodeId === lf.id;
+                  return (
                   <div
                     key={lf.id}
                     onClick={() => void openLocalFileEntryFromDisk(lf.localPath)}
                     title={lf.localPath}
-                    className="group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-900 cursor-pointer"
+                    className={`group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors ${
+                      isLocalActive
+                        ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-semibold ring-1 ring-amber-200/80 dark:ring-amber-900/80'
+                        : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-900'
+                    }`}
                   >
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
                       {lf.kind === 'text' ? (
@@ -1081,7 +1099,8 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
                       </button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           ) : currentTree.length === 0 ? (
