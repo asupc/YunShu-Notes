@@ -415,3 +415,124 @@ test('笔记附件上传（SHA-256 去重）与安全下载', async () => {
   });
   assert.equal(badRes.statusCode, 400);
 });
+
+test('P0: FTS5 全文检索与回收站自动清理设置', async () => {
+  const created = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: {
+      title: '量子检索架构笔记',
+      nodeType: 'markdown',
+      section: 'notes',
+      contentHtml: '<p>SQLite FTS5 全文检索引擎测试</p>',
+      plainText: 'SQLite FTS5 全文检索引擎测试 #架构',
+    },
+  });
+  assert.equal(created.statusCode, 201, created.body);
+  const createdId = created.json().node.id as string;
+
+  const searchRes = await app.inject({
+    method: 'GET',
+    url: '/api/v1/search?q=FTS5&types=markdown',
+    headers: authHeaders(),
+  });
+  assert.equal(searchRes.statusCode, 200, searchRes.body);
+  const hits = searchRes.json().hits as Array<{ id: string }>;
+  assert.ok(hits.some((h) => h.id === createdId));
+
+  const patchTrash = await app.inject({
+    method: 'PATCH',
+    url: '/api/v1/trash/settings',
+    headers: authHeaders(),
+    payload: { retentionDays: 7 },
+  });
+  assert.equal(patchTrash.statusCode, 200, patchTrash.body);
+  assert.equal(patchTrash.json().retentionDays, 7);
+
+  const getTrash = await app.inject({
+    method: 'GET',
+    url: '/api/v1/trash/settings',
+    headers: authHeaders(),
+  });
+  assert.equal(getTrash.statusCode, 200);
+  assert.equal(getTrash.json().retentionDays, 7);
+});
+
+test('P1/P2: 反向链接、标签聚合、文档模板库与 PDF/Word 断点续读', async () => {
+  const target = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: { title: '核心设计文档', nodeType: 'markdown', section: 'notes', plainText: '目标内容' },
+  });
+  assert.equal(target.statusCode, 201);
+  const targetId = target.json().node.id as string;
+
+  const source = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: {
+      title: '评审记录',
+      nodeType: 'markdown',
+      section: 'notes',
+      plainText: '参考 [[核心设计文档]] 进行评审 #评审',
+    },
+  });
+  assert.equal(source.statusCode, 201);
+  const sourceId = source.json().node.id as string;
+
+  const blRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/nodes/${targetId}/backlinks`,
+    headers: authHeaders(),
+  });
+  assert.equal(blRes.statusCode, 200);
+  assert.ok((blRes.json().backlinks as Array<{ sourceId: string }>).some((b) => b.sourceId === sourceId));
+
+  const setTags = await app.inject({
+    method: 'PUT',
+    url: `/api/v1/nodes/${targetId}/tags`,
+    headers: authHeaders(),
+    payload: { tags: ['核心', '架构'] },
+  });
+  assert.equal(setTags.statusCode, 200);
+
+  const allTags = await app.inject({ method: 'GET', url: '/api/v1/tags', headers: authHeaders() });
+  assert.equal(allTags.statusCode, 200);
+  assert.ok((allTags.json().tags as Array<{ tag: string }>).some((t) => t.tag === '核心'));
+
+  const createTpl = await app.inject({
+    method: 'POST',
+    url: '/api/v1/templates',
+    headers: authHeaders(),
+    payload: { title: '自定义日报', nodeType: 'markdown', contentHtml: '', plainText: '# {{title}} {{date}}' },
+  });
+  assert.equal(createTpl.statusCode, 201);
+  const tplId = createTpl.json().template.id as string;
+
+  const listTpl = await app.inject({ method: 'GET', url: '/api/v1/templates', headers: authHeaders() });
+  assert.equal(listTpl.statusCode, 200);
+  assert.ok((listTpl.json().templates as Array<{ id: string }>).length >= 5);
+
+  const delTpl = await app.inject({ method: 'DELETE', url: `/api/v1/templates/${tplId}`, headers: authHeaders() });
+  assert.equal(delTpl.statusCode, 200);
+
+  const saveProg = await app.inject({
+    method: 'PUT',
+    url: `/api/v1/nodes/${targetId}/reading-progress`,
+    headers: authHeaders(),
+    payload: { page: 12, scrollRatio: 0.45, headingText: '第三章' },
+  });
+  assert.equal(saveProg.statusCode, 200);
+
+  const getProg = await app.inject({
+    method: 'GET',
+    url: `/api/v1/nodes/${targetId}/reading-progress`,
+    headers: authHeaders(),
+  });
+  assert.equal(getProg.statusCode, 200);
+  assert.equal(getProg.json().progress.page, 12);
+  assert.equal(getProg.json().progress.headingText, '第三章');
+});

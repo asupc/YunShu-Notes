@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Clock, Download, Edit3, ExternalLink, RefreshCw, RotateCcw, Upload, X } from 'lucide-react';
+import { BookmarkCheck, ChevronLeft, ChevronRight, Clock, Download, Edit3, ExternalLink, Quote, RefreshCw, RotateCcw, Upload, X } from 'lucide-react';
 import type {
   ExcelSheetPreview,
   FileAccessUrls,
@@ -10,6 +10,9 @@ import type {
   OnlyOfficeConfigResponse,
 } from '@yunshu/shared';
 import { api, getApiBase, isTauriRuntime, sha256File, tauriInvoke } from '../lib/api';
+import { parseCanvasHtml, serializeCanvasBlocks } from '../lib/canvasFormat';
+import { consumePendingDocJump, DOC_JUMP_EVENT, type DocJumpTarget } from '../lib/deepLink';
+import { markdownToHtml, resolveMarkdownSource } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
 
 interface OnlyOfficeEditorInstance {
@@ -166,6 +169,21 @@ export const OfficePreview: React.FC<Props> = ({ node, headerMetaSlot, headerAct
   const [versions, setVersions] = useState<NodeFileVersion[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [pdfPage, setPdfPage] = useState(1);
+  const [pdfPageInput, setPdfPageInput] = useState('1');
+  const [pdfReloadKey, setPdfReloadKey] = useState(0);
+  const [docxScrollRatio, setDocxScrollRatio] = useState(0);
+  const [docxHeading, setDocxHeading] = useState('');
+  const [selectionPopover, setSelectionPopover] = useState<{ text: string; x: number; y: number } | null>(null);
+  const [excerptModalOpen, setExcerptModalOpen] = useState(false);
+  const [excerptText, setExcerptText] = useState('');
+  const [excerptNote, setExcerptNote] = useState('');
+  const [excerptTargetId, setExcerptTargetId] = useState<string>('__new__');
+  const [savingExcerpt, setSavingExcerpt] = useState(false);
+
+  const docxScrollRef = useRef<HTMLDivElement>(null);
+  const docxBodyRef = useRef<HTMLDivElement>(null);
+  const saveProgressTimerRef = useRef<number | null>(null);
 
   const reuploadRef = useRef<HTMLInputElement>(null);
   const ooEditorRef = useRef<OnlyOfficeEditorInstance | null>(null);
@@ -182,6 +200,241 @@ export const OfficePreview: React.FC<Props> = ({ node, headerMetaSlot, headerAct
   const setOfficeSyncState = useAppStore((s) => s.setOfficeSyncState);
   const loadTree = useAppStore((s) => s.loadTree);
   const showTip = useAppStore((s) => s.showTip);
+  const allNodes = useAppStore((s) => s.nodes);
+  const isOffline = useAppStore((s) => s.isOffline);
+  const selectNode = useAppStore((s) => s.selectNode);
+  const createNodeDurable = useAppStore((s) => s.createNodeDurable);
+
+  const localProgressKey = `yunshu_reading_progress_${node.id}`;
+
+  const persistReadingProgress = (patch: { page?: number; scrollRatio?: number; headingText?: string }) => {
+    try {
+      const prevRaw = localStorage.getItem(localProgressKey);
+      const prev = prevRaw ? JSON.parse(prevRaw) : {};
+      localStorage.setItem(localProgressKey, JSON.stringify({ ...prev, ...patch, updatedAt: new Date().toISOString() }));
+    } catch {
+      /* ignore */
+    }
+    if (!isOffline) {
+      void api.saveReadingProgress(node.id, patch).catch(() => {});
+    }
+  };
+
+  const applyJumpOrProgress = (target: { page?: number; scrollRatio?: number; headingText?: string }, fromBacklink = false) => {
+    if (typeof target.page === 'number' && target.page >= 1) {
+      setPdfPage(target.page);
+      setPdfPageInput(String(target.page));
+      setPdfReloadKey((k) => k + 1);
+      showTip(fromBacklink ? `已定位至摘录位置：第 ${target.page} 页` : `已恢复上次阅读进度：第 ${target.page} 页`);
+    }
+    if (typeof target.scrollRatio === 'number' || target.headingText) {
+      window.setTimeout(() => {
+        const container = docxScrollRef.current;
+        if (!container) return;
+        if (target.headingText && docxBodyRef.current) {
+          const headings = Array.from(docxBodyRef.current.querySelectorAll('h1,h2,h3,h4'));
+          const hit = headings.find((h) => (h.textContent || '').trim() === target.headingText);
+          if (hit) {
+            hit.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            showTip(fromBacklink ? `已定位至摘录章节「${target.headingText}」` : `已续读至「${target.headingText}」`);
+            return;
+          }
+        }
+        if (typeof target.scrollRatio === 'number' && target.scrollRatio > 0.01) {
+          const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+          container.scrollTo({ top: Math.round(maxScroll * target.scrollRatio), behavior: 'smooth' });
+          setDocxScrollRatio(target.scrollRatio);
+          showTip(
+            fromBacklink
+              ? `已定位至摘录位置（约 ${Math.round(target.scrollRatio * 100)}%）`
+              : `已恢复上次阅读位置（约 ${Math.round(target.scrollRatio * 100)}%）`
+          );
+        }
+      }, 200);
+    }
+  };
+
+  useEffect(() => {
+    const onDocJump = (ev: Event) => {
+      const detail = (ev as CustomEvent<DocJumpTarget>).detail;
+      if (detail && detail.nodeId === node.id) {
+        applyJumpOrProgress(detail, true);
+      }
+    };
+    window.addEventListener(DOC_JUMP_EVENT, onDocJump);
+    return () => {
+      window.removeEventListener(DOC_JUMP_EVENT, onDocJump);
+      if (saveProgressTimerRef.current) window.clearTimeout(saveProgressTimerRef.current);
+    };
+  }, [node.id]);
+
+  // 文档加载完毕后自动恢复断点续读位置或响应摘录回链跳转
+  useEffect(() => {
+    if (loading) return;
+    if (node.nodeType !== 'pdf' && node.nodeType !== 'docx') return;
+    const pendingJump = consumePendingDocJump(node.id);
+    if (pendingJump) {
+      applyJumpOrProgress(pendingJump, true);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      let prog: { page?: number; scrollRatio?: number; headingText?: string } | null = null;
+      if (!isOffline) {
+        const res = await api.getReadingProgress(node.id).catch(() => null);
+        if (res?.progress) prog = res.progress;
+      }
+      if (!prog) {
+        try {
+          const raw = localStorage.getItem(localProgressKey);
+          if (raw) prog = JSON.parse(raw);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (cancelled || !prog) return;
+      if (node.nodeType === 'pdf' && prog.page && prog.page > 1) {
+        applyJumpOrProgress({ page: prog.page }, false);
+      } else if (node.nodeType === 'docx' && ((prog.scrollRatio && prog.scrollRatio > 0.03) || prog.headingText)) {
+        applyJumpOrProgress(prog, false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, node.id, node.nodeType, inlinePreview?.kind, fileInfo?.previewPdfUrl]);
+
+  const handleDocxScroll = () => {
+    const container = docxScrollRef.current;
+    if (!container) return;
+    const maxScroll = Math.max(1, container.scrollHeight - container.clientHeight);
+    const ratio = Math.min(1, Math.max(0, container.scrollTop / maxScroll));
+    setDocxScrollRatio(ratio);
+
+    let currentHeading = '';
+    if (docxBodyRef.current) {
+      const containerTop = container.getBoundingClientRect().top;
+      const headings = Array.from(docxBodyRef.current.querySelectorAll('h1,h2,h3,h4'));
+      for (const h of headings) {
+        if (h.getBoundingClientRect().top - containerTop <= 80) {
+          currentHeading = (h.textContent || '').trim();
+        }
+      }
+      setDocxHeading(currentHeading);
+    }
+
+    if (saveProgressTimerRef.current) window.clearTimeout(saveProgressTimerRef.current);
+    saveProgressTimerRef.current = window.setTimeout(() => {
+      persistReadingProgress({ scrollRatio: Number(ratio.toFixed(4)), headingText: currentHeading || undefined });
+    }, 800);
+  };
+
+  const handlePdfPageChange = (nextPage: number) => {
+    const safe = Math.max(1, Math.floor(nextPage || 1));
+    setPdfPage(safe);
+    setPdfPageInput(String(safe));
+    setPdfReloadKey((k) => k + 1);
+    persistReadingProgress({ page: safe });
+  };
+
+  const openExcerptDialog = (initialText = '') => {
+    setExcerptText(initialText);
+    setExcerptNote('');
+    setSelectionPopover(null);
+    const noteCandidates = allNodes.filter((n) => !n.isDeleted && (n.nodeType === 'markdown' || n.nodeType === 'note'));
+    if (noteCandidates.length > 0 && excerptTargetId === '__new__') {
+      setExcerptTargetId(noteCandidates[0].id);
+    }
+    setExcerptModalOpen(true);
+  };
+
+  const handleSaveExcerpt = async () => {
+    const quote = excerptText.trim();
+    if (!quote) {
+      showTip('请输入或选中要摘录的原文内容', 'error');
+      return;
+    }
+    setSavingExcerpt(true);
+    try {
+      const isPdfDoc = node.nodeType === 'pdf' || Boolean(fileInfo?.previewPdfUrl && inlinePreview?.kind !== 'docx');
+      const params = new URLSearchParams();
+      let locLabel = '';
+      if (isPdfDoc) {
+        params.set('page', String(pdfPage));
+        locLabel = `第 ${pdfPage} 页`;
+      } else {
+        params.set('scroll', docxScrollRatio.toFixed(3));
+        if (docxHeading) params.set('heading', docxHeading);
+        locLabel = docxHeading ? `${docxHeading} · ${Math.round(docxScrollRatio * 100)}%` : `约 ${Math.round(docxScrollRatio * 100)}%`;
+      }
+      const backlinkUrl = `yunshu://node/${node.id}?${params.toString()}`;
+      const docName = node.title;
+      const mdSnippet = `\n\n> ${quote.replace(/\n/g, '\n> ')}\n>\n> —— 摘录自 [${docName}（${locLabel}）](${backlinkUrl})${
+        excerptNote.trim() ? `\n\n**批注**：${excerptNote.trim()}` : ''
+      }\n`;
+      const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const htmlSnippet = `<blockquote><p>${esc(quote).replace(/\n/g, '<br/>')}</p><p>—— 摘录自 <a href="${backlinkUrl}">${esc(docName)}（${esc(locLabel)}）</a></p></blockquote>${
+        excerptNote.trim() ? `<p><strong>批注：</strong>${esc(excerptNote.trim())}</p>` : ''
+      }`;
+
+      let targetNodeId = excerptTargetId;
+      if (targetNodeId === '__new__') {
+        const created = await createNodeDurable({
+          parentId: null,
+          title: `《${docName}》摘录`,
+          nodeType: 'markdown',
+          section: 'notes',
+          contentHtml: markdownToHtml(mdSnippet.trim()),
+          plainText: mdSnippet.trim(),
+        });
+        targetNodeId = created.id;
+      } else {
+        const targetNode = allNodes.find((n) => n.id === targetNodeId);
+        const detail = await api.getNode(targetNodeId);
+        if (targetNode?.nodeType === 'markdown') {
+          const curMd = resolveMarkdownSource(detail.plainText, detail.contentHtml);
+          const nextMd = `${curMd}${mdSnippet}`;
+          await api.updateNode(targetNodeId, {
+            title: detail.node.title,
+            contentHtml: markdownToHtml(nextMd),
+            plainText: nextMd,
+            saveVersion: 'manual',
+            baseRevision: detail.node.noteRevision,
+          });
+        } else {
+          const blocks = parseCanvasHtml(detail.contentHtml);
+          const maxY = blocks.reduce((m, b) => Math.max(m, b.y + Math.max(b.minHeight, 120)), 0);
+          blocks.push({
+            id: `excerpt_${Date.now()}`,
+            x: 0,
+            y: blocks.length === 0 ? 0 : maxY + 24,
+            width: 720,
+            minHeight: 0,
+            zIndex: blocks.length + 1,
+            html: htmlSnippet,
+          });
+          const serialized = serializeCanvasBlocks(blocks);
+          await api.updateNode(targetNodeId, {
+            title: detail.node.title,
+            contentHtml: serialized.contentHtml,
+            plainText: serialized.plainText,
+            saveVersion: 'manual',
+            baseRevision: detail.node.noteRevision,
+          });
+        }
+      }
+
+      setExcerptModalOpen(false);
+      showTip('已摘录并写入回链，可随时点击回链跳回原位置');
+      if (excerptTargetId === '__new__') {
+        selectNode(targetNodeId, { recordRecent: true });
+      }
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '保存摘录失败', 'error');
+    } finally {
+      setSavingExcerpt(false);
+    }
+  };
 
   const destroyOnlyOffice = () => {
     if (ooEditorRef.current) {
@@ -560,6 +813,18 @@ export const OfficePreview: React.FC<Props> = ({ node, headerMetaSlot, headerAct
                   </span>
                 </button>
 
+                {(node.nodeType === 'pdf' || node.nodeType === 'docx') && (
+                  <button
+                    type="button"
+                    onClick={() => openExcerptDialog('')}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-violet-200 dark:border-violet-900 bg-violet-50 dark:bg-violet-950/60 hover:bg-violet-100 dark:hover:bg-violet-900/60 text-violet-700 dark:text-violet-300 whitespace-nowrap"
+                    title="将当前页/章节摘录到笔记并自动生成回链"
+                  >
+                    <Quote className="w-3.5 h-3.5" />
+                    <span className="hidden lg:inline">摘录到笔记</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => reuploadRef.current?.click()}
@@ -652,18 +917,103 @@ export const OfficePreview: React.FC<Props> = ({ node, headerMetaSlot, headerAct
                 </div>
               </div>
             ) : inlinePreview?.kind === 'docx' ? (
-              <div className="flex-1 overflow-y-auto p-4 sm:p-8 bg-slate-50 dark:bg-black">
+              <div className="flex-1 min-h-0 flex flex-col relative overflow-hidden">
+                <div className="px-4 py-1.5 border-b border-slate-200 dark:border-neutral-800 bg-white/90 dark:bg-neutral-950 flex items-center justify-between gap-2 text-[11px] text-slate-500 shrink-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <BookmarkCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    <span>断点续读：{Math.round(docxScrollRatio * 100)}%</span>
+                    {docxHeading && <span className="truncate text-slate-400">· {docxHeading}</span>}
+                  </div>
+                  <span className="hidden sm:inline text-slate-400">划词选中文字可一键摘录并生成回链</span>
+                </div>
                 <div
-                  className="ProseMirror max-w-4xl mx-auto p-6 sm:p-10 rounded-xl bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-sm text-slate-800 dark:text-slate-200"
-                  dangerouslySetInnerHTML={{ __html: inlinePreview.html }}
-                />
+                  ref={docxScrollRef}
+                  onScroll={handleDocxScroll}
+                  onMouseUp={() => {
+                    const sel = window.getSelection();
+                    const text = sel?.toString().trim() || '';
+                    if (text.length >= 2 && sel && sel.rangeCount > 0) {
+                      const rect = sel.getRangeAt(0).getBoundingClientRect();
+                      setSelectionPopover({ text, x: rect.left + rect.width / 2, y: Math.max(60, rect.top - 10) });
+                    } else {
+                      setSelectionPopover(null);
+                    }
+                  }}
+                  className="flex-1 overflow-y-auto p-4 sm:p-8 bg-slate-50 dark:bg-black"
+                >
+                  <div
+                    ref={docxBodyRef}
+                    className="ProseMirror max-w-4xl mx-auto p-6 sm:p-10 rounded-xl bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-sm text-slate-800 dark:text-slate-200"
+                    dangerouslySetInnerHTML={{ __html: inlinePreview.html }}
+                  />
+                </div>
+                {selectionPopover && (
+                  <button
+                    type="button"
+                    style={{ left: `${selectionPopover.x}px`, top: `${selectionPopover.y}px` }}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      openExcerptDialog(selectionPopover.text);
+                    }}
+                    className="fixed -translate-x-1/2 -translate-y-full z-50 inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-violet-600 hover:bg-violet-700 text-white text-xs font-medium shadow-lg"
+                  >
+                    <Quote className="w-3 h-3" />
+                    <span>摘录到笔记</span>
+                  </button>
+                )}
               </div>
             ) : fileInfo?.previewPdfUrl && fileInfo.previewStatus === 'ready' ? (
-              <iframe
-                src={fileInfo.previewPdfUrl}
-                title={fileInfo.fileName}
-                className="w-full h-full border-0"
-              />
+              <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+                <div className="px-3 py-1.5 border-b border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 flex items-center justify-between gap-2 text-xs shrink-0 flex-wrap">
+                  <div className="flex items-center gap-1.5">
+                    <BookmarkCheck className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    <span className="text-slate-500 text-[11px]">PDF 断点续读</span>
+                    <button
+                      type="button"
+                      onClick={() => handlePdfPageChange(pdfPage - 1)}
+                      className="p-0.5 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900"
+                      title="上一页"
+                    >
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="text-[11px] text-slate-500">第</span>
+                    <input
+                      type="number"
+                      min={1}
+                      value={pdfPageInput}
+                      onChange={(e) => setPdfPageInput(e.target.value)}
+                      onBlur={() => handlePdfPageChange(Number(pdfPageInput))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handlePdfPageChange(Number(pdfPageInput));
+                      }}
+                      className="w-12 px-1.5 py-0.5 text-center text-xs rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                    />
+                    <span className="text-[11px] text-slate-500">页</span>
+                    <button
+                      type="button"
+                      onClick={() => handlePdfPageChange(pdfPage + 1)}
+                      className="p-0.5 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900"
+                      title="下一页"
+                    >
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openExcerptDialog('')}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-violet-50 dark:bg-violet-950/60 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-900 hover:bg-violet-100 text-[11px]"
+                  >
+                    <Quote className="w-3 h-3" />
+                    <span>摘录第 {pdfPage} 页到笔记</span>
+                  </button>
+                </div>
+                <iframe
+                  key={`${fileInfo.previewPdfUrl}-${pdfReloadKey}`}
+                  src={`${fileInfo.previewPdfUrl}#page=${pdfPage}`}
+                  title={fileInfo.fileName}
+                  className="w-full flex-1 border-0"
+                />
+              </div>
             ) : (
               <div className="flex-1 flex items-center justify-center p-4">
                 <div className="max-w-md text-center p-8 bg-white dark:bg-black rounded-xl border border-slate-200 dark:border-neutral-800 shadow-sm">
@@ -730,6 +1080,84 @@ export const OfficePreview: React.FC<Props> = ({ node, headerMetaSlot, headerAct
           </div>
         )}
       </div>
+
+      {excerptModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/45 flex items-center justify-center p-4"
+          onClick={() => setExcerptModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-xl bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Quote className="w-4 h-4 text-violet-600" />
+                <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">摘录到笔记（自动附带回链）</h3>
+              </div>
+              <button type="button" onClick={() => setExcerptModalOpen(false)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <div>
+                <label className="block text-slate-500 mb-1">摘录原文</label>
+                <textarea
+                  rows={4}
+                  value={excerptText}
+                  onChange={(e) => setExcerptText(e.target.value)}
+                  placeholder="粘贴或输入要摘录的原文段落..."
+                  className="w-full p-2.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-slate-100 outline-none focus:border-violet-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">个人批注（可选）</label>
+                <input
+                  type="text"
+                  value={excerptNote}
+                  onChange={(e) => setExcerptNote(e.target.value)}
+                  placeholder="写一句想法或结论..."
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-slate-100 outline-none focus:border-violet-500"
+                />
+              </div>
+              <div>
+                <label className="block text-slate-500 mb-1">写入目标笔记</label>
+                <select
+                  value={excerptTargetId}
+                  onChange={(e) => setExcerptTargetId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100 outline-none"
+                >
+                  <option value="__new__">+ 新建专属摘录笔记（《{node.title}》摘录）</option>
+                  {allNodes
+                    .filter((n) => !n.isDeleted && (n.nodeType === 'markdown' || n.nodeType === 'note'))
+                    .map((n) => (
+                      <option key={n.id} value={n.id}>
+                        [{n.nodeType === 'markdown' ? 'MD' : '笔记'}] {n.title}
+                      </option>
+                    ))}
+                </select>
+              </div>
+            </div>
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-neutral-800 flex items-center justify-end gap-2 bg-slate-50/70 dark:bg-black/40">
+              <button
+                type="button"
+                onClick={() => setExcerptModalOpen(false)}
+                className="px-3 py-1.5 text-xs rounded-md border border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-slate-300"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={savingExcerpt}
+                onClick={() => void handleSaveExcerpt()}
+                className="px-4 py-1.5 text-xs font-semibold rounded-md bg-violet-600 hover:bg-violet-700 text-white disabled:opacity-40"
+              >
+                {savingExcerpt ? '写入中...' : '确认摘录并生成回链'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
