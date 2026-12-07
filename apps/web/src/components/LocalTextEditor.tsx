@@ -60,7 +60,9 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
 
   const cloudFolderOptions = useMemo<MoveFolderOption[]>(() => {
     const tree = session.kind === 'text' ? notesTree : docsTree;
-    const out: MoveFolderOption[] = [];
+    const out: MoveFolderOption[] = [
+      { id: null, title: session.kind === 'text' ? '笔记根目录' : '文档根目录', depth: 0 },
+    ];
     const walk = (items: typeof tree, depth: number) => {
       for (const item of items) {
         if (item.nodeType === 'folder') {
@@ -69,7 +71,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
         }
       }
     };
-    walk(tree, 0);
+    walk(tree, 1);
     return out;
   }, [session.kind, notesTree, docsTree]);
 
@@ -336,7 +338,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
         open={folderPickerOpen}
         nodeTitle={`选择「${session.fileName}」要保存的云端目录`}
         currentParentId={null}
-        folders={cloudFolderOptions}
+        options={cloudFolderOptions}
         onCancel={() => setFolderPickerOpen(false)}
         onConfirm={(parentId) => void handlePromoteToCloud(parentId)}
       />
