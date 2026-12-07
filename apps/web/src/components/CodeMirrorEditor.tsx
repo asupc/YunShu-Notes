@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronUp, Replace, Search, X } from 'lucide-react';
 import { Compartment, EditorState } from '@codemirror/state';
 import {
   drawSelection,
@@ -18,7 +19,16 @@ import {
   indentOnInput,
   syntaxHighlighting,
 } from '@codemirror/language';
-import { highlightSelectionMatches, openSearchPanel, search, searchKeymap } from '@codemirror/search';
+import {
+  findNext,
+  findPrevious,
+  highlightSelectionMatches,
+  replaceAll,
+  replaceNext,
+  search,
+  SearchQuery,
+  setSearchQuery,
+} from '@codemirror/search';
 import { oneDark } from '@codemirror/theme-one-dark';
 import { getLanguageDisplayName, loadCodeMirrorLanguage } from '../lib/codeMirrorLang';
 import { useAppStore } from '../store/useAppStore';
@@ -50,6 +60,14 @@ const baseEditorTheme = EditorView.theme({
   },
   '&.cm-focused': {
     outline: 'none',
+  },
+  '.cm-searchMatch': {
+    backgroundColor: 'rgba(250, 204, 21, 0.32)',
+    borderRadius: '2px',
+  },
+  '.cm-searchMatch.cm-searchMatch-selected': {
+    backgroundColor: 'rgba(249, 115, 22, 0.55)',
+    outline: '1px solid rgba(251, 146, 60, 0.9)',
   },
 });
 
@@ -96,10 +114,6 @@ const pureBlackDarkTheme = [
         backgroundColor: '#0a0a0a',
         color: '#93c5fd',
       },
-      '.cm-panels': {
-        backgroundColor: '#0a0a0a',
-        color: '#e2e8f0',
-      },
     },
     { dark: true }
   ),
@@ -109,6 +123,9 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   const theme = useAppStore((s) => s.theme);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+
   const langCompartmentRef = useRef(new Compartment());
   const themeCompartmentRef = useRef(new Compartment());
   const wrapCompartmentRef = useRef(new Compartment());
@@ -118,6 +135,12 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   onSaveRef.current = onSave;
 
   const [wordWrap, setWordWrap] = useState(true);
+  const [findQuery, setFindQuery] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [useRegexp, setUseRegexp] = useState(false);
+  const [matchStats, setMatchStats] = useState<{ active: number; total: number }>({ active: 0, total: 0 });
   const [cursorInfo, setCursorInfo] = useState<{ line: number; col: number; lines: number; chars: number }>({
     line: 1,
     col: 1,
@@ -125,7 +148,43 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     chars: value.length,
   });
 
-  // 初始化 CodeMirror 6 实例
+  const syncSearchToView = useCallback(
+    (q: string, rep: string, cs: boolean, re: boolean) => {
+      const view = viewRef.current;
+      if (!view) return;
+      const sq = new SearchQuery({
+        search: q,
+        replace: rep,
+        caseSensitive: cs,
+        regexp: re,
+      });
+      view.dispatch({ effects: setSearchQuery.of(sq) });
+
+      if (!q || !sq.valid) {
+        setMatchStats({ active: 0, total: 0 });
+        return;
+      }
+
+      const cursor = sq.getCursor(view.state.doc);
+      const selFrom = view.state.selection.main.from;
+      const selTo = view.state.selection.main.to;
+      let total = 0;
+      let active = 0;
+      const MAX_COUNT = 5000;
+      let step = cursor.next();
+      while (!step.done && total < MAX_COUNT) {
+        total += 1;
+        if (step.value.from === selFrom && step.value.to === selTo) {
+          active = total;
+        }
+        step = cursor.next();
+      }
+      setMatchStats({ active, total });
+    },
+    []
+  );
+
+  // 初始化 CodeMirror 6 实例（不挂载默认英文搜索面板，使用统一的中文搜索替换栏）
   useEffect(() => {
     const host = hostRef.current;
     if (!host) return;
@@ -158,11 +217,32 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
               return true;
             },
           },
+          {
+            key: 'Mod-f',
+            run: () => {
+              searchInputRef.current?.focus();
+              searchInputRef.current?.select();
+              return true;
+            },
+          },
+          {
+            key: 'Mod-h',
+            run: () => {
+              setReplaceOpen(true);
+              window.setTimeout(() => {
+                if (!searchInputRef.current?.value) searchInputRef.current?.focus();
+                else {
+                  replaceInputRef.current?.focus();
+                  replaceInputRef.current?.select();
+                }
+              }, 20);
+              return true;
+            },
+          },
           indentWithTab,
           ...defaultKeymap,
           ...historyKeymap,
           ...foldKeymap,
-          ...searchKeymap,
         ]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
@@ -186,19 +266,44 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     const view = new EditorView({ state, parent: host });
     viewRef.current = view;
 
-    const onFindInDoc = () => {
-      openSearchPanel(view);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        e.stopPropagation();
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'h' && !readOnly) {
+        e.preventDefault();
+        e.stopPropagation();
+        setReplaceOpen(true);
+        window.setTimeout(() => {
+          if (!searchInputRef.current?.value) searchInputRef.current?.focus();
+          else {
+            replaceInputRef.current?.focus();
+            replaceInputRef.current?.select();
+          }
+        }, 20);
+      }
     };
+    const onFindInDoc = (ev: Event) => {
+      const q = (ev as CustomEvent<{ query?: string }>).detail?.query;
+      if (q && q.trim()) {
+        setFindQuery(q.trim());
+      }
+      searchInputRef.current?.focus();
+    };
+    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('yunshu-find-in-doc', onFindInDoc);
 
     return () => {
+      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('yunshu-find-in-doc', onFindInDoc);
       view.destroy();
       viewRef.current = null;
     };
   }, [readOnly]);
 
-  // 同步外部文本变更（例如切换文档或远端/本地双向同步拉取新内容）
+  // 同步外部文本变更
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
@@ -228,7 +333,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     });
   }, [wordWrap]);
 
-  // 按文件名动态懒加载对应语法高亮包
+  // 动态懒加载语法高亮语言包
   useEffect(() => {
     let cancelled = false;
     void loadCodeMirrorLanguage(fileName).then((exts) => {
@@ -242,9 +347,176 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     };
   }, [fileName]);
 
+  // 搜索词或选项变化时同步高亮与匹配计数
+  useEffect(() => {
+    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
+  }, [findQuery, replaceText, caseSensitive, useRegexp, value, syncSearchToView]);
+
+  const handleFindStep = (dir: 1 | -1) => {
+    const view = viewRef.current;
+    if (!view || !findQuery) return;
+    if (dir === 1) findNext(view);
+    else findPrevious(view);
+    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
+  };
+
+  const handleReplaceCurrent = () => {
+    const view = viewRef.current;
+    if (!view || !findQuery || readOnly) return;
+    replaceNext(view);
+    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
+  };
+
+  const handleReplaceAll = () => {
+    const view = viewRef.current;
+    if (!view || !findQuery || readOnly) return;
+    replaceAll(view);
+    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
+  };
+
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-white dark:bg-black">
+      {/* 统一中文紧凑搜索与替换栏（固定常驻，保留 Ctrl+F / Ctrl+H） */}
+      <div className="px-3 py-1.5 border-b border-slate-200 dark:border-neutral-800 bg-slate-50/80 dark:bg-neutral-950 flex items-center justify-between gap-2 flex-wrap shrink-0">
+        <div className="flex items-center gap-2 flex-wrap">
+          <div className="inline-flex items-center gap-1 px-2 py-0.5 h-7 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-black focus-within:border-blue-500 transition-colors">
+            <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <input
+              ref={searchInputRef}
+              type="text"
+              value={findQuery}
+              onChange={(e) => setFindQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  handleFindStep(e.shiftKey ? -1 : 1);
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setFindQuery('');
+                  setReplaceOpen(false);
+                  viewRef.current?.focus();
+                }
+              }}
+              placeholder="文内搜索 (Ctrl+F)"
+              className="w-36 sm:w-48 bg-transparent outline-none text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-neutral-500"
+            />
+            <button
+              type="button"
+              onClick={() => setCaseSensitive((v) => !v)}
+              className={`px-1 py-0.5 rounded text-[10px] font-mono font-semibold shrink-0 transition-colors ${
+                caseSensitive
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+              }`}
+              title="区分大小写"
+            >
+              Aa
+            </button>
+            <button
+              type="button"
+              onClick={() => setUseRegexp((v) => !v)}
+              className={`px-1 py-0.5 rounded text-[10px] font-mono font-semibold shrink-0 transition-colors ${
+                useRegexp
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+              }`}
+              title="使用正则表达式"
+            >
+              .*
+            </button>
+            {!readOnly && (
+              <button
+                type="button"
+                onClick={() => setReplaceOpen((v) => !v)}
+                className={`p-0.5 rounded shrink-0 transition-colors ${
+                  replaceOpen
+                    ? 'bg-blue-100 dark:bg-blue-950 text-blue-600 dark:text-blue-400'
+                    : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+                }`}
+                title="查找与替换 (Ctrl+H)"
+              >
+                <Replace className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {findQuery !== '' && (
+              <>
+                <span className="text-[10px] font-mono text-slate-400 dark:text-neutral-500 shrink-0 tabular-nums px-0.5">
+                  {matchStats.total > 0
+                    ? `${matchStats.active > 0 ? matchStats.active : 1}/${matchStats.total}${matchStats.total >= 5000 ? '+' : ''}`
+                    : '0/0'}
+                </span>
+                <button
+                  type="button"
+                  disabled={matchStats.total === 0}
+                  onClick={() => handleFindStep(-1)}
+                  className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-500 disabled:opacity-35"
+                  title="上一个匹配 (Shift+Enter)"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={matchStats.total === 0}
+                  onClick={() => handleFindStep(1)}
+                  className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-500 disabled:opacity-35"
+                  title="下一个匹配 (Enter)"
+                >
+                  <ChevronDown className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFindQuery('')}
+                  className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-400 hover:text-slate-600"
+                  title="清空搜索 (ESC)"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </>
+            )}
+          </div>
+
+          {!readOnly && replaceOpen && (
+            <div className="inline-flex items-center gap-1.5">
+              <input
+                ref={replaceInputRef}
+                type="text"
+                value={replaceText}
+                onChange={(e) => setReplaceText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleReplaceCurrent();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setReplaceOpen(false);
+                  }
+                }}
+                placeholder="替换为..."
+                className="w-32 sm:w-40 h-7 px-2 text-xs rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-black text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+              />
+              <button
+                type="button"
+                disabled={!findQuery || matchStats.total === 0}
+                onClick={handleReplaceCurrent}
+                className="h-7 px-2.5 text-[11px] font-medium rounded-md bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 whitespace-nowrap"
+              >
+                替换
+              </button>
+              <button
+                type="button"
+                disabled={!findQuery || matchStats.total === 0}
+                onClick={handleReplaceAll}
+                className="h-7 px-2.5 text-[11px] font-medium rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 whitespace-nowrap"
+              >
+                全部替换
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
       <div ref={hostRef} className="flex-1 min-h-0 overflow-hidden" />
+
       <div className="h-6 px-3 border-t border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-950 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 select-none shrink-0">
         <div className="flex items-center gap-3">
           <span className="font-mono font-medium text-blue-600 dark:text-blue-400">
@@ -258,16 +530,6 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              if (viewRef.current) openSearchPanel(viewRef.current);
-            }}
-            className="hover:text-slate-800 dark:hover:text-slate-200"
-            title="打开代码查找替换 (Ctrl+F)"
-          >
-            查找/替换 (Ctrl+F)
-          </button>
           <button
             type="button"
             onClick={() => setWordWrap((w) => !w)}
