@@ -39,6 +39,7 @@ interface Props {
   onChange: (nextValue: string) => void;
   onSave?: () => void;
   readOnly?: boolean;
+  statusText?: string;
 }
 
 const baseEditorTheme = EditorView.theme({
@@ -119,7 +120,7 @@ const pureBlackDarkTheme = [
   ),
 ];
 
-export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, onSave, readOnly = false }) => {
+export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, onSave, readOnly = false, statusText }) => {
   const theme = useAppStore((s) => s.theme);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -530,6 +531,9 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
           </span>
         </div>
         <div className="flex items-center gap-2">
+          {statusText && (
+            <span className="text-[11px] text-amber-600 dark:text-amber-400">{statusText}</span>
+          )}
           <button
             type="button"
             onClick={() => setWordWrap((w) => !w)}

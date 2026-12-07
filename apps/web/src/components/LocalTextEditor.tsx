@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CloudUpload, FileCode2, FileSpreadsheet, FileText, FolderOpen, X } from 'lucide-react';
+import { CloudUpload, FileCode2, FileSpreadsheet, FileText, FolderOpen } from 'lucide-react';
 import type { NodeType } from '@yunshu/shared';
 import { api } from '../lib/api';
 import {
@@ -43,7 +43,7 @@ async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
 /**
  * 本地电脑文件查看与编辑器（未开启自动上传的文件类型在此直接打开，支持存盘、PDF 本地阅读与一键上传至云端）
  */
-export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedToCloud }) => {
+export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud }) => {
   const [content, setContent] = useState(session.content);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -55,6 +55,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
   const workspaceKey = useAppStore((s) => s.workspaceKey);
   const createNodeDurable = useAppStore((s) => s.createNodeDurable);
   const loadTree = useAppStore((s) => s.loadTree);
+  const removeLocalOpenedFile = useAppStore((s) => s.removeLocalOpenedFile);
   const notesTree = useAppStore((s) => s.notesTree);
   const docsTree = useAppStore((s) => s.docsTree);
 
@@ -79,6 +80,17 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
     setContent(session.content);
     setDirty(false);
   }, [session.localPath, session.content]);
+
+  useEffect(() => {
+    const onTriggerUpload = (ev: Event) => {
+      const targetPath = (ev as CustomEvent<{ localPath?: string }>).detail?.localPath;
+      if (targetPath && targetPath.toLowerCase() === session.localPath.toLowerCase()) {
+        setFolderPickerOpen(true);
+      }
+    };
+    window.addEventListener('yunshu-trigger-local-upload', onTriggerUpload);
+    return () => window.removeEventListener('yunshu-trigger-local-upload', onTriggerUpload);
+  }, [session.localPath]);
 
   const handleSaveLocal = async () => {
     if (session.kind !== 'text') return;
@@ -142,6 +154,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
             });
           }
           showTip(`已将「${session.fileName}」转存并开启本地+云端双向同步`);
+          removeLocalOpenedFile(session.localPath);
           onPromotedToCloud(created.id);
         } else {
           const created = await api.createNode({
@@ -163,7 +176,8 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
           }
           await loadTree();
           showTip(`已将「${session.fileName}」上传并开启本地+云端双向同步`);
-          onPromotedToCloud(created.node.id);
+          removeLocalOpenedFile(session.localPath);
+      onPromotedToCloud(created.node.id);
         }
         return;
       }
@@ -216,6 +230,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
       });
       await loadTree();
       showTip(`已将「${session.fileName}」上传至云端文档库`);
+      removeLocalOpenedFile(session.localPath);
       onPromotedToCloud(created.node.id);
     } catch (err) {
       showTip(err instanceof Error ? err.message : '上传到云端失败', 'error');
@@ -233,60 +248,6 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
 
   return (
     <div className="flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-black overflow-hidden">
-      <div className="px-3 py-2 border-b border-slate-200 dark:border-neutral-800 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2 flex-wrap shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <IconComp className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
-          <span className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">{session.fileName}</span>
-          <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 shrink-0">
-            本地电脑（未上传云端）
-          </span>
-          <span className="hidden lg:inline text-[11px] text-slate-400 truncate max-w-[340px]" title={session.localPath}>
-            {session.localPath}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-          {session.kind === 'text' && (
-            <span className="text-[11px] text-slate-500 dark:text-slate-400 px-1.5 select-none">
-              {saving ? '正在保存...' : dirty ? '未保存（Ctrl+S 保存）' : '已保存'}
-            </span>
-          )}
-
-          <button
-            type="button"
-            disabled={promoting}
-            onClick={() => setFolderPickerOpen(true)}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
-            title={session.kind === 'text' ? '上传到云树笔记并开启本地+云双向同步' : '上传到云端文档库'}
-          >
-            <CloudUpload className="w-3.5 h-3.5" />
-            <span>{promoting ? '上传中...' : session.kind === 'text' ? '上传并云同步' : '上传到云端'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              void revealLocalMarkdownInExplorer(session.localPath).catch((err) =>
-                showTip(err instanceof Error ? err.message : '打开目录失败', 'error')
-              );
-            }}
-            className="p-1.5 rounded-md border border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-neutral-900"
-            title="打开所在本地目录"
-          >
-            <FolderOpen className="w-3.5 h-3.5" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800"
-            title="关闭本地文件视图"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      </div>
-
       {session.kind === 'text' ? (
         <CodeMirrorEditor
           value={content}
@@ -296,6 +257,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
             setDirty(true);
           }}
           onSave={() => void handleSaveLocal()}
+          statusText={saving ? '保存中...' : dirty ? '未保存 (Ctrl+S)' : undefined}
         />
       ) : session.kind === 'pdf' && session.blobUrl ? (
         <iframe src={session.blobUrl} title={session.fileName} className="w-full flex-1 border-0 bg-slate-100 dark:bg-black" />

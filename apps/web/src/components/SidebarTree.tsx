@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Files,
   ChevronRight,
+  CloudUpload,
   CornerLeftUp,
   Edit3,
   FileCode2,
@@ -1063,7 +1064,29 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
                         <div className="truncate text-[10px] text-slate-400 font-mono">{lf.localPath}</div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 shrink-0">
+                    <div
+                      className={`flex items-center gap-0.5 shrink-0 ${
+                        isLocalActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                      }`}
+                    >
+                      {isLocalActive && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            window.dispatchEvent(
+                              new CustomEvent('yunshu-trigger-local-upload', {
+                                detail: { localPath: lf.localPath },
+                              })
+                            );
+                          }}
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-medium"
+                          title={lf.kind === 'text' ? '上传到云端并开启双向同步' : '上传到云端文档库'}
+                        >
+                          <CloudUpload className="w-3 h-3" />
+                          <span>上传</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={(e) => {
