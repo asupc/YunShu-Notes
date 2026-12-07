@@ -46,7 +46,9 @@ import {
 } from '../lib/canvasFormat';
 import { useAppStore } from '../store/useAppStore';
 import { CanvasBlockEditor } from './CanvasBlockEditor';
+import { handleYunshuUri } from '../lib/deepLink';
 import { DocumentFindBar } from './DocumentFindBar';
+import { KnowledgeFooterBar } from './KnowledgeFooterBar';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
 interface Props {
@@ -1707,6 +1709,17 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       <div
         ref={canvasScrollRef}
         className="flex-1 w-full overflow-auto bg-white dark:bg-black"
+        onClick={(e) => {
+          const anchor = (e.target as HTMLElement | null)?.closest('a');
+          if (anchor) {
+            const href = anchor.getAttribute('href') || '';
+            if (href.startsWith('yunshu://')) {
+              e.preventDefault();
+              e.stopPropagation();
+              handleYunshuUri(href);
+            }
+          }
+        }}
         onDoubleClick={handleCanvasDoubleClick}
         onDragOver={(e) => {
           if (Array.from(e.dataTransfer.types).includes('Files')) {
@@ -1744,6 +1757,17 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
             ))}
         </div>
       </div>
+
+      <KnowledgeFooterBar
+        nodeId={node.id}
+        nodeTitle={title || node.title}
+        nodeType="note"
+        getCurrentContent={() => {
+          const s = serializeCanvasBlocks(latestBlocksRef.current);
+          return { contentHtml: s.contentHtml, plainText: s.plainText };
+        }}
+        contentVersionKey={`${node.id}:${saveState}:${blocks.length}`}
+      />
 
       <NoteHistoryDrawer
         open={historyOpen}

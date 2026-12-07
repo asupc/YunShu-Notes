@@ -269,3 +269,35 @@ export function purgeExpiredTrash(userId: string): number {
     .run(userId, days);
   return info.changes;
 }
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS node_tags (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  tag     TEXT NOT NULL,
+  PRIMARY KEY (user_id, node_id, tag)
+);
+CREATE INDEX IF NOT EXISTS idx_node_tags_user_tag ON node_tags (user_id, tag);
+
+CREATE TABLE IF NOT EXISTS note_templates (
+  id           TEXT PRIMARY KEY,
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title        TEXT NOT NULL,
+  node_type    TEXT NOT NULL CHECK (node_type IN ('note','markdown')),
+  content_html TEXT NOT NULL DEFAULT '',
+  plain_text   TEXT NOT NULL DEFAULT '',
+  created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_note_templates_user ON note_templates (user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS reading_progress (
+  user_id      TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  node_id      TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+  page         INTEGER,
+  total_pages  INTEGER,
+  scroll_ratio REAL,
+  heading_text TEXT,
+  updated_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, node_id)
+);
+`);

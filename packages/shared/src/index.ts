@@ -238,3 +238,36 @@ export interface RecentEntry {
   nodeId: string;
   openedAt: string;
 }
+
+export interface BacklinkItem {
+  sourceId: string;
+  sourceTitle: string;
+  sourceType: NodeType;
+  snippet: string;
+  updatedAt: string;
+}
+
+export interface TagSummary {
+  tag: string;
+  count: number;
+  nodeIds: string[];
+}
+
+export interface NoteTemplateItem {
+  id: string;
+  title: string;
+  nodeType: 'note' | 'markdown';
+  contentHtml: string;
+  plainText: string;
+  isBuiltin?: boolean;
+  createdAt: string;
+}
+
+export interface ReadingProgress {
+  nodeId: string;
+  page?: number;
+  totalPages?: number;
+  scrollRatio?: number;
+  headingText?: string;
+  updatedAt: string;
+}

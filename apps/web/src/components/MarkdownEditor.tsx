@@ -47,7 +47,9 @@ import {
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import { useAppStore } from '../store/useAppStore';
 import { formatFileSize } from './FileAttachmentExtension';
+import { handleYunshuUri } from '../lib/deepLink';
 import { DocumentFindBar } from './DocumentFindBar';
+import { KnowledgeFooterBar } from './KnowledgeFooterBar';
 import { MediaLightbox } from './MediaLightbox';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
@@ -131,6 +133,8 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const [resolvingConflict, setResolvingConflict] = useState(false);
   const [localLink, setLocalLink] = useState<LocalMarkdownLink | null>(null);
   const [syncingLocalFile, setSyncingLocalFile] = useState(false);
+  const allNodes = useAppStore((s) => s.nodes);
+  const [wikiSuggest, setWikiSuggest] = useState<{ start: number; query: string } | null>(null);
   const [lightbox, setLightbox] = useState<
     | { kind: 'mermaid'; svgHtml: string; title?: string }
     | { kind: 'image'; imageSrc: string; imageAlt?: string }
@@ -1177,6 +1181,16 @@ ${bodyHtml}
   };
 
   const handlePreviewClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const yunshuAnchor = (e.target as HTMLElement | null)?.closest('a');
+    if (yunshuAnchor) {
+      const href = yunshuAnchor.getAttribute('href') || '';
+      if (href.startsWith('yunshu://')) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleYunshuUri(href);
+        return;
+      }
+    }
     const targetEl = e.target as HTMLElement;
     const imgEl = targetEl.closest('img') as HTMLImageElement | null;
     if (imgEl && imgEl.src && !targetEl.closest('.mermaid-svg-host')) {
@@ -1751,7 +1765,7 @@ ${bodyHtml}
             {(viewMode === 'edit' || viewMode === 'split') && (
               <div
                 style={viewMode === 'split' ? { width: `${splitRatio}%` } : undefined}
-                className={`${viewMode === 'edit' ? 'flex-1' : 'shrink-0'} h-full flex flex-col min-w-0 bg-slate-50/40 dark:bg-neutral-950`}
+                className={`${viewMode === 'edit' ? 'flex-1' : 'shrink-0'} relative h-full flex flex-col min-w-0 bg-slate-50/40 dark:bg-neutral-950`}
               >
                 <textarea
                   ref={textareaRef}
@@ -1760,6 +1774,14 @@ ${bodyHtml}
                     const next = e.target.value;
                     setMarkdown(next);
                     scheduleSave(next);
+                    const pos = e.target.selectionStart ?? next.length;
+                    const before = next.slice(Math.max(0, pos - 80), pos);
+                    const m = before.match(/\[\[([^\]\n]*)$/);
+                    if (m) {
+                      setWikiSuggest({ start: pos - m[0].length, query: m[1] });
+                    } else if (wikiSuggest) {
+                      setWikiSuggest(null);
+                    }
                   }}
                   onKeyDown={handleTextareaKeyDown}
                   onScroll={handleTextareaScroll}
@@ -1786,6 +1808,52 @@ ${bodyHtml}
                   placeholder="在此编写 Markdown 源码，支持表格、代码块、Mermaid 架构图及粘贴图片..."
                   className="flex-1 w-full h-full resize-none outline-none px-4 sm:px-6 py-4 bg-transparent font-mono text-[13.5px] leading-7 text-slate-800 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-neutral-600"
                 />
+                {wikiSuggest && (() => {
+                  const q = wikiSuggest.query.trim().toLowerCase();
+                  const candidates = allNodes
+                    .filter((n) => !n.isDeleted && n.nodeType !== 'folder' && n.id !== node.id)
+                    .filter((n) => !q || n.title.toLowerCase().includes(q))
+                    .slice(0, 8);
+                  if (candidates.length === 0) return null;
+                  return (
+                    <div className="absolute left-4 bottom-3 z-30 w-72 max-h-56 overflow-y-auto rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-xl p-1">
+                      <div className="px-2 py-1 text-[10px] text-slate-400 flex items-center justify-between">
+                        <span>插入双链 [[文档名]]</span>
+                        <button type="button" onClick={() => setWikiSuggest(null)} className="hover:text-slate-600">
+                          关闭
+                        </button>
+                      </div>
+                      {candidates.map((cand) => (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            const ta = textareaRef.current;
+                            const endPos = ta ? ta.selectionStart : markdown.length;
+                            const inserted = `[[${cand.title}]]`;
+                            const next = markdown.slice(0, wikiSuggest.start) + inserted + markdown.slice(endPos);
+                            setMarkdown(next);
+                            latestMarkdownRef.current = next;
+                            scheduleSave(next);
+                            setWikiSuggest(null);
+                            window.setTimeout(() => {
+                              if (ta) {
+                                const cur = wikiSuggest.start + inserted.length;
+                                ta.focus();
+                                ta.setSelectionRange(cur, cur);
+                              }
+                            }, 10);
+                          }}
+                          className="w-full text-left px-2 py-1.5 rounded text-xs hover:bg-blue-50 dark:hover:bg-neutral-900 flex items-center justify-between gap-2 text-slate-800 dark:text-slate-100"
+                        >
+                          <span className="truncate">{cand.title}</span>
+                          <span className="text-[10px] uppercase text-slate-400 shrink-0">{cand.nodeType}</span>
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
               </div>
             )}
 
@@ -1822,6 +1890,17 @@ ${bodyHtml}
         )}
         </div>
       </div>
+
+      <KnowledgeFooterBar
+        nodeId={node.id}
+        nodeTitle={title || node.title}
+        nodeType="markdown"
+        getCurrentContent={() => ({
+          contentHtml: markdownToHtml(latestMarkdownRef.current),
+          plainText: latestMarkdownRef.current,
+        })}
+        contentVersionKey={`${node.id}:${saveState}:${markdown.length}`}
+      />
 
       {/* 图片与 Mermaid 通用全屏灯箱（支持滚轮缩放、拖拽平移、ESC 关闭） */}
       <MediaLightbox

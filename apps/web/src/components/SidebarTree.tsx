@@ -24,12 +24,14 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { NodeMeta, NodeTreeItem, NodeType, WorkspaceSection } from '@yunshu/shared';
+import type { NodeMeta, NodeTreeItem, NodeType, TagSummary, WorkspaceSection } from '@yunshu/shared';
 import { api, sha256File } from '../lib/api';
 import { LOCAL_MD_LINKS_CHANGED_EVENT, listLocalMarkdownLinks, revealLocalMarkdownInExplorer, type LocalMarkdownLink } from '../lib/localMdSync';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
 import { ConfirmDialog, MoveNodeDialog, RenameDialog, type MoveFolderOption } from './AppDialog';
+import { TAGS_CHANGED_EVENT } from './KnowledgeFooterBar';
+import { TemplateModal } from './TemplateModal';
 
 function NodeIcon({ type }: { type: NodeType }) {
   switch (type) {
@@ -137,7 +139,32 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const [pointerDrag, setPointerDrag] = useState<PointerDragState | null>(null);
   // 外部系统文件拖入上传状态（基于 HTML5 Drag & Drop）
   const [fileDropNodeId, setFileDropNodeId] = useState<string | null>(null);
+  const isOffline = useAppStore((s) => s.isOffline);
   const [fileDropRoot, setFileDropRoot] = useState(false);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [workspaceTags, setWorkspaceTags] = useState<TagSummary[]>([]);
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOffline) return;
+    const loadTags = () => {
+      void api
+        .listTags()
+        .then((res) => setWorkspaceTags(res.tags))
+        .catch(() => {});
+    };
+    loadTags();
+    const onFilterTag = (ev: Event) => {
+      const tag = (ev as CustomEvent<{ tag?: string }>).detail?.tag;
+      if (tag) setSelectedTag(tag);
+    };
+    window.addEventListener(TAGS_CHANGED_EVENT, loadTags);
+    window.addEventListener('yunshu-filter-tag', onFilterTag);
+    return () => {
+      window.removeEventListener(TAGS_CHANGED_EVENT, loadTags);
+      window.removeEventListener('yunshu-filter-tag', onFilterTag);
+    };
+  }, [isOffline, nodes.length]);
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
@@ -840,7 +867,78 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           </button>
         </div>
 
+        {/* 快捷模板入口 + #标签聚合筛选 */}
+        <div className="flex items-center justify-between gap-1.5">
+          <button
+            type="button"
+            onClick={() => setTemplateModalOpen(true)}
+            className="flex-1 inline-flex items-center justify-center gap-1 py-1 px-2 text-[11px] font-medium rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors"
+            title="从内置或自定义模板快速新建文档"
+          >
+            <span>从模板新建</span>
+          </button>
+          {selectedTag && (
+            <button
+              type="button"
+              onClick={() => setSelectedTag(null)}
+              className="px-2 py-1 text-[11px] rounded-md bg-blue-600 text-white hover:bg-blue-700 shrink-0"
+              title="清除标签筛选"
+            >
+              #{selectedTag} ×
+            </button>
+          )}
+        </div>
+
+        {workspaceTags.length > 0 && (
+          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+            {workspaceTags.slice(0, 12).map((t) => (
+              <button
+                key={t.tag}
+                type="button"
+                onClick={() => setSelectedTag((prev) => (prev === t.tag ? null : t.tag))}
+                className={`px-1.5 py-0.5 rounded-full text-[10px] whitespace-nowrap shrink-0 transition-colors ${
+                  selectedTag === t.tag
+                    ? 'bg-blue-600 text-white font-medium'
+                    : 'bg-slate-100 dark:bg-neutral-900 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-neutral-800'
+                }`}
+              >
+                #{t.tag} ({t.count})
+              </button>
+            ))}
+          </div>
+        )}
+
       </div>
+
+      {selectedTag && (() => {
+        const tagObj = workspaceTags.find((t) => t.tag === selectedTag);
+        const idSet = new Set(tagObj?.nodeIds ?? []);
+        const matched = nodes.filter((n) => !n.isDeleted && idSet.has(n.id));
+        return (
+          <div className="px-2 py-2 border-b border-slate-200 dark:border-neutral-800 bg-blue-50/40 dark:bg-blue-950/20 max-h-48 overflow-y-auto space-y-1 shrink-0">
+            <div className="px-1 text-[10px] font-semibold text-blue-700 dark:text-blue-300">
+              标签 #{selectedTag} 匹配文档（{matched.length}）
+            </div>
+            {matched.map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => {
+                  void flushCurrentEditor().then((ok) => {
+                    if (ok) {
+                      selectNode(m.id, { recordRecent: true });
+                      
+                    }
+                  });
+                }}
+                className="w-full text-left px-2 py-1 rounded text-xs text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-neutral-900 truncate block"
+              >
+                {m.title}
+              </button>
+            ))}
+          </div>
+        );
+      })()}
 
       {/* 无限层级目录树容器（relative 包裹，顶部根目录投放区采用浮层避免触发任何布局抖动） */}
       <div className="relative flex-1 min-h-0 flex flex-col">
@@ -1188,6 +1286,8 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         }}
         onCancel={() => setMoveTarget(null)}
       />
+
+      <TemplateModal open={templateModalOpen} onClose={() => setTemplateModalOpen(false)} />
 
       <ConfirmDialog
         open={Boolean(deleteTarget)}

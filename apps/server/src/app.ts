@@ -8,6 +8,7 @@ import { registerFileRoutes } from './modules/files';
 import { registerInboxRoutes } from './modules/inbox';
 import { registerMigrationRoutes } from './modules/migration';
 import { registerNodeRoutes } from './modules/nodes';
+import { registerKnowledgeRoutes } from './modules/knowledge';
 import { registerOnlyOfficeRoutes } from './modules/onlyoffice';
 
 export async function buildApp(options?: { logger?: boolean }): Promise<FastifyInstance> {
@@ -30,6 +31,7 @@ export async function buildApp(options?: { logger?: boolean }): Promise<FastifyI
   await registerInboxRoutes(app);
   await registerMigrationRoutes(app);
   await registerOnlyOfficeRoutes(app);
+  await registerKnowledgeRoutes(app);
 
   return app;
 }

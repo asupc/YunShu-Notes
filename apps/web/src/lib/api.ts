@@ -9,7 +9,11 @@ import type {
   NodeType,
   NoteVersionDetail,
   NoteVersionSummary,
+  BacklinkItem,
+  NoteTemplateItem,
+  ReadingProgress,
   SearchHit,
+  TagSummary,
   ArchiveInboxResponse,
   InboxItem,
   InboxListResponse,
@@ -438,6 +442,50 @@ export const api = {
     request<{ ok: boolean; retentionDays: number; purgedCount: number }>('/api/v1/trash/settings', {
       method: 'PATCH',
       body: JSON.stringify({ retentionDays }),
+    }),
+
+  getBacklinks: (nodeId: string) =>
+    request<{ backlinks: BacklinkItem[] }>(`/api/v1/nodes/${nodeId}/backlinks`),
+
+  listTags: () =>
+    request<{ tags: TagSummary[] }>('/api/v1/tags'),
+
+  getNodeTags: (nodeId: string) =>
+    request<{ manualTags: string[]; inlineTags: string[]; tags: string[] }>(`/api/v1/nodes/${nodeId}/tags`),
+
+  setNodeTags: (nodeId: string, tags: string[]) =>
+    request<{ ok: boolean; manualTags: string[] }>(`/api/v1/nodes/${nodeId}/tags`, {
+      method: 'PUT',
+      body: JSON.stringify({ tags }),
+    }),
+
+  listTemplates: () =>
+    request<{ templates: NoteTemplateItem[] }>('/api/v1/templates'),
+
+  createTemplate: (payload: {
+    title: string;
+    nodeType: 'note' | 'markdown';
+    contentHtml: string;
+    plainText: string;
+  }) =>
+    request<{ template: NoteTemplateItem }>('/api/v1/templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteTemplate: (id: string) =>
+    request<{ ok: boolean }>(`/api/v1/templates/${id}`, { method: 'DELETE' }),
+
+  getReadingProgress: (nodeId: string) =>
+    request<{ progress: ReadingProgress | null }>(`/api/v1/nodes/${nodeId}/reading-progress`),
+
+  saveReadingProgress: (
+    nodeId: string,
+    payload: { page?: number; totalPages?: number; scrollRatio?: number; headingText?: string }
+  ) =>
+    request<{ ok: boolean; progress: ReadingProgress }>(`/api/v1/nodes/${nodeId}/reading-progress`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
     }),
 
   pauseMigrationJob: (jobId: string) =>
