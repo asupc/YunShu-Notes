@@ -1172,9 +1172,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
               >
                 <div
                   ref={previewBodyRef}
-                  className={`md-preview px-5 sm:px-8 py-5 ${
-                    viewMode === 'preview' ? 'max-w-[1040px] mx-auto' : 'max-w-none'
-                  }`}
+                  className="md-preview w-full max-w-none px-5 sm:px-8 lg:px-10 py-5"
                   dangerouslySetInnerHTML={{ __html: renderedHtml }}
                 />
               </div>
