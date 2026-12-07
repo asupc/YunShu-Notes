@@ -1,7 +1,5 @@
 import React, { useEffect, useState } from 'react';
 import {
-  ChevronDown,
-  ChevronRight,
   Cloud,
   FileCode2,
   FolderOpen,
@@ -19,10 +17,12 @@ import {
 } from 'lucide-react';
 import { api, getApiBase, isTauriRuntime, tauriInvoke } from '../lib/api';
 import {
-  FILE_TYPE_GROUPS,
+  ALL_SUPPORTED_EXTENSIONS,
   getRegisteredAssociationExtensions,
+  isTextSyncExtension,
   loadAppSettings,
   saveAppSettings,
+  shouldRegisterExtAssoc,
   shouldUploadExtToCloud,
   type YunShuAppSettings,
 } from '../lib/appSettings';
@@ -63,7 +63,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
   const [tab, setTab] = useState<SettingsTab>('file_assoc');
   const [settings, setSettings] = useState<YunShuAppSettings>(() => loadAppSettings());
-  const [expandedGroupId, setExpandedGroupId] = useState<string | null>('code_backend');
+  const [extKeyword, setExtKeyword] = useState('');
   const [applyingAssoc, setApplyingAssoc] = useState(false);
   const [retentionDays, setRetentionDays] = useState<number>(30);
   const [savingRetention, setSavingRetention] = useState(false);
@@ -175,151 +175,137 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             ))}
           </nav>
 
-          <div className={`flex-1 min-w-0 p-4 sm:p-6 ${tab === 'sync_trash' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-5'}`}>
-            {tab === 'file_assoc' && (
-              <>
-                <div className="flex items-start justify-between gap-3 flex-wrap">
-                  <div>
-                    <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                      默认打开方式与按类型云端同步策略
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                      可为不同文件类型（含 txt、java、cs、cpp、cshtml、html、json 等）单独设置：通过系统打开或拖入后，是否自动上传云端并开启与 Markdown 一致的「本地 + 云端」双向同步；关闭上传则仅在本地编辑存盘。
-                    </p>
+          <div className={`flex-1 min-w-0 p-4 sm:p-6 ${tab === 'sync_trash' || tab === 'file_assoc' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-5'}`}>
+            {tab === 'file_assoc' && (() => {
+              const q = extKeyword.trim().toLowerCase().replace(/^\./, '');
+              const visibleExts = q
+                ? ALL_SUPPORTED_EXTENSIONS.filter((ext) => ext.includes(q))
+                : ALL_SUPPORTED_EXTENSIONS;
+              const regCount = ALL_SUPPORTED_EXTENSIONS.filter((ext) => shouldRegisterExtAssoc(ext, settings)).length;
+              const uploadCount = ALL_SUPPORTED_EXTENSIONS.filter((ext) => shouldUploadExtToCloud(ext, settings)).length;
+
+              return (
+                <div className="flex-1 min-h-0 flex flex-col gap-3">
+                  <div className="flex items-start justify-between gap-3 flex-wrap shrink-0">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
+                        默认打开方式与云端同步策略（共 {ALL_SUPPORTED_EXTENSIONS.length} 种后缀）
+                      </h3>
+                      <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                        逐项独立配置每种文件后缀的「系统打开方式」与「打开后是否自动上传云端」；未开启上传的类型将在左侧「本地」打开。
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={applyingAssoc}
+                      onClick={() => void handleApplyWindowsAssoc()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 shrink-0"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${applyingAssoc ? 'animate-spin' : ''}`} />
+                      <span>{applyingAssoc ? '正在注册...' : `应用到 Windows 打开方式 (${regCount})`}</span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    disabled={applyingAssoc}
-                    onClick={() => void handleApplyWindowsAssoc()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 shrink-0"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${applyingAssoc ? 'animate-spin' : ''}`} />
-                    <span>{applyingAssoc ? '正在注册...' : '应用到 Windows 打开方式'}</span>
-                  </button>
-                </div>
 
-                <div className="space-y-2.5">
-                  {FILE_TYPE_GROUPS.map((group) => {
-                    const rule = settings.groupRules[group.id] ?? {
-                      uploadToCloud: group.defaultUploadToCloud,
-                      registerAssoc: group.defaultRegisterAssoc,
-                    };
-                    const isExpanded = expandedGroupId === group.id;
-                    return (
-                      <div
-                        key={group.id}
-                        className="rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-neutral-900/40 overflow-hidden"
+                  <div className="flex items-center justify-between gap-2 flex-wrap shrink-0 text-xs">
+                    <input
+                      type="text"
+                      value={extKeyword}
+                      onChange={(e) => setExtKeyword(e.target.value)}
+                      placeholder="筛选后缀，如 txt / java / cs / html / pdf..."
+                      className="w-56 sm:w-64 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                    />
+                    <div className="flex items-center gap-1.5 text-[11px] flex-wrap">
+                      <span className="text-slate-400">
+                        已勾选打开方式 {regCount} · 上传云端 {uploadCount}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allOn = regCount === ALL_SUPPORTED_EXTENSIONS.length;
+                          const nextOverrides: Record<string, boolean> = {};
+                          for (const ext of ALL_SUPPORTED_EXTENSIONS) nextOverrides[ext] = !allOn;
+                          updateSettings((prev) => ({ ...prev, extAssocOverrides: nextOverrides }));
+                        }}
+                        className="px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-600 dark:text-slate-300"
                       >
-                        <div className="px-3.5 py-2.5 flex items-center justify-between gap-3 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => setExpandedGroupId(isExpanded ? null : group.id)}
-                            className="flex items-center gap-2 text-left min-w-0 flex-1"
-                          >
-                            {isExpanded ? (
-                              <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-                            ) : (
-                              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                            )}
-                            <div className="min-w-0">
-                              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                                <span>{group.label}</span>
-                                <span className="text-[10px] font-normal text-slate-400">
-                                  ({group.extensions.length} 种后缀)
-                                </span>
-                              </div>
-                              <div className="text-[11px] text-slate-500 truncate mt-0.5">{group.description}</div>
-                            </div>
-                          </button>
+                        {regCount === ALL_SUPPORTED_EXTENSIONS.length ? '取消全选打开方式' : '全选打开方式'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allUp = uploadCount === ALL_SUPPORTED_EXTENSIONS.length;
+                          const nextOverrides: Record<string, boolean> = {};
+                          for (const ext of ALL_SUPPORTED_EXTENSIONS) nextOverrides[ext] = !allUp;
+                          updateSettings((prev) => ({ ...prev, extUploadOverrides: nextOverrides }));
+                        }}
+                        className="px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-600 dark:text-slate-300"
+                      >
+                        {uploadCount === ALL_SUPPORTED_EXTENSIONS.length ? '全部设为仅本地' : '全部设为上传云端'}
+                      </button>
+                    </div>
+                  </div>
 
-                          <div className="flex items-center gap-3 shrink-0 text-[11px]">
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-slate-600 dark:text-slate-300">
-                              <input
-                                type="checkbox"
-                                checked={rule.registerAssoc}
-                                onChange={(e) => {
-                                  const checked = e.target.checked;
+                  <div className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50/40 dark:bg-black/40 p-2">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                      {visibleExts.map((ext) => {
+                        const reg = shouldRegisterExtAssoc(ext, settings);
+                        const upload = shouldUploadExtToCloud(ext, settings);
+                        const twoWay = isTextSyncExtension(ext);
+                        return (
+                          <div
+                            key={ext}
+                            className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs"
+                          >
+                            <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">.{ext}</span>
+                            <div className="flex items-center gap-3 text-[11px] shrink-0">
+                              <label className="inline-flex items-center gap-1 cursor-pointer select-none text-slate-600 dark:text-slate-300">
+                                <input
+                                  type="checkbox"
+                                  checked={reg}
+                                  onChange={(e) => {
+                                    const checked = e.target.checked;
+                                    updateSettings((prev) => ({
+                                      ...prev,
+                                      extAssocOverrides: { ...prev.extAssocOverrides, [ext]: checked },
+                                    }));
+                                  }}
+                                  className="rounded accent-blue-600"
+                                />
+                                <span>打开方式</span>
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
                                   updateSettings((prev) => ({
                                     ...prev,
-                                    groupRules: {
-                                      ...prev.groupRules,
-                                      [group.id]: { ...rule, registerAssoc: checked },
-                                    },
+                                    extUploadOverrides: { ...prev.extUploadOverrides, [ext]: !upload },
                                   }));
                                 }}
-                                className="rounded accent-blue-600"
-                              />
-                              <span>系统打开方式</span>
-                            </label>
-
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-medium text-slate-700 dark:text-slate-200">
-                              <input
-                                type="checkbox"
-                                checked={rule.uploadToCloud}
-                                onChange={(e) => {
-                                  const checked = e.target.checked;
-                                  updateSettings((prev) => {
-                                    const nextOverrides = { ...prev.extUploadOverrides };
-                                    for (const ext of group.extensions) delete nextOverrides[ext];
-                                    return {
-                                      ...prev,
-                                      groupRules: {
-                                        ...prev.groupRules,
-                                        [group.id]: { ...rule, uploadToCloud: checked },
-                                      },
-                                      extUploadOverrides: nextOverrides,
-                                    };
-                                  });
-                                }}
-                                className="rounded accent-emerald-600"
-                              />
-                              <span>{group.supportsTwoWayTextSync ? '上传并双向同步' : '打开后上传云端'}</span>
-                            </label>
-                          </div>
-                        </div>
-
-                        {isExpanded && (
-                          <div className="px-4 pb-3 pt-2 border-t border-slate-200/70 dark:border-neutral-800 bg-white dark:bg-black/40">
-                            <div className="text-[11px] text-slate-400 mb-2">
-                              点击下方单个扩展名可独立切换策略（蓝色 = 上传并云同步，灰色 = 仅本地打开）：
-                            </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {group.extensions.map((ext) => {
-                                const upload = shouldUploadExtToCloud(ext, settings);
-                                return (
-                                  <button
-                                    key={ext}
-                                    type="button"
-                                    onClick={() => {
-                                      updateSettings((prev) => ({
-                                        ...prev,
-                                        extUploadOverrides: {
-                                          ...prev.extUploadOverrides,
-                                          [ext]: !upload,
-                                        },
-                                      }));
-                                    }}
-                                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono border transition-colors ${
-                                      upload
-                                        ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                                        : 'bg-slate-100 dark:bg-neutral-900 border-slate-200 dark:border-neutral-800 text-slate-500 dark:text-slate-400'
-                                    }`}
-                                    title={upload ? `.${ext}：打开后上传云端并同步（点击切换为仅本地）` : `.${ext}：仅本地打开不上传（点击切换为上传云端）`}
-                                  >
-                                    {upload ? <Cloud className="w-3 h-3" /> : <HardDrive className="w-3 h-3" />}
-                                    <span>.{ext}</span>
-                                  </button>
-                                );
-                              })}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border transition-colors ${
+                                  upload
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/60 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                                    : 'bg-slate-100 dark:bg-neutral-900 border-slate-200 dark:border-neutral-800 text-slate-500 dark:text-slate-400'
+                                }`}
+                                title={
+                                  upload
+                                    ? twoWay
+                                      ? '打开后自动上传并开启本地+云端双向同步'
+                                      : '打开后自动上传至云端文档库'
+                                    : '仅在左侧「本地」打开，不上传云端'
+                                }
+                              >
+                                {upload ? <Cloud className="w-3 h-3" /> : <HardDrive className="w-3 h-3" />}
+                                <span>{upload ? (twoWay ? '上传同步' : '上传云端') : '仅本地'}</span>
+                              </button>
                             </div>
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  </div>
                 </div>
-              </>
-            )}
+              );
+            })()}
 
             {tab === 'appearance' && (
               <div className="space-y-5">

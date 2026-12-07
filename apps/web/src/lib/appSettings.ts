@@ -129,6 +129,8 @@ export interface YunShuAppSettings {
   groupRules: Record<string, FileTypeGroupSetting>;
   /** 按具体扩展名（不含点、小写）独立覆写是否打开后上传云端 */
   extUploadOverrides: Record<string, boolean>;
+  /** 按具体扩展名（不含点、小写）独立覆写是否注册系统打开方式 */
+  extAssocOverrides: Record<string, boolean>;
 }
 
 const SETTINGS_STORAGE_KEY = 'yunshu_app_settings_v1';
@@ -153,6 +155,7 @@ export function buildDefaultSettings(): YunShuAppSettings {
     defaultMarkdownViewMode,
     groupRules,
     extUploadOverrides: {},
+    extAssocOverrides: {},
   };
 }
 
@@ -180,6 +183,12 @@ export function loadAppSettings(): YunShuAppSettings {
         if (typeof v === 'boolean') extUploadOverrides[k.toLowerCase()] = v;
       }
     }
+    const extAssocOverrides: Record<string, boolean> = {};
+    if (parsed.extAssocOverrides && typeof parsed.extAssocOverrides === 'object') {
+      for (const [k, v] of Object.entries(parsed.extAssocOverrides)) {
+        if (typeof v === 'boolean') extAssocOverrides[k.toLowerCase()] = v;
+      }
+    }
     return {
       defaultMarkdownViewMode:
         parsed.defaultMarkdownViewMode === 'edit' ||
@@ -189,6 +198,7 @@ export function loadAppSettings(): YunShuAppSettings {
           : defaults.defaultMarkdownViewMode,
       groupRules: mergedRules,
       extUploadOverrides,
+      extAssocOverrides,
     };
   } catch {
     return defaults;
@@ -238,12 +248,22 @@ export function shouldUploadExtToCloud(ext: string, settings?: YunShuAppSettings
   return s.groupRules[group.id]?.uploadToCloud ?? group.defaultUploadToCloud;
 }
 
+export const ALL_SUPPORTED_EXTENSIONS: string[] = Array.from(
+  new Set(FILE_TYPE_GROUPS.flatMap((g) => g.extensions))
+);
+
+export function shouldRegisterExtAssoc(ext: string, settings?: YunShuAppSettings): boolean {
+  const s = settings ?? loadAppSettings();
+  const clean = ext.trim().replace(/^\./, '').toLowerCase();
+  if (typeof s.extAssocOverrides?.[clean] === 'boolean') {
+    return s.extAssocOverrides[clean];
+  }
+  const group = findGroupForExt(clean);
+  if (!group) return false;
+  return s.groupRules[group.id]?.registerAssoc ?? group.defaultRegisterAssoc;
+}
+
 export function getRegisteredAssociationExtensions(settings?: YunShuAppSettings): string[] {
   const s = settings ?? loadAppSettings();
-  const exts: string[] = [];
-  for (const g of FILE_TYPE_GROUPS) {
-    const enabled = s.groupRules[g.id]?.registerAssoc ?? g.defaultRegisterAssoc;
-    if (enabled) exts.push(...g.extensions);
-  }
-  return Array.from(new Set(exts));
+  return ALL_SUPPORTED_EXTENSIONS.filter((ext) => shouldRegisterExtAssoc(ext, s));
 }
