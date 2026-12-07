@@ -44,6 +44,27 @@ import {
 
 const LAST_ACTIVE_PREFIX = 'yunshu_last_active_';
 const OPEN_TABS_PREFIX = 'yunshu_open_tabs_';
+const PINNED_TABS_PREFIX = 'yunshu_pinned_tabs_';
+
+function getScopedPinnedTabs(workspaceKey: string | null): string[] {
+  if (!workspaceKey) return [];
+  try {
+    const raw = localStorage.getItem(`${PINNED_TABS_PREFIX}${workspaceKey}`);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function setScopedPinnedTabs(workspaceKey: string | null, ids: string[]): void {
+  if (!workspaceKey) return;
+  try {
+    localStorage.setItem(`${PINNED_TABS_PREFIX}${workspaceKey}`, JSON.stringify(ids.slice(0, 20)));
+  } catch {
+    /* ignore */
+  }
+}
 
 function getScopedOpenTabs(workspaceKey: string | null): string[] {
   if (!workspaceKey) return [];
@@ -221,6 +242,8 @@ interface AppState {
   activeTab: WorkspaceSection;
   activeNodeId: string | null;
   openTabIds: string[];
+  pinnedTabIds: string[];
+  splitNodeId: string | null;
   homeVisible: boolean;
   expandedIds: Record<string, boolean>;
   recents: RecentEntry[];
@@ -297,6 +320,9 @@ interface AppState {
   closeTab: (id: string) => void;
   closeOtherTabs: (id: string) => void;
   closeAllTabs: () => void;
+  togglePinTab: (id: string) => void;
+  reorderTabs: (fromId: string, toId: string) => void;
+  setSplitNodeId: (id: string | null) => void;
   locateNodeInTree: (id: string) => void;
   clearLocateNode: () => void;
   toggleExpand: (id: string) => void;
@@ -352,6 +378,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeTab: loadSavedTab(),
   activeNodeId: null,
   openTabIds: [],
+  pinnedTabIds: [],
+  splitNodeId: null,
   homeVisible: false,
   expandedIds: loadSavedExpandedIds(),
   recents: [],
@@ -1441,25 +1469,66 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   closeOtherTabs: (keepId) => {
     const wk = get().workspaceKey;
-    const nextTabs = get().openTabIds.includes(keepId) ? [keepId] : [];
+    const pinnedSet = new Set(get().pinnedTabIds);
+    const nextTabs = get().openTabIds.filter((tid) => tid === keepId || pinnedSet.has(tid));
     setScopedOpenTabs(wk, nextTabs);
-    setScopedLastActive(wk, nextTabs[0] ?? null);
+    const nextActive = nextTabs.includes(keepId) ? keepId : nextTabs[0] ?? null;
+    setScopedLastActive(wk, nextActive);
     set({
       openTabIds: nextTabs,
-      activeNodeId: nextTabs[0] ?? null,
+      activeNodeId: nextActive,
       homeVisible: nextTabs.length === 0,
     });
   },
 
   closeAllTabs: () => {
     const wk = get().workspaceKey;
-    setScopedOpenTabs(wk, []);
-    setScopedLastActive(wk, null);
+    const pinnedSet = new Set(get().pinnedTabIds);
+    const nextTabs = get().openTabIds.filter((tid) => pinnedSet.has(tid));
+    const nextActive = nextTabs[0] ?? null;
+    setScopedOpenTabs(wk, nextTabs);
+    setScopedLastActive(wk, nextActive);
     set({
-      openTabIds: [],
-      activeNodeId: null,
-      homeVisible: true,
+      openTabIds: nextTabs,
+      activeNodeId: nextActive,
+      homeVisible: nextActive === null,
+      splitNodeId: null,
     });
+  },
+
+  togglePinTab: (id) => {
+    const wk = get().workspaceKey;
+    const curPinned = get().pinnedTabIds;
+    const isPinned = curPinned.includes(id);
+    const nextPinned = isPinned ? curPinned.filter((x) => x !== id) : [...curPinned, id];
+    const pinnedSet = new Set(nextPinned);
+    const curTabs = get().openTabIds;
+    const sortedTabs = [
+      ...curTabs.filter((t) => pinnedSet.has(t)),
+      ...curTabs.filter((t) => !pinnedSet.has(t)),
+    ];
+    setScopedPinnedTabs(wk, nextPinned);
+    setScopedOpenTabs(wk, sortedTabs);
+    set({ pinnedTabIds: nextPinned, openTabIds: sortedTabs });
+  },
+
+  reorderTabs: (fromId, toId) => {
+    if (fromId === toId) return;
+    const wk = get().workspaceKey;
+    const tabs = [...get().openTabIds];
+    const fromIdx = tabs.indexOf(fromId);
+    const toIdx = tabs.indexOf(toId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [moved] = tabs.splice(fromIdx, 1);
+    tabs.splice(toIdx, 0, moved);
+    const pinnedSet = new Set(get().pinnedTabIds);
+    const ordered = [...tabs.filter((t) => pinnedSet.has(t)), ...tabs.filter((t) => !pinnedSet.has(t))];
+    setScopedOpenTabs(wk, ordered);
+    set({ openTabIds: ordered });
+  },
+
+  setSplitNodeId: (id) => {
+    set({ splitNodeId: id });
   },
 
   locateNodeInTree: (id) => {

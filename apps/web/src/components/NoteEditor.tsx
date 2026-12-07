@@ -1507,7 +1507,67 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
           <DocumentFindBar
             containerRef={canvasStageRef}
             contentKey={`${node.id}:${blocks.length}:${saveState}`}
-            placeholder="搜索笔记 (Ctrl+F)"
+            placeholder="搜索/替换 (Ctrl+F)"
+            onReplaceCurrent={(find, replaceWith, caseSensitive) => {
+              if (!find) return false;
+              const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const re = new RegExp(escaped, caseSensitive ? '' : 'i');
+              let replaced = false;
+              const nextBlocks = latestBlocksRef.current.map((b) => {
+                if (replaced) return b;
+                const doc = new DOMParser().parseFromString(b.html, 'text/html');
+                const walker = document.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+                let cur = walker.nextNode();
+                while (cur && !replaced) {
+                  const val = cur.textContent || '';
+                  if (re.test(val)) {
+                    cur.textContent = val.replace(re, () => replaceWith);
+                    replaced = true;
+                  }
+                  cur = walker.nextNode();
+                }
+                return replaced ? { ...b, html: doc.body.innerHTML } : b;
+              });
+              if (replaced) {
+                setBlocks(nextBlocks);
+                latestBlocksRef.current = nextBlocks;
+                dirtyRef.current = true;
+                scheduleSave(nextBlocks);
+                showTip('已替换当前匹配项');
+              }
+              return replaced;
+            }}
+            onReplaceAll={(find, replaceWith, caseSensitive) => {
+              if (!find) return 0;
+              const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+              const re = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
+              let total = 0;
+              const nextBlocks = latestBlocksRef.current.map((b) => {
+                const doc = new DOMParser().parseFromString(b.html, 'text/html');
+                const walker = document.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+                let cur = walker.nextNode();
+                let blockChanged = false;
+                while (cur) {
+                  const val = cur.textContent || '';
+                  const m = val.match(re);
+                  if (m && m.length > 0) {
+                    total += m.length;
+                    cur.textContent = val.replace(re, () => replaceWith);
+                    blockChanged = true;
+                  }
+                  cur = walker.nextNode();
+                }
+                return blockChanged ? { ...b, html: doc.body.innerHTML } : b;
+              });
+              if (total > 0) {
+                setBlocks(nextBlocks);
+                latestBlocksRef.current = nextBlocks;
+                dirtyRef.current = true;
+                scheduleSave(nextBlocks);
+                showTip(`已全部替换 ${total} 处`);
+              }
+              return total;
+            }}
           />
           {uploadingImg && <span className="text-blue-600 dark:text-blue-400">文件上传中...</span>}
           {(() => {

@@ -1,3 +1,4 @@
+import katex from 'katex';
 import { Marked, type Tokens } from 'marked';
 
 /**
@@ -22,7 +23,7 @@ function sanitizeHref(href: string | null | undefined): string {
   if (raw.startsWith('#') || raw.startsWith('/') || raw.startsWith('./') || raw.startsWith('../')) {
     return raw;
   }
-  if (/^(https?:|mailto:)/i.test(raw)) {
+  if (/^(https?:|mailto:|yunshu:)/i.test(raw)) {
     return raw;
   }
   return '';
@@ -34,7 +35,11 @@ function sanitizeImageSrc(src: string | null | undefined): string {
   if (raw.startsWith('/') || raw.startsWith('./') || raw.startsWith('../')) {
     return raw;
   }
-  if (/^(https?:|data:image\/(png|jpeg|jpg|gif|webp|bmp);base64,)/i.test(raw)) {
+  if (/^(https?:|data:image\/(png|jpeg|jpg|gif|webp|bmp|svg\+xml);base64,)/i.test(raw)) {
+    return raw;
+  }
+  // 允许本地相对路径图片（如 images/demo.png），但拦截 javascript: 等协议
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
     return raw;
   }
   return '';
@@ -225,10 +230,57 @@ function createMarkdownParser(): Marked {
 
 const markdownParser = createMarkdownParser();
 
+
+function renderMathAndWikilinks(html: string): string {
+  // 暂存 <pre>...</pre> 与 <code>...</code> 避免破坏代码块里的 $ 或 [[...]]
+  const preserved: string[] = [];
+  let work = html.replace(/<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>/gi, (m) => {
+    const token = `@@YUNSHU_CODE_${preserved.length}@@`;
+    preserved.push(m);
+    return token;
+  });
+
+  // 块级公式 $$...$$
+  work = work.replace(/\$\$([\s\S]+?)\$\$/g, (_m, expr: string) => {
+    try {
+      return `<div class="yunshu-math-block overflow-x-auto my-2">${katex.renderToString(expr.trim(), {
+        displayMode: true,
+        throwOnError: false,
+      })}</div>`;
+    } catch {
+      return _m;
+    }
+  });
+
+  // 行内公式 $...$（排除货币如 $10 或含换行的片段）
+  work = work.replace(/(^|[^\\$])\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$/g, (m, pre: string, expr: string) => {
+    if (/^\d+(\.\d+)?$/.test(expr.trim())) return m;
+    try {
+      return `${pre}${katex.renderToString(expr.trim(), {
+        displayMode: false,
+        throwOnError: false,
+      })}`;
+    } catch {
+      return m;
+    }
+  });
+
+  // 双向链接 [[文档名]]
+  work = work.replace(/\[\[([^\]\n<>]{1,120})\]\]/g, (_m, rawTarget: string) => {
+    const target = rawTarget.trim();
+    if (!target) return _m;
+    const encoded = encodeURIComponent(target);
+    return `<a href="yunshu://wikilink/${encoded}" data-wikilink="${escapeHtml(target)}" class="yunshu-wikilink text-blue-600 dark:text-blue-400 underline decoration-blue-400/50 hover:decoration-blue-600 cursor-pointer font-medium">[[${escapeHtml(target)}]]</a>`;
+  });
+
+  work = work.replace(/@@YUNSHU_CODE_(\d+)@@/g, (_m, i: string) => preserved[Number(i)] ?? '');
+  return work;
+}
+
 export function markdownToHtml(md: string): string {
   const normalized = md.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const rendered = markdownParser.parse(normalized);
-  return typeof rendered === 'string' ? rendered : '';
+  return renderMathAndWikilinks(typeof rendered === 'string' ? rendered : '');
 }
 
 function serializeInline(node: ChildNode): string {

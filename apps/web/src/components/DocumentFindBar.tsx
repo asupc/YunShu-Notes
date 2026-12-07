@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Replace, Search, X } from 'lucide-react';
 
 interface DocumentFindBarProps {
   /** DOM 预览/富文本容器（支持多块画布或 Markdown 预览区） */
@@ -11,6 +11,10 @@ interface DocumentFindBarProps {
   /** 内容变化触发重新匹配（可传内容长度或版本号） */
   contentKey?: string | number;
   placeholder?: string;
+  /** 可选：替换当前匹配项 */
+  onReplaceCurrent?: (find: string, replaceWith: string, caseSensitive: boolean, activeIndex: number) => boolean | void;
+  /** 可选：替换全部匹配项，返回替换数量 */
+  onReplaceAll?: (find: string, replaceWith: string, caseSensitive: boolean) => number | void;
 }
 
 const HIGHLIGHT_ALL = 'yunshu-find-all';
@@ -43,8 +47,8 @@ function applyCssHighlights(ranges: Range[], activeIdx: number) {
   }
 }
 
-function collectDomRanges(root: HTMLElement, query: string): Range[] {
-  const q = query.toLowerCase();
+function collectDomRanges(root: HTMLElement, query: string, caseSensitive: boolean): Range[] {
+  const q = caseSensitive ? query : query.toLowerCase();
   if (!q) return [];
   const ranges: Range[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
@@ -61,29 +65,33 @@ function collectDomRanges(root: HTMLElement, query: string): Range[] {
   let cur = walker.nextNode();
   while (cur) {
     const text = cur.textContent || '';
-    const lower = text.toLowerCase();
-    let idx = lower.indexOf(q);
+    const hay = caseSensitive ? text : text.toLowerCase();
+    let idx = hay.indexOf(q);
     while (idx !== -1) {
       const range = document.createRange();
       range.setStart(cur, idx);
       range.setEnd(cur, idx + q.length);
       ranges.push(range);
-      idx = lower.indexOf(q, idx + q.length);
+      idx = hay.indexOf(q, idx + q.length);
     }
     cur = walker.nextNode();
   }
   return ranges;
 }
 
-function collectTextOffsets(text: string, query: string): Array<{ start: number; end: number }> {
-  const q = query.toLowerCase();
+function collectTextOffsets(
+  text: string,
+  query: string,
+  caseSensitive: boolean
+): Array<{ start: number; end: number }> {
+  const q = caseSensitive ? query : query.toLowerCase();
   if (!q) return [];
-  const lower = text.toLowerCase();
+  const hay = caseSensitive ? text : text.toLowerCase();
   const hits: Array<{ start: number; end: number }> = [];
-  let idx = lower.indexOf(q);
+  let idx = hay.indexOf(q);
   while (idx !== -1) {
     hits.push({ start: idx, end: idx + q.length });
-    idx = lower.indexOf(q, idx + q.length);
+    idx = hay.indexOf(q, idx + q.length);
   }
   return hits;
 }
@@ -94,23 +102,42 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
   textMode = false,
   contentKey,
   placeholder = '文内搜索 (Ctrl+F)',
+  onReplaceCurrent,
+  onReplaceAll,
 }) => {
   const [query, setQuery] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [caseSensitive, setCaseSensitive] = useState(false);
   const [matchCount, setMatchCount] = useState(0);
   const [activeIndex, setActiveIndex] = useState(-1);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
   const domRangesRef = useRef<Range[]>([]);
   const textHitsRef = useRef<Array<{ start: number; end: number }>>([]);
+  const canReplace = Boolean(onReplaceCurrent || onReplaceAll);
 
-  // 保留 Ctrl+F / Cmd+F 快捷键聚焦文内固定搜索框
+  // 保留 Ctrl+F / Cmd+F 聚焦搜索，Ctrl+H / Cmd+H 展开替换行，支持全局搜索跳转高亮
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         e.stopPropagation();
         inputRef.current?.focus();
         inputRef.current?.select();
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'h' && canReplace) {
+        e.preventDefault();
+        e.stopPropagation();
+        setReplaceOpen(true);
+        window.setTimeout(() => {
+          if (!inputRef.current?.value) {
+            inputRef.current?.focus();
+          } else {
+            replaceInputRef.current?.focus();
+            replaceInputRef.current?.select();
+          }
+        }, 20);
       }
     };
     const onFindInDoc = (ev: Event) => {
@@ -125,9 +152,8 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('yunshu-find-in-doc', onFindInDoc);
     };
-  }, []);
+  }, [canReplace]);
 
-  // 组件卸载时清理 CSS 高亮
   useEffect(() => () => clearCssHighlights(), []);
 
   const focusMatch = useCallback(
@@ -177,10 +203,9 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
     [textMode, textareaRef]
   );
 
-  // 搜索词、模式或文档内容变化时重新计算匹配项
   useEffect(() => {
-    const trimmed = query.trim();
-    if (!trimmed) {
+    const trimmed = query;
+    if (!trimmed.trim()) {
       domRangesRef.current = [];
       textHitsRef.current = [];
       setMatchCount(0);
@@ -191,13 +216,14 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
 
     if (textMode && textareaRef?.current) {
       clearCssHighlights();
-      const hits = collectTextOffsets(textareaRef.current.value, trimmed);
+      const hits = collectTextOffsets(textareaRef.current.value, trimmed, caseSensitive);
       textHitsRef.current = hits;
       domRangesRef.current = [];
       setMatchCount(hits.length);
       if (hits.length > 0) {
-        setActiveIndex(0);
-        focusMatch(0, false);
+        const nextIdx = activeIndex >= 0 && activeIndex < hits.length ? activeIndex : 0;
+        setActiveIndex(nextIdx);
+        focusMatch(nextIdx, false);
       } else {
         setActiveIndex(-1);
       }
@@ -213,20 +239,21 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
       return;
     }
 
-    const ranges = collectDomRanges(root, trimmed);
+    const ranges = collectDomRanges(root, trimmed, caseSensitive);
     domRangesRef.current = ranges;
     textHitsRef.current = [];
     setMatchCount(ranges.length);
     if (ranges.length > 0) {
-      setActiveIndex(0);
-      applyCssHighlights(ranges, 0);
-      const el = ranges[0].startContainer.parentElement;
+      const nextIdx = activeIndex >= 0 && activeIndex < ranges.length ? activeIndex : 0;
+      setActiveIndex(nextIdx);
+      applyCssHighlights(ranges, nextIdx);
+      const el = ranges[nextIdx].startContainer.parentElement;
       el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     } else {
       setActiveIndex(-1);
       clearCssHighlights();
     }
-  }, [query, textMode, contentKey, containerRef, textareaRef, focusMatch]);
+  }, [query, caseSensitive, textMode, contentKey, containerRef, textareaRef, focusMatch]);
 
   const handleStep = (delta: number) => {
     if (matchCount === 0) return;
@@ -235,58 +262,137 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
   };
 
   return (
-    <div className="inline-flex items-center gap-1 px-2 py-0.5 h-7 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50/90 dark:bg-neutral-900/90 focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-neutral-950 transition-colors shrink-0">
-      <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-      <input
-        ref={inputRef}
-        type="text"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            handleStep(e.shiftKey ? -1 : 1);
-          } else if (e.key === 'Escape') {
-            e.preventDefault();
-            setQuery('');
-            inputRef.current?.blur();
-          }
-        }}
-        placeholder={placeholder}
-        className="w-28 sm:w-36 bg-transparent outline-none text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-neutral-500"
-      />
-      {query.trim() !== '' && (
-        <>
-          <span className="text-[10px] font-mono text-slate-400 dark:text-neutral-500 shrink-0 tabular-nums">
-            {matchCount > 0 ? `${activeIndex + 1}/${matchCount}` : '0/0'}
-          </span>
+    <div className="relative inline-flex items-center shrink-0">
+      <div className="inline-flex items-center gap-1 px-2 py-0.5 h-7 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50/90 dark:bg-neutral-900/90 focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-neutral-950 transition-colors shrink-0">
+        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+        <input
+          ref={inputRef}
+          type="text"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              handleStep(e.shiftKey ? -1 : 1);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              setQuery('');
+              setReplaceOpen(false);
+              inputRef.current?.blur();
+            }
+          }}
+          placeholder={placeholder}
+          className="w-24 sm:w-32 bg-transparent outline-none text-xs text-slate-800 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-neutral-500"
+        />
+        <button
+          type="button"
+          onClick={() => setCaseSensitive((v) => !v)}
+          className={`px-1 py-0.5 rounded text-[10px] font-mono font-semibold shrink-0 transition-colors ${
+            caseSensitive
+              ? 'bg-blue-600 text-white'
+              : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+          }`}
+          title="区分大小写"
+        >
+          Aa
+        </button>
+        {canReplace && (
           <button
             type="button"
-            disabled={matchCount === 0}
-            onClick={() => handleStep(-1)}
-            className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-500 disabled:opacity-35"
-            title="上一个匹配 (Shift+Enter)"
+            onClick={() => setReplaceOpen((v) => !v)}
+            className={`p-0.5 rounded shrink-0 transition-colors ${
+              replaceOpen
+                ? 'bg-blue-100 dark:bg-blue-950 text-blue-600 dark:text-blue-400'
+                : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+            }`}
+            title="查找与替换 (Ctrl+H)"
           >
-            <ChevronUp className="w-3.5 h-3.5" />
+            <Replace className="w-3.5 h-3.5" />
           </button>
+        )}
+        {query.trim() !== '' && (
+          <>
+            <span className="text-[10px] font-mono text-slate-400 dark:text-neutral-500 shrink-0 tabular-nums">
+              {matchCount > 0 ? `${activeIndex + 1}/${matchCount}` : '0/0'}
+            </span>
+            <button
+              type="button"
+              disabled={matchCount === 0}
+              onClick={() => handleStep(-1)}
+              className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-500 disabled:opacity-35"
+              title="上一个匹配 (Shift+Enter)"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={matchCount === 0}
+              onClick={() => handleStep(1)}
+              className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-500 disabled:opacity-35"
+              title="下一个匹配 (Enter)"
+            >
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-400 hover:text-slate-600"
+              title="清空搜索 (ESC)"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </>
+        )}
+      </div>
+
+      {canReplace && replaceOpen && (
+        <div className="absolute right-0 top-8 z-40 flex items-center gap-1.5 p-1.5 rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 shadow-lg">
+          <input
+            ref={replaceInputRef}
+            type="text"
+            value={replaceText}
+            onChange={(e) => setReplaceText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && query && onReplaceCurrent) {
+                e.preventDefault();
+                onReplaceCurrent(query, replaceText, caseSensitive, Math.max(0, activeIndex));
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setReplaceOpen(false);
+              }
+            }}
+            placeholder="替换为..."
+            className="w-32 sm:w-40 px-2 py-1 text-xs rounded border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+          />
+          {onReplaceCurrent && (
+            <button
+              type="button"
+              disabled={!query || matchCount === 0}
+              onClick={() => onReplaceCurrent(query, replaceText, caseSensitive, Math.max(0, activeIndex))}
+              className="px-2 py-1 text-[11px] font-medium rounded bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 whitespace-nowrap"
+            >
+              替换
+            </button>
+          )}
+          {onReplaceAll && (
+            <button
+              type="button"
+              disabled={!query || matchCount === 0}
+              onClick={() => onReplaceAll(query, replaceText, caseSensitive)}
+              className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-neutral-700 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 whitespace-nowrap"
+            >
+              全部替换
+            </button>
+          )}
           <button
             type="button"
-            disabled={matchCount === 0}
-            onClick={() => handleStep(1)}
-            className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-500 disabled:opacity-35"
-            title="下一个匹配 (Enter)"
+            onClick={() => setReplaceOpen(false)}
+            className="p-1 rounded text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            title="收起替换栏"
           >
-            <ChevronDown className="w-3.5 h-3.5" />
+            <X className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => setQuery('')}
-            className="p-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-400 hover:text-slate-600"
-            title="清空搜索 (ESC)"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </>
+        </div>
       )}
     </div>
   );

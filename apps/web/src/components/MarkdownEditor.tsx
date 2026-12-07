@@ -846,6 +846,46 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     };
   }, [localLink?.localPath, renderedHtml, viewMode]);
 
+  // 为预览中的非 Mermaid 代码块注入语言标签与一键复制按钮
+  useEffect(() => {
+    const root = previewBodyRef.current;
+    if (!root) return;
+    const pres = Array.from(root.querySelectorAll('pre'));
+    for (const pre of pres) {
+      const code = pre.querySelector('code');
+      if (!code) continue;
+      if (code.classList.contains('language-mermaid') || pre.closest('.mermaid-preview-card')) continue;
+      if (pre.querySelector('.yunshu-code-copy-bar')) continue;
+
+      pre.style.position = 'relative';
+      const langMatch = code.className.match(/language-([a-z0-9_+-]+)/i);
+      const lang = langMatch ? langMatch[1] : 'text';
+      const bar = document.createElement('div');
+      bar.className =
+        'yunshu-code-copy-bar absolute top-2 right-2 flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-200 text-[10px] select-none';
+      const langSpan = document.createElement('span');
+      langSpan.className = 'uppercase opacity-75 font-mono';
+      langSpan.textContent = lang;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white font-medium cursor-pointer';
+      btn.textContent = '复制';
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        const text = code.textContent || '';
+        void navigator.clipboard.writeText(text).then(() => {
+          btn.textContent = '已复制';
+          window.setTimeout(() => {
+            btn.textContent = '复制';
+          }, 1500);
+        });
+      };
+      bar.appendChild(langSpan);
+      bar.appendChild(btn);
+      pre.appendChild(bar);
+    }
+  }, [renderedHtml, viewMode]);
+
   const handleUploadLocalImagesToCloud = async () => {
     if (!localLink?.localPath) return;
     const md = latestMarkdownRef.current;
@@ -1002,6 +1042,108 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     a.download = `${title || node.title}.md`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const buildStandaloneExportHtml = () => {
+    const bodyHtml = previewBodyRef.current?.innerHTML || renderedHtml;
+    const safeTitle = (title || node.title).replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<title>${safeTitle}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #1e293b; max-width: 920px; margin: 32px auto; padding: 0 24px; line-height: 1.75; }
+  h1,h2,h3,h4 { color: #0f172a; margin-top: 1.4em; }
+  pre { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; overflow-x: auto; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em; }
+  table { border-collapse: collapse; width: 100%; margin: 16px 0; }
+  th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: left; }
+  th { background: #f1f5f9; }
+  blockquote { border-left: 4px solid #3b82f6; margin: 12px 0; padding: 4px 14px; color: #475569; background: #f8fafc; }
+  img, svg { max-width: 100%; height: auto; }
+  .yunshu-code-copy-bar { display: none !important; }
+  @media print { body { margin: 0; max-width: none; } }
+</style>
+</head>
+<body>
+<h1>${safeTitle}</h1>
+${bodyHtml}
+</body>
+</html>`;
+  };
+
+  const handleExportHtml = () => {
+    const htmlStr = buildStandaloneExportHtml();
+    const blob = new Blob([htmlStr], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${title || node.title}.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showTip('已导出单文件 HTML（含图表与样式）');
+  };
+
+  const handleExportPdf = () => {
+    const htmlStr = buildStandaloneExportHtml();
+    const win = window.open('', '_blank', 'width=960,height=800');
+    if (!win) {
+      showTip('请允许浏览器弹出打印窗口以导出 PDF', 'error');
+      return;
+    }
+    win.document.open();
+    win.document.write(htmlStr);
+    win.document.close();
+    win.focus();
+    window.setTimeout(() => {
+      win.print();
+    }, 300);
+  };
+
+  const handleReplaceCurrent = (find: string, replaceWith: string, caseSensitive: boolean, activeIndex: number) => {
+    if (!find) return false;
+    const src = latestMarkdownRef.current;
+    const hay = caseSensitive ? src : src.toLowerCase();
+    const needle = caseSensitive ? find : find.toLowerCase();
+    let idx = -1;
+    let from = 0;
+    let count = 0;
+    while (true) {
+      const found = hay.indexOf(needle, from);
+      if (found === -1) break;
+      if (count === activeIndex) {
+        idx = found;
+        break;
+      }
+      count += 1;
+      from = found + needle.length;
+    }
+    if (idx === -1) idx = hay.indexOf(needle);
+    if (idx === -1) return false;
+    const next = src.slice(0, idx) + replaceWith + src.slice(idx + find.length);
+    setMarkdown(next);
+    latestMarkdownRef.current = next;
+    dirtyRef.current = true;
+    scheduleSave(next);
+    showTip('已替换当前匹配项');
+    return true;
+  };
+
+  const handleReplaceAll = (find: string, replaceWith: string, caseSensitive: boolean) => {
+    if (!find) return 0;
+    const src = latestMarkdownRef.current;
+    const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
+    const matches = src.match(re);
+    if (!matches || matches.length === 0) return 0;
+    const next = src.replace(re, () => replaceWith);
+    setMarkdown(next);
+    latestMarkdownRef.current = next;
+    dirtyRef.current = true;
+    scheduleSave(next);
+    showTip(`已全部替换 ${matches.length} 处`);
+    return matches.length;
   };
 
   const handleVersionRestored = async (payload: {
@@ -1259,7 +1401,9 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
             textareaRef={textareaRef}
             textMode={viewMode === 'edit'}
             contentKey={`${node.id}:${viewMode}:${markdown.length}`}
-            placeholder="搜索文档 (Ctrl+F)"
+            placeholder="搜索/替换 (Ctrl+F)"
+            onReplaceCurrent={handleReplaceCurrent}
+            onReplaceAll={handleReplaceAll}
           />
           {uploadingImg && <span className="text-blue-600 dark:text-blue-400">文件上传中...</span>}
           {(() => {
@@ -1318,6 +1462,22 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
           >
             <Download className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">导出 MD</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportHtml}
+            className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-700 dark:text-slate-200"
+            title="导出单文件 HTML（含公式与图表）"
+          >
+            <span>HTML</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleExportPdf}
+            className="hidden lg:inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-700 dark:text-slate-200"
+            title="打印 / 导出为 PDF"
+          >
+            <span>PDF</span>
           </button>
         </div>
       </div>

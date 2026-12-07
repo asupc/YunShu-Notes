@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, RefreshCw, X } from 'lucide-react';
+import { Columns2, FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, Pin, RefreshCw, X } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { MarkdownEditor } from './components/MarkdownEditor';
 import { NoteEditor } from './components/NoteEditor';
 import { FolderGridView } from './components/FolderGridView';
 import { OfficePreview } from './components/OfficePreview';
 import { SearchModal } from './components/SearchModal';
+import { SplitPreviewPane } from './components/SplitPreviewPane';
 import { InboxDrawer } from './components/InboxDrawer';
 import { SyncCenterDrawer } from './components/SyncCenterDrawer';
 import { TrashDrawer } from './components/TrashDrawer';
@@ -103,6 +104,12 @@ export const App: React.FC = () => {
   const closeTab = useAppStore((s) => s.closeTab);
   const closeOtherTabs = useAppStore((s) => s.closeOtherTabs);
   const closeAllTabs = useAppStore((s) => s.closeAllTabs);
+  const pinnedTabIds = useAppStore((s) => s.pinnedTabIds);
+  const togglePinTab = useAppStore((s) => s.togglePinTab);
+  const reorderTabs = useAppStore((s) => s.reorderTabs);
+  const splitNodeId = useAppStore((s) => s.splitNodeId);
+  const setSplitNodeId = useAppStore((s) => s.setSplitNodeId);
+  const [draggingTabId, setDraggingTabId] = useState<string | null>(null);
   const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const setMobileDrawerOpen = useAppStore((s) => s.setMobileDrawerOpen);
@@ -205,6 +212,20 @@ export const App: React.FC = () => {
           setSidebarOpen(!useAppStore.getState().sidebarOpen);
         } else {
           setMobileDrawerOpen(!useAppStore.getState().mobileDrawerOpen);
+        }
+      } else if (e.ctrlKey && e.key === 'Tab') {
+        const tabs = useAppStore.getState().openTabIds;
+        if (tabs.length > 1) {
+          e.preventDefault();
+          const curId = useAppStore.getState().activeNodeId;
+          const curIdx = curId ? tabs.indexOf(curId) : -1;
+          const delta = e.shiftKey ? -1 : 1;
+          const nextId = tabs[(curIdx + delta + tabs.length) % tabs.length];
+          if (nextId && nextId !== curId) {
+            void useAppStore.getState().flushCurrentEditor().then((ok) => {
+              if (ok) useAppStore.getState().selectNode(nextId, { recordRecent: true });
+            });
+          }
         }
       }
     };
@@ -478,13 +499,28 @@ export const App: React.FC = () => {
                         : tn.nodeType === 'docx'
                         ? 'text-blue-600'
                         : 'text-sky-500';
+                    const isPinnedTab = pinnedTabIds.includes(tn.id);
+                    const isSplitTab = splitNodeId === tn.id;
                     return (
                       <div
                         key={tn.id}
                         role="tab"
                         aria-selected={isCurrent}
+                        draggable
+                        onDragStart={() => setDraggingTabId(tn.id)}
+                        onDragOver={(e) => {
+                          if (draggingTabId && draggingTabId !== tn.id) e.preventDefault();
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (draggingTabId && draggingTabId !== tn.id) {
+                            reorderTabs(draggingTabId, tn.id);
+                          }
+                          setDraggingTabId(null);
+                        }}
+                        onDragEnd={() => setDraggingTabId(null)}
                         onAuxClick={(e) => {
-                          if (e.button === 1) {
+                          if (e.button === 1 && !isPinnedTab) {
                             e.preventDefault();
                             void flushCurrentEditor().then((ok) => {
                               if (ok) closeTab(tn.id);
@@ -497,30 +533,63 @@ export const App: React.FC = () => {
                             if (ok) selectNode(tn.id, { recordRecent: true });
                           });
                         }}
-                        title={`${tn.title}（中键关闭标签）`}
-                        className={`group/tab inline-flex items-center gap-1.5 h-7 pl-2.5 pr-1.5 rounded-md text-xs cursor-pointer max-w-[190px] shrink-0 select-none transition-colors border ${
+                        title={`${tn.title}（可拖拽排序${isPinnedTab ? ' · 已固定' : ' · 中键关闭'}）`}
+                        className={`group/tab inline-flex items-center gap-1.5 h-7 pl-2 pr-1.5 rounded-md text-xs cursor-pointer max-w-[215px] shrink-0 select-none transition-colors border ${
                           isCurrent
                             ? 'bg-white dark:bg-black text-slate-900 dark:text-slate-100 font-medium border-slate-200 dark:border-neutral-800 shadow-xs'
                             : 'bg-transparent border-transparent text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-neutral-900 hover:text-slate-900 dark:hover:text-slate-200'
                         }`}
                       >
+                        {isPinnedTab && <Pin className="w-2.5 h-2.5 text-amber-500 shrink-0" />}
                         <Icon className={`w-3.5 h-3.5 shrink-0 ${iconCls}`} />
                         <span className="truncate">{tn.title}</span>
                         <button
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            void flushCurrentEditor().then((ok) => {
-                              if (ok) closeTab(tn.id);
-                            });
+                            togglePinTab(tn.id);
                           }}
-                          title="关闭标签"
+                          title={isPinnedTab ? '取消固定标签' : '固定标签（防止误关）'}
                           className={`p-0.5 rounded hover:bg-slate-200 dark:hover:bg-neutral-800 shrink-0 ${
-                            isCurrent ? 'opacity-75 hover:opacity-100' : 'opacity-0 group-hover/tab:opacity-80 hover:!opacity-100'
+                            isPinnedTab
+                              ? 'text-amber-500 opacity-85 hover:opacity-100'
+                              : 'opacity-0 group-hover/tab:opacity-70 hover:!opacity-100'
                           }`}
                         >
-                          <X className="w-3 h-3" />
+                          <Pin className="w-2.5 h-2.5" />
                         </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSplitNodeId(isSplitTab ? null : tn.id);
+                          }}
+                          title={isSplitTab ? '关闭右侧分屏对照' : '在右侧分屏对照阅读'}
+                          className={`p-0.5 rounded hover:bg-slate-200 dark:hover:bg-neutral-800 shrink-0 hidden md:inline-flex ${
+                            isSplitTab
+                              ? 'text-blue-600 dark:text-blue-400 opacity-100'
+                              : 'opacity-0 group-hover/tab:opacity-70 hover:!opacity-100'
+                          }`}
+                        >
+                          <Columns2 className="w-3 h-3" />
+                        </button>
+                        {!isPinnedTab && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void flushCurrentEditor().then((ok) => {
+                                if (ok) closeTab(tn.id);
+                              });
+                            }}
+                            title="关闭标签"
+                            className={`p-0.5 rounded hover:bg-slate-200 dark:hover:bg-neutral-800 shrink-0 ${
+                              isCurrent ? 'opacity-75 hover:opacity-100' : 'opacity-0 group-hover/tab:opacity-80 hover:!opacity-100'
+                            }`}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -556,19 +625,39 @@ export const App: React.FC = () => {
           })()}
 
           <div className="flex-1 min-h-0 flex overflow-hidden">
-          <EditorErrorBoundary resetKey={activeNode?.id ?? ''}>
-            {!activeNode || homeVisible ? (
-              <WorkspaceHome />
-            ) : activeNode.nodeType === 'folder' ? (
-              <FolderGridView folder={activeNode} />
-            ) : isOfficeFile ? (
-              <OfficePreview node={activeNode} headerMetaSlot={headerMetaSlot} headerActionsSlot={headerActionsSlot} />
-            ) : activeNode.nodeType === 'markdown' ? (
-              <MarkdownEditor node={activeNode} />
-            ) : (
-              <NoteEditor node={activeNode} />
-            )}
-          </EditorErrorBoundary>
+            <div className="flex-1 min-w-0 h-full flex overflow-hidden">
+              <EditorErrorBoundary resetKey={activeNode?.id ?? ''}>
+                {!activeNode || homeVisible ? (
+                  <WorkspaceHome />
+                ) : activeNode.nodeType === 'folder' ? (
+                  <FolderGridView folder={activeNode} />
+                ) : isOfficeFile ? (
+                  <OfficePreview node={activeNode} headerMetaSlot={headerMetaSlot} headerActionsSlot={headerActionsSlot} />
+                ) : activeNode.nodeType === 'markdown' ? (
+                  <MarkdownEditor node={activeNode} />
+                ) : (
+                  <NoteEditor node={activeNode} />
+                )}
+              </EditorErrorBoundary>
+            </div>
+            {(() => {
+              const splitNode = splitNodeId ? nodes.find((n) => n.id === splitNodeId && !n.isDeleted && n.nodeType !== 'folder') : null;
+              if (!splitNode || !isSplitLayout) return null;
+              return (
+                <SplitPreviewPane
+                  node={splitNode}
+                  onClose={() => setSplitNodeId(null)}
+                  onPromoteToMain={(id) => {
+                    void flushCurrentEditor().then((ok) => {
+                      if (ok) {
+                        selectNode(id, { recordRecent: true });
+                        setSplitNodeId(null);
+                      }
+                    });
+                  }}
+                />
+              );
+            })()}
           </div>
         </main>
       </div>
