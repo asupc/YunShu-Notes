@@ -49,6 +49,7 @@ import { useAppStore } from '../store/useAppStore';
 import { formatFileSize } from './FileAttachmentExtension';
 import { isCodeOrPlainTextFileName } from '../lib/appSettings';
 import { handleYunshuUri } from '../lib/deepLink';
+import { CodeMirrorEditor } from './CodeMirrorEditor';
 import { DocumentFindBar } from './DocumentFindBar';
 import { KnowledgeFooterBar } from './KnowledgeFooterBar';
 import { MediaLightbox } from './MediaLightbox';
@@ -1775,6 +1776,22 @@ ${bodyHtml}
                 style={viewMode === 'split' ? { width: `${splitRatio}%` } : undefined}
                 className={`${viewMode === 'edit' ? 'flex-1' : 'shrink-0'} relative h-full flex flex-col min-w-0 bg-slate-50/40 dark:bg-neutral-950`}
               >
+                {isCodeOrPlainTextFileName(title || node.title) ? (
+                  <CodeMirrorEditor
+                    value={markdown}
+                    fileName={title || node.title}
+                    onChange={(next) => {
+                      setMarkdown(next);
+                      latestMarkdownRef.current = next;
+                      dirtyRef.current = true;
+                      scheduleSave(next);
+                    }}
+                    onSave={() => {
+                      void persistMarkdown(node.id, latestMarkdownRef.current, 'manual', latestTitleRef.current || node.title, false);
+                    }}
+                  />
+                ) : (
+                <>
                 <textarea
                   ref={textareaRef}
                   value={markdown}
@@ -1862,6 +1879,8 @@ ${bodyHtml}
                     </div>
                   );
                 })()}
+                </>
+                )}
               </div>
             )}
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CloudUpload, FileCode2, FolderOpen, Save, X } from 'lucide-react';
 import { api } from '../lib/api';
 import {
@@ -9,7 +9,7 @@ import {
 } from '../lib/localMdSync';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
-import { DocumentFindBar } from './DocumentFindBar';
+import { CodeMirrorEditor } from './CodeMirrorEditor';
 
 export interface LocalOnlyFileSession {
   localPath: string;
@@ -33,8 +33,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
   const [saving, setSaving] = useState(false);
   const [promoting, setPromoting] = useState(false);
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const dummyContainerRef = useRef<HTMLDivElement>(null);
+
   const showTip = useAppStore((s) => s.showTip);
   const isOffline = useAppStore((s) => s.isOffline);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
@@ -138,7 +137,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
   };
 
   return (
-    <div ref={dummyContainerRef} className="flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-black overflow-hidden">
+    <div className="flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-black overflow-hidden">
       <div className="px-3 py-2 border-b border-slate-200 dark:border-neutral-800 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2 flex-wrap shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           <FileCode2 className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
@@ -152,33 +151,6 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-          <DocumentFindBar
-            containerRef={dummyContainerRef}
-            textareaRef={textareaRef}
-            textMode
-            contentKey={`${session.localPath}:${content.length}`}
-            placeholder="搜索/替换 (Ctrl+F)"
-            onReplaceCurrent={(find, replaceWith, caseSensitive) => {
-              const hay = caseSensitive ? content : content.toLowerCase();
-              const needle = caseSensitive ? find : find.toLowerCase();
-              const idx = hay.indexOf(needle);
-              if (idx < 0) return false;
-              setContent(content.slice(0, idx) + replaceWith + content.slice(idx + find.length));
-              setDirty(true);
-              return true;
-            }}
-            onReplaceAll={(find, replaceWith, caseSensitive) => {
-              const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              const re = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
-              const m = content.match(re);
-              if (!m || m.length === 0) return 0;
-              setContent(content.replace(re, () => replaceWith));
-              setDirty(true);
-              showTip(`已替换 ${m.length} 处`);
-              return m.length;
-            }}
-          />
-
           <button
             type="button"
             disabled={saving || !dirty}
@@ -225,15 +197,14 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onClose, onPromotedT
         </div>
       </div>
 
-      <textarea
-        ref={textareaRef}
+      <CodeMirrorEditor
         value={content}
-        onChange={(e) => {
-          setContent(e.target.value);
+        fileName={session.fileName}
+        onChange={(next) => {
+          setContent(next);
           setDirty(true);
         }}
-        spellCheck={false}
-        className="flex-1 w-full h-full resize-none outline-none px-5 py-4 bg-slate-50/40 dark:bg-neutral-950 font-mono text-[13.5px] leading-7 text-slate-800 dark:text-slate-200"
+        onSave={() => void handleSaveLocal()}
       />
     </div>
   );
