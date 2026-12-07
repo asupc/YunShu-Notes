@@ -63,7 +63,8 @@ pub fn run() {
             file_assoc::read_local_drop_file,
             file_assoc::read_local_markdown_meta,
             file_assoc::write_local_markdown_file,
-            file_assoc::backup_local_markdown_conflict
+            file_assoc::backup_local_markdown_conflict,
+            file_assoc::reveal_local_file_in_explorer
         ])
         .run(tauri::generate_context!())
         .expect("启动云树笔记桌面端时发生异常");

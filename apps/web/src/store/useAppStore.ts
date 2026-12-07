@@ -43,6 +43,28 @@ import {
 } from '../lib/syncDb';
 
 const LAST_ACTIVE_PREFIX = 'yunshu_last_active_';
+const OPEN_TABS_PREFIX = 'yunshu_open_tabs_';
+
+function getScopedOpenTabs(workspaceKey: string | null): string[] {
+  if (!workspaceKey) return [];
+  try {
+    const raw = localStorage.getItem(`${OPEN_TABS_PREFIX}${workspaceKey}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 20) : [];
+  } catch {
+    return [];
+  }
+}
+
+function setScopedOpenTabs(workspaceKey: string | null, ids: string[]): void {
+  if (!workspaceKey) return;
+  try {
+    localStorage.setItem(`${OPEN_TABS_PREFIX}${workspaceKey}`, JSON.stringify(ids.slice(0, 20)));
+  } catch {
+    /* ignore */
+  }
+}
 const EXPANDED_IDS_KEY = 'yunshu_expanded_ids';
 const ACTIVE_TAB_KEY = 'yunshu_active_tab';
 
@@ -198,6 +220,7 @@ interface AppState {
   docsTree: NodeTreeItem[];
   activeTab: WorkspaceSection;
   activeNodeId: string | null;
+  openTabIds: string[];
   homeVisible: boolean;
   expandedIds: Record<string, boolean>;
   recents: RecentEntry[];
@@ -271,6 +294,9 @@ interface AppState {
   setActiveTab: (tab: WorkspaceSection) => void;
   selectNode: (id: string | null, opts?: { recordRecent?: boolean }) => void;
   openWorkspaceHome: () => void;
+  closeTab: (id: string) => void;
+  closeOtherTabs: (id: string) => void;
+  closeAllTabs: () => void;
   locateNodeInTree: (id: string) => void;
   clearLocateNode: () => void;
   toggleExpand: (id: string) => void;
@@ -325,6 +351,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   docsTree: [],
   activeTab: loadSavedTab(),
   activeNodeId: null,
+  openTabIds: [],
   homeVisible: false,
   expandedIds: loadSavedExpandedIds(),
   recents: [],
@@ -461,6 +488,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         docsTree,
         activeTab: nextTab,
         activeNodeId: nextActiveId,
+        openTabIds: (() => {
+          const saved = getScopedOpenTabs(lastWk).filter((id) => {
+            const n = byId.get(id);
+            return Boolean(n && n.nodeType !== 'folder');
+          });
+          if (nextActiveId && byId.get(nextActiveId)?.nodeType !== 'folder' && !saved.includes(nextActiveId)) {
+            saved.push(nextActiveId);
+          }
+          return saved;
+        })(),
         homeVisible: !nextActiveId,
         expandedIds: nextExpanded,
         recents,
@@ -554,6 +591,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       notesTree: [],
       docsTree: [],
       activeNodeId: null,
+      openTabIds: [],
       homeVisible: false,
       recents: [],
       durableOps: [],
@@ -640,6 +678,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         saveExpandedIds(nextExpanded);
       }
 
+      const baseTabs = state.openTabIds.length > 0 ? state.openTabIds : getScopedOpenTabs(workspaceKey);
+      const validTabs = baseTabs.filter((id) => {
+        const n = byId.get(id);
+        return Boolean(n && n.nodeType !== 'folder');
+      });
+      if (nextActiveId && byId.get(nextActiveId)?.nodeType !== 'folder' && !validTabs.includes(nextActiveId)) {
+        validTabs.push(nextActiveId);
+      }
+      setScopedOpenTabs(workspaceKey, validTabs);
+
       set({
         nodes: overlaid,
         tree,
@@ -647,6 +695,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         docsTree,
         activeTab: nextTab,
         activeNodeId: nextActiveId,
+        openTabIds: validTabs,
         expandedIds: nextExpanded,
         recents: nextRecents,
         durableOps: ops,
@@ -856,6 +905,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             // 若临时节点落地，同步迁移内存中的 activeNodeId、本地最后选中项与本机 Markdown 关联
             if (mappedFrom && mappedTo) {
               migrateLocalMarkdownLinkNodeId(wk, mappedFrom, mappedTo);
+              const curTabs = get().openTabIds;
+              if (curTabs.includes(mappedFrom)) {
+                const nextTabs = Array.from(new Set(curTabs.map((tid) => (tid === mappedFrom ? mappedTo : tid))));
+                setScopedOpenTabs(wk, nextTabs);
+                set({ openTabIds: nextTabs });
+              }
               if (get().activeNodeId === mappedFrom) {
                 setScopedLastActive(wk, mappedTo);
                 set({ activeNodeId: mappedTo });
@@ -1276,12 +1331,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
     const ops = await get().refreshDurableOps();
     const overlaid = overlayPendingOpsOnNodes(get().nodes, ops);
+    const validIdSet = new Set(overlaid.map((n) => n.id));
+    const nextTabs = get().openTabIds.filter((tid) => validIdSet.has(tid));
+    setScopedOpenTabs(wk, nextTabs);
+    const prevActiveId = get().activeNodeId;
     const nextActiveId =
-      get().activeNodeId && overlaid.some((n) => n.id === get().activeNodeId) ? get().activeNodeId : null;
-    if (!nextActiveId) setScopedLastActive(wk, null);
+      prevActiveId && validIdSet.has(prevActiveId)
+        ? prevActiveId
+        : nextTabs[nextTabs.length - 1] ?? null;
+    setScopedLastActive(wk, nextActiveId);
     set({
       nodes: overlaid,
       ...rebuildTrees(overlaid),
+      openTabIds: nextTabs,
       activeNodeId: nextActiveId,
       homeVisible: !nextActiveId ? true : get().homeVisible,
     });
@@ -1317,8 +1379,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (nextExpanded !== s.expandedIds) {
         saveExpandedIds(nextExpanded);
       }
+      let nextTabs = s.openTabIds;
+      if (id && target && target.nodeType !== 'folder') {
+        if (!s.openTabIds.includes(id)) {
+          nextTabs = [...s.openTabIds, id].slice(-20);
+          setScopedOpenTabs(wk, nextTabs);
+        }
+      }
       return {
         activeNodeId: id,
+        openTabIds: nextTabs,
         homeVisible: id === null,
         activeTab: nextTab,
         expandedIds: nextExpanded,
@@ -1344,8 +1414,52 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   openWorkspaceHome: () => {
-    // 主动返回工作区首页：仅清当前选中，不清最近记录，且拉树不自动抢回旧节点
+    // 主动返回工作区首页：仅清当前选中，不清最近记录与已打开标签，且拉树不自动抢回旧节点
     set({ activeNodeId: null, homeVisible: true, mobileDrawerOpen: false });
+  },
+
+  closeTab: (id) => {
+    const wk = get().workspaceKey;
+    const { openTabIds, activeNodeId, homeVisible } = get();
+    const idx = openTabIds.indexOf(id);
+    if (idx === -1) return;
+    const nextTabs = openTabIds.filter((tid) => tid !== id);
+    setScopedOpenTabs(wk, nextTabs);
+
+    if (activeNodeId === id && !homeVisible) {
+      const nextId = nextTabs[idx] ?? nextTabs[idx - 1] ?? null;
+      setScopedLastActive(wk, nextId);
+      set({
+        openTabIds: nextTabs,
+        activeNodeId: nextId,
+        homeVisible: nextId === null,
+      });
+    } else {
+      set({ openTabIds: nextTabs });
+    }
+  },
+
+  closeOtherTabs: (keepId) => {
+    const wk = get().workspaceKey;
+    const nextTabs = get().openTabIds.includes(keepId) ? [keepId] : [];
+    setScopedOpenTabs(wk, nextTabs);
+    setScopedLastActive(wk, nextTabs[0] ?? null);
+    set({
+      openTabIds: nextTabs,
+      activeNodeId: nextTabs[0] ?? null,
+      homeVisible: nextTabs.length === 0,
+    });
+  },
+
+  closeAllTabs: () => {
+    const wk = get().workspaceKey;
+    setScopedOpenTabs(wk, []);
+    setScopedLastActive(wk, null);
+    set({
+      openTabIds: [],
+      activeNodeId: null,
+      homeVisible: true,
+    });
   },
 
   locateNodeInTree: (id) => {

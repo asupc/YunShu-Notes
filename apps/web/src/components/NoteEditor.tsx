@@ -46,6 +46,7 @@ import {
 } from '../lib/canvasFormat';
 import { useAppStore } from '../store/useAppStore';
 import { CanvasBlockEditor } from './CanvasBlockEditor';
+import { DocumentFindBar } from './DocumentFindBar';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
 interface Props {
@@ -785,6 +786,24 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
     [showTip]
   );
 
+  // 接收桌面端原生拖拽转发到当前笔记的图片或附件文件
+  useEffect(() => {
+    const onInsertFile = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ file?: File }>).detail;
+      const file = detail?.file;
+      if (!file) return;
+      const target = getActiveEditor();
+      if (!target) return;
+      if (file.type.startsWith('image/')) {
+        void uploadAndInsertImage(file, target);
+      } else {
+        void uploadAndInsertAttachment(file, target);
+      }
+    };
+    window.addEventListener('yunshu-editor-insert-file', onInsertFile);
+    return () => window.removeEventListener('yunshu-editor-insert-file', onInsertFile);
+  }, [getActiveEditor, uploadAndInsertAttachment, uploadAndInsertImage]);
+
   const handleImagePick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     const targetEditor = getActiveEditor();
@@ -1485,6 +1504,11 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
         </div>
 
         <div className="flex items-center gap-2 text-xs shrink-0">
+          <DocumentFindBar
+            containerRef={canvasStageRef}
+            contentKey={`${node.id}:${blocks.length}:${saveState}`}
+            placeholder="搜索笔记 (Ctrl+F)"
+          />
           {uploadingImg && <span className="text-blue-600 dark:text-blue-400">文件上传中...</span>}
           {(() => {
             const nodeOps = durableOps.filter((o) => o.nodeId === node.id);

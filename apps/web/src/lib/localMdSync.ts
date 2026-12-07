@@ -59,12 +59,28 @@ function readLinkMap(workspaceKey: string): Record<string, LocalMarkdownLink> {
   }
 }
 
+export const LOCAL_MD_LINKS_CHANGED_EVENT = 'yunshu-local-md-links-changed';
+
+function notifyLocalMdLinksChanged(): void {
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new Event(LOCAL_MD_LINKS_CHANGED_EVENT));
+  }
+}
+
 function writeLinkMap(workspaceKey: string, map: Record<string, LocalMarkdownLink>): void {
   try {
     localStorage.setItem(`${STORAGE_PREFIX}${workspaceKey}`, JSON.stringify(map));
   } catch {
     /* ignore */
   }
+  notifyLocalMdLinksChanged();
+}
+
+export async function revealLocalMarkdownInExplorer(localPath: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    throw new Error('仅桌面端支持打开本机文件所在目录');
+  }
+  await tauriInvoke<void>('reveal_local_file_in_explorer', { path: localPath });
 }
 
 export function listLocalMarkdownLinks(workspaceKey: string | null): LocalMarkdownLink[] {

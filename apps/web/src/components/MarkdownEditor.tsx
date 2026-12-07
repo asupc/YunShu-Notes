@@ -8,6 +8,7 @@ import {
   Download,
   Eye,
   FileCode2,
+  FolderOpen,
   Heading2,
   History,
   CopyPlus,
@@ -37,6 +38,7 @@ import {
   pushNoteToLocalMarkdown,
   reconcileLinkedLocalMarkdown,
   removeLocalMarkdownLink,
+  revealLocalMarkdownInExplorer,
   saveLocalMarkdownLink,
   sha256Text,
   type LocalMarkdownLink,
@@ -44,6 +46,7 @@ import {
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import { useAppStore } from '../store/useAppStore';
 import { formatFileSize } from './FileAttachmentExtension';
+import { DocumentFindBar } from './DocumentFindBar';
 import { MediaLightbox } from './MediaLightbox';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
@@ -1151,6 +1154,13 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
         </div>
 
         <div className="flex items-center gap-2 text-xs shrink-0">
+          <DocumentFindBar
+            containerRef={previewBodyRef}
+            textareaRef={textareaRef}
+            textMode={viewMode === 'edit'}
+            contentKey={`${node.id}:${viewMode}:${markdown.length}`}
+            placeholder="搜索文档 (Ctrl+F)"
+          />
           {uploadingImg && <span className="text-blue-600 dark:text-blue-400">文件上传中...</span>}
           {(() => {
             const nodeOps = durableOps.filter((o) => o.nodeId === node.id);
@@ -1350,6 +1360,18 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
             <span className="truncate max-w-[240px]" title={`已双向关联本机文件：${localLink.localPath}`}>
               双向同步：{localLink.localPath.split(/[\\/]/).pop()}
             </span>
+            <button
+              type="button"
+              onClick={() => {
+                void revealLocalMarkdownInExplorer(localLink.localPath).catch((err) =>
+                  showTip(err instanceof Error ? err.message : '打开本地目录失败', 'error')
+                );
+              }}
+              className="p-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-900/60"
+              title={`在文件管理器中打开所在目录：${localLink.localPath}`}
+            >
+              <FolderOpen className="w-3 h-3" />
+            </button>
             <button
               type="button"
               disabled={syncingLocalFile}

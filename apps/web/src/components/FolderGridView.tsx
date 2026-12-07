@@ -264,6 +264,7 @@ export const FolderGridView: React.FC<{ folder: NodeMeta }> = ({ folder }) => {
       className={`flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-white dark:bg-black transition-colors ${
         dragOver ? 'ring-2 ring-inset ring-emerald-500 bg-emerald-50/30 dark:bg-emerald-950/15' : ''
       }`}
+      data-drop-folder-id={folder.id}
       onDragOver={(e) => {
         if (!Array.from(e.dataTransfer.types).includes('Files')) return;
         e.preventDefault();

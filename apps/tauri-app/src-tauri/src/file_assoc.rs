@@ -306,6 +306,65 @@ pub fn backup_local_markdown_conflict(path: String, suffix: String) -> Result<St
     Ok(backup_path.to_string_lossy().to_string())
 }
 
+
+/// 在系统文件管理器中打开已关联的本地 Markdown 所在目录并高亮选中该文件
+#[tauri::command]
+pub fn reveal_local_file_in_explorer(path: String) -> Result<(), String> {
+    let file_path = PathBuf::from(&path);
+    ensure_markdown_path(&file_path)?;
+
+    let parent_dir = file_path
+        .parent()
+        .ok_or_else(|| "无法解析该文件的所在目录".to_string())?;
+    if !file_path.is_file() && !parent_dir.exists() {
+        return Err(format!("本地目录不存在：{}", parent_dir.display()));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        if file_path.is_file() {
+            Command::new("explorer")
+                .arg(format!("/select,{}", file_path.to_string_lossy()))
+                .spawn()
+                .map_err(|e| format!("打开资源管理器失败：{e}"))?;
+        } else {
+            Command::new("explorer")
+                .arg(parent_dir)
+                .spawn()
+                .map_err(|e| format!("打开目录失败：{e}"))?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        if file_path.is_file() {
+            Command::new("open")
+                .args(["-R", &file_path.to_string_lossy()])
+                .spawn()
+                .map_err(|e| format!("打开 Finder 失败：{e}"))?;
+        } else {
+            Command::new("open")
+                .arg(parent_dir)
+                .spawn()
+                .map_err(|e| format!("打开目录失败：{e}"))?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        use std::process::Command;
+        Command::new("xdg-open")
+            .arg(parent_dir)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败：{e}"))?;
+        return Ok(());
+    }
+}
+
 /// 在 Windows 当前用户注册表（HKCU，无需管理员权限）中注册为 md/word/excel/pdf 打开方式与默认应用候选项
 #[cfg(target_os = "windows")]
 pub fn register_windows_file_associations_silent() {

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Home, Menu, PanelLeft, RefreshCw } from 'lucide-react';
+import { FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, RefreshCw, X } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { MarkdownEditor } from './components/MarkdownEditor';
 import { NoteEditor } from './components/NoteEditor';
@@ -13,7 +13,7 @@ import { WorkspaceHome } from './components/WorkspaceHome';
 import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
-import { consumePendingLocalOpenFiles } from './lib/localFileOpen';
+import { consumePendingLocalOpenFiles, handleNativeFileDrop, type NativeFileDropDetail } from './lib/localFileOpen';
 import { useAppStore } from './store/useAppStore';
 
 function formatSyncTime(iso: string | null): string {
@@ -78,6 +78,7 @@ export const App: React.FC = () => {
   const authChecked = useAppStore((s) => s.authChecked);
   const nodes = useAppStore((s) => s.nodes);
   const activeNodeId = useAppStore((s) => s.activeNodeId);
+  const openTabIds = useAppStore((s) => s.openTabIds);
   const theme = useAppStore((s) => s.theme);
   const sidebarOpen = useAppStore((s) => s.sidebarOpen);
   const mobileDrawerOpen = useAppStore((s) => s.mobileDrawerOpen);
@@ -97,6 +98,10 @@ export const App: React.FC = () => {
   const tryReconnect = useAppStore((s) => s.tryReconnect);
   const flushCurrentEditor = useAppStore((s) => s.flushCurrentEditor);
   const openWorkspaceHome = useAppStore((s) => s.openWorkspaceHome);
+  const selectNode = useAppStore((s) => s.selectNode);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const closeOtherTabs = useAppStore((s) => s.closeOtherTabs);
+  const closeAllTabs = useAppStore((s) => s.closeAllTabs);
   const setSyncDrawerOpen = useAppStore((s) => s.setSyncDrawerOpen);
   const setSidebarOpen = useAppStore((s) => s.setSidebarOpen);
   const setMobileDrawerOpen = useAppStore((s) => s.setMobileDrawerOpen);
@@ -124,10 +129,16 @@ export const App: React.FC = () => {
     void initAuth();
   }, [initAuth]);
 
-  // 桌面端通过系统「打开方式」或双击 md / word / excel / pdf 启动时自动接管并打开
+  // 桌面端通过系统「打开方式」或原生拖拽 md / word / excel / pdf 时自动接管并建立本地双向关联
   useEffect(() => {
     if (!user) return;
     void consumePendingLocalOpenFiles();
+    const onNativeDrop = (ev: Event) => {
+      const detail = (ev as CustomEvent<NativeFileDropDetail>).detail;
+      if (detail) void handleNativeFileDrop(detail);
+    };
+    window.addEventListener('yunshu-native-file-drop', onNativeDrop);
+    return () => window.removeEventListener('yunshu-native-file-drop', onNativeDrop);
   }, [user]);
 
   const hasActionablePending = durableOps.some((o) => o.status === 'pending' || o.status === 'sending');
@@ -418,7 +429,112 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        <main className={`flex-1 min-w-0 flex overflow-hidden ${isResizingSidebar ? 'pointer-events-none select-none' : ''}`}>
+        <main className={`flex-1 min-w-0 flex flex-col overflow-hidden ${isResizingSidebar ? 'pointer-events-none select-none' : ''}`}>
+          {/* 多文档标签栏（已打开文档一键切换、中键关闭、关闭其他/全部） */}
+          {(() => {
+            const tabNodes = openTabIds
+              .map((tid) => nodes.find((n) => n.id === tid))
+              .filter((n): n is NonNullable<typeof n> => Boolean(n && n.nodeType !== 'folder'));
+            if (tabNodes.length === 0) return null;
+            return (
+              <div className="h-9 shrink-0 flex items-center border-b border-slate-200 dark:border-neutral-800 bg-slate-100/70 dark:bg-neutral-950 px-1.5 gap-1 overflow-x-auto no-scrollbar">
+                <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">
+                  {tabNodes.map((tn) => {
+                    const isCurrent = !homeVisible && activeNodeId === tn.id;
+                    const Icon =
+                      tn.nodeType === 'markdown'
+                        ? FileCode
+                        : tn.nodeType === 'xlsx'
+                        ? FileSpreadsheet
+                        : FileText;
+                    const iconCls =
+                      tn.nodeType === 'markdown'
+                        ? 'text-violet-500'
+                        : tn.nodeType === 'xlsx'
+                        ? 'text-emerald-600'
+                        : tn.nodeType === 'pdf'
+                        ? 'text-red-500'
+                        : tn.nodeType === 'docx'
+                        ? 'text-blue-600'
+                        : 'text-sky-500';
+                    return (
+                      <div
+                        key={tn.id}
+                        role="tab"
+                        aria-selected={isCurrent}
+                        onAuxClick={(e) => {
+                          if (e.button === 1) {
+                            e.preventDefault();
+                            void flushCurrentEditor().then((ok) => {
+                              if (ok) closeTab(tn.id);
+                            });
+                          }
+                        }}
+                        onClick={() => {
+                          if (isCurrent) return;
+                          void flushCurrentEditor().then((ok) => {
+                            if (ok) selectNode(tn.id, { recordRecent: true });
+                          });
+                        }}
+                        title={`${tn.title}（中键关闭标签）`}
+                        className={`group/tab inline-flex items-center gap-1.5 h-7 pl-2.5 pr-1.5 rounded-md text-xs cursor-pointer max-w-[190px] shrink-0 select-none transition-colors border ${
+                          isCurrent
+                            ? 'bg-white dark:bg-black text-slate-900 dark:text-slate-100 font-medium border-slate-200 dark:border-neutral-800 shadow-xs'
+                            : 'bg-transparent border-transparent text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-neutral-900 hover:text-slate-900 dark:hover:text-slate-200'
+                        }`}
+                      >
+                        <Icon className={`w-3.5 h-3.5 shrink-0 ${iconCls}`} />
+                        <span className="truncate">{tn.title}</span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void flushCurrentEditor().then((ok) => {
+                              if (ok) closeTab(tn.id);
+                            });
+                          }}
+                          title="关闭标签"
+                          className={`p-0.5 rounded hover:bg-slate-200 dark:hover:bg-neutral-800 shrink-0 ${
+                            isCurrent ? 'opacity-75 hover:opacity-100' : 'opacity-0 group-hover/tab:opacity-80 hover:!opacity-100'
+                          }`}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                {tabNodes.length > 1 && (
+                  <div className="flex items-center gap-1 pl-1.5 border-l border-slate-200 dark:border-neutral-800 shrink-0 text-[11px]">
+                    {activeNodeId && !homeVisible && (
+                      <button
+                        type="button"
+                        onClick={() => closeOtherTabs(activeNodeId)}
+                        className="px-1.5 py-0.5 rounded text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-900 whitespace-nowrap"
+                        title="仅保留当前标签，关闭其余标签"
+                      >
+                        关闭其他
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void flushCurrentEditor().then((ok) => {
+                          if (ok) closeAllTabs();
+                        });
+                      }}
+                      className="px-1.5 py-0.5 rounded text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-slate-200/70 dark:hover:bg-neutral-900 whitespace-nowrap"
+                      title="关闭全部已打开标签"
+                    >
+                      全关
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          <div className="flex-1 min-h-0 flex overflow-hidden">
           <EditorErrorBoundary resetKey={activeNode?.id ?? ''}>
             {!activeNode || homeVisible ? (
               <WorkspaceHome />
@@ -432,6 +548,7 @@ export const App: React.FC = () => {
               <NoteEditor node={activeNode} />
             )}
           </EditorErrorBoundary>
+          </div>
         </main>
       </div>
 

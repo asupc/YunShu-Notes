@@ -11,7 +11,9 @@ import {
   FileText,
   Folder,
   FolderInput,
+  FolderOpen,
   FolderPlus,
+  Link2,
   Inbox,
   LogOut,
   Moon,
@@ -24,6 +26,7 @@ import {
 } from 'lucide-react';
 import type { NodeMeta, NodeTreeItem, NodeType, WorkspaceSection } from '@yunshu/shared';
 import { api, sha256File } from '../lib/api';
+import { LOCAL_MD_LINKS_CHANGED_EVENT, listLocalMarkdownLinks, revealLocalMarkdownInExplorer, type LocalMarkdownLink } from '../lib/localMdSync';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
 import { ConfirmDialog, MoveNodeDialog, RenameDialog, type MoveFolderOption } from './AppDialog';
@@ -101,7 +104,33 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const deleteNodeDurable = useAppStore((s) => s.deleteNodeDurable);
   const setInboxOpen = useAppStore((s) => s.setInboxOpen);
   const inboxPendingCount = useAppStore((s) => s.inboxPendingCount);
+  const workspaceKey = useAppStore((s) => s.workspaceKey);
+  const localMdConflicts = useAppStore((s) => s.localMdConflicts);
   const locateNodeId = useAppStore((s) => s.locateNodeId);
+  const [localLinkVersion, setLocalLinkVersion] = useState(0);
+
+  useEffect(() => {
+    const onLinksChanged = () => setLocalLinkVersion((v) => v + 1);
+    window.addEventListener(LOCAL_MD_LINKS_CHANGED_EVENT, onLinksChanged);
+    return () => window.removeEventListener(LOCAL_MD_LINKS_CHANGED_EVENT, onLinksChanged);
+  }, []);
+
+  const localLinkMap = useMemo(() => {
+    void localLinkVersion;
+    const map = new Map<string, LocalMarkdownLink>();
+    for (const link of listLocalMarkdownLinks(workspaceKey)) {
+      map.set(link.nodeId, link);
+    }
+    return map;
+  }, [workspaceKey, localLinkVersion]);
+
+  const handleRevealLocalDir = async (localPath: string) => {
+    try {
+      await revealLocalMarkdownInExplorer(localPath);
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '打开本地目录失败', 'error');
+    }
+  };
   const clearLocateNode = useAppStore((s) => s.clearLocateNode);
 
   // 内部节点拖拽（基于 Pointer Events，兼容 Windows WebView2 / 浏览器 / 安卓触控）
@@ -638,6 +667,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
       <div key={item.id}>
         <div
           data-drop-node-id={item.id}
+          data-drop-folder-id={item.nodeType === 'folder' ? item.id : (item.parentId ?? '')}
           onPointerDown={(e) => startNodePointerDrag(e, item)}
           onDragOver={(e) => {
             if (!isExternalFileDrag(e)) return;
@@ -703,6 +733,46 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
 
           <NodeIcon type={item.nodeType} />
           <span className="truncate flex-1 min-w-0">{item.title}</span>
+          {(() => {
+            const localLink = item.nodeType === 'markdown' ? localLinkMap.get(item.id) : undefined;
+            if (!localLink) return null;
+            const hasLocalConflict = Boolean(localMdConflicts[item.id]);
+            return (
+              <span className="inline-flex items-center gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleRevealLocalDir(localLink.localPath);
+                  }}
+                  title={
+                    hasLocalConflict
+                      ? `本地同步冲突（点击打开所在目录）：${localLink.localPath}`
+                      : `已关联本地文件（点击打开所在目录）：${localLink.localPath}`
+                  }
+                  className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition-colors ${
+                    hasLocalConflict
+                      ? 'bg-amber-100 dark:bg-amber-950/80 text-amber-700 dark:text-amber-300 hover:bg-amber-200 dark:hover:bg-amber-900/80'
+                      : 'bg-blue-50 dark:bg-blue-950/70 text-blue-600 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/70'
+                  }`}
+                >
+                  <Link2 className="w-2.5 h-2.5" />
+                  <span>{hasLocalConflict ? '冲突' : '本地'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleRevealLocalDir(localLink.localPath);
+                  }}
+                  title={`在资源管理器中打开目录：${localLink.localPath}`}
+                  className="p-0.5 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-slate-200/70 dark:hover:bg-neutral-800 opacity-0 group-hover:opacity-100 transition-opacity"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                </button>
+              </span>
+            );
+          })()}
           {item.isPinned && <Pin className="w-3 h-3 text-amber-500 shrink-0" />}
 
 
@@ -911,6 +981,20 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         >
           {contextMenu.node ? (
             <>
+              {contextMenu.node.nodeType === 'markdown' && localLinkMap.get(contextMenu.node.id) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const link = localLinkMap.get(contextMenu.node!.id);
+                    setContextMenu(null);
+                    if (link) void handleRevealLocalDir(link.localPath);
+                  }}
+                  className="w-full px-3 py-1.5 text-left hover:bg-blue-50 dark:hover:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center gap-2 font-medium border-b border-slate-100 dark:border-neutral-800"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  打开本地文件目录
+                </button>
+              )}
               {activeTab === 'notes' ? (
                 <button
                   type="button"
