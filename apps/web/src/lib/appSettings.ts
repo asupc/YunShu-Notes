@@ -14,9 +14,9 @@ export const FILE_TYPE_GROUPS: FileTypeGroupDef[] = [
   {
     id: 'markdown',
     label: 'Markdown 文档',
-    description: '支持本地与云端双向实时同步、三方冲突解决与图表渲染',
+    description: '默认仅本地打开（支持预览/分屏/源码与本地保存），可按需开启云端双向同步',
     extensions: ['md', 'markdown'],
-    defaultUploadToCloud: true,
+    defaultUploadToCloud: false,
     defaultRegisterAssoc: true,
     supportsTwoWayTextSync: true,
   },
@@ -151,6 +151,8 @@ export interface YunShuAppSettings {
   extAssocOverrides: Record<string, boolean>;
   /** 用户自定义允许打开与编辑的文本/代码格式（不含点、小写，如 gitignore / csproj / dockerfile） */
   customExtensions: string[];
+  /** 内部迁移标记：是否已将 Markdown 默认策略迁移为本地模式 */
+  mdLocalDefaultMigrated?: boolean;
 }
 
 export const BLOCKED_CUSTOM_EXTENSIONS = new Set([
@@ -222,6 +224,7 @@ export function buildDefaultSettings(): YunShuAppSettings {
     extUploadOverrides: {},
     extAssocOverrides: {},
     customExtensions: [],
+    mdLocalDefaultMigrated: true,
   };
 }
 
@@ -242,6 +245,13 @@ export function loadAppSettings(): YunShuAppSettings {
           };
         }
       }
+    }
+    // 一次性迁移：将旧版默认上传云端的 Markdown 策略切换为本地模式（不覆盖用户后续手动覆写）
+    if (!parsed.mdLocalDefaultMigrated) {
+      mergedRules.markdown = {
+        ...mergedRules.markdown,
+        uploadToCloud: false,
+      };
     }
     const extUploadOverrides: Record<string, boolean> = {};
     if (parsed.extUploadOverrides && typeof parsed.extUploadOverrides === 'object') {
@@ -307,6 +317,7 @@ export function loadAppSettings(): YunShuAppSettings {
       extUploadOverrides,
       extAssocOverrides,
       customExtensions,
+      mdLocalDefaultMigrated: true,
     };
   } catch {
     return defaults;
