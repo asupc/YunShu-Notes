@@ -35,6 +35,7 @@ import { openLocalFileEntryFromDisk } from '../lib/localFileOpen';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
 import { ConfirmDialog, MoveNodeDialog, RenameDialog, type MoveFolderOption } from './AppDialog';
+import { LocalFolderExplorer } from './LocalFolderExplorer';
 import { TAGS_CHANGED_EVENT } from './KnowledgeFooterBar';
 
 function NodeIcon({ type }: { type: NodeType }) {
@@ -1018,6 +1019,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         >
           {localTabActive ? (
             <div className="px-2 space-y-1">
+              <LocalFolderExplorer />
               <div className="px-1.5 py-1 flex items-center justify-between text-[11px] text-slate-400">
                 <span>本地电脑打开记录（不上传云端）</span>
                 {localOpenedFiles.length > 0 && (

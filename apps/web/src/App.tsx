@@ -17,7 +17,7 @@ import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
 import { APP_SETTINGS_CHANGED_EVENT, loadAppSettings, syncCustomFormatsToDesktop } from './lib/appSettings';
-import { consumePendingLocalOpenFiles, handleNativeFileDrop, openLocalFileEntryFromDisk, type NativeFileDropDetail } from './lib/localFileOpen';
+import { consumePendingLocalOpenFiles, handleNativeFileDrop, openLocalWorkspaceFileFromDisk, type NativeFileDropDetail } from './lib/localFileOpen';
 import {
   findLocalMarkdownLinkByPath,
   listLocalMarkdownLinks,
@@ -320,7 +320,7 @@ export const App: React.FC = () => {
     if (localSessionMap[activeNodeId]) return;
     const localPath = activeNodeId.slice('local:'.length);
     if (localPath) {
-      void openLocalFileEntryFromDisk(localPath);
+      void openLocalWorkspaceFileFromDisk(localPath, { registerInRecent: false });
     }
   }, [activeNodeId, homeVisible, localSessionMap]);
 

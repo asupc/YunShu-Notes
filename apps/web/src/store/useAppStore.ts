@@ -61,6 +61,22 @@ function sortLocalOpenedFilesByTime(list: LocalOpenedFileEntry[]): LocalOpenedFi
   return [...list].sort((a, b) => (a.openedAt || '').localeCompare(b.openedAt || ''));
 }
 
+function isLocalPathInOpenedFolders(tabId: string): boolean {
+  if (!tabId.startsWith('local:')) return false;
+  const pathLower = tabId.slice('local:'.length).toLowerCase();
+  try {
+    const raw = localStorage.getItem('yunshu_local_folders_v1');
+    if (!raw) return false;
+    const folders = JSON.parse(raw);
+    if (!Array.isArray(folders)) return false;
+    return folders.some(
+      (f) => typeof f === 'string' && f.trim().length > 0 && pathLower.startsWith(f.trim().toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
+
 function loadLocalOpenedFiles(): LocalOpenedFileEntry[] {
   try {
     const raw = localStorage.getItem(LOCAL_OPENED_FILES_KEY);
@@ -559,7 +575,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         openTabIds: (() => {
           const localIdSet = new Set(loadLocalOpenedFiles().map((f) => f.id));
           const saved = getScopedOpenTabs(lastWk).filter((id) => {
-            if (id.startsWith('local:')) return localIdSet.has(id);
+            if (id.startsWith('local:')) return localIdSet.has(id) || isLocalPathInOpenedFolders(id);
             const n = byId.get(id);
             return Boolean(n && n.nodeType !== 'folder');
           });
@@ -751,7 +767,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const localIdSet = new Set(state.localOpenedFiles.map((f) => f.id));
       const baseTabs = state.openTabIds.length > 0 ? state.openTabIds : getScopedOpenTabs(workspaceKey);
       const validTabs = baseTabs.filter((id) => {
-        if (id.startsWith('local:')) return localIdSet.has(id);
+        if (id.startsWith('local:')) return localIdSet.has(id) || isLocalPathInOpenedFolders(id);
         const n = byId.get(id);
         return Boolean(n && n.nodeType !== 'folder');
       });
@@ -1405,12 +1421,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     const overlaid = overlayPendingOpsOnNodes(get().nodes, ops);
     const validIdSet = new Set(overlaid.map((n) => n.id));
     const localIdSet = new Set(get().localOpenedFiles.map((f) => f.id));
-    const nextTabs = get().openTabIds.filter((tid) => (tid.startsWith('local:') ? localIdSet.has(tid) : validIdSet.has(tid)));
+    const nextTabs = get().openTabIds.filter((tid) =>
+      tid.startsWith('local:') ? localIdSet.has(tid) || isLocalPathInOpenedFolders(tid) : validIdSet.has(tid)
+    );
     setScopedOpenTabs(wk, nextTabs);
     const prevActiveId = get().activeNodeId;
     const prevStillValid = prevActiveId
       ? prevActiveId.startsWith('local:')
-        ? localIdSet.has(prevActiveId)
+        ? localIdSet.has(prevActiveId) || isLocalPathInOpenedFolders(prevActiveId)
         : validIdSet.has(prevActiveId)
       : false;
     const nextActiveId = prevStillValid ? prevActiveId : nextTabs[nextTabs.length - 1] ?? null;
