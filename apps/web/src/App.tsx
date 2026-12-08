@@ -16,7 +16,7 @@ import { WorkspaceHome } from './components/WorkspaceHome';
 import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
-import { APP_SETTINGS_CHANGED_EVENT, loadAppSettings } from './lib/appSettings';
+import { APP_SETTINGS_CHANGED_EVENT, loadAppSettings, syncCustomFormatsToDesktop } from './lib/appSettings';
 import { consumePendingLocalOpenFiles, handleNativeFileDrop, openLocalFileEntryFromDisk, type NativeFileDropDetail } from './lib/localFileOpen';
 import {
   findLocalMarkdownLinkByPath,
@@ -233,6 +233,7 @@ export const App: React.FC = () => {
       })();
     };
 
+    void syncCustomFormatsToDesktop();
     void syncWatchedLocalMarkdownFiles(workspaceKey, true);
     window.addEventListener('yunshu-native-file-drop', onNativeDrop);
     const onOpenSettings = () => setSettingsOpen(true);

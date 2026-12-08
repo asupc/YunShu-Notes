@@ -3,7 +3,7 @@ use sha2::{Digest, Sha256};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
@@ -62,28 +62,148 @@ const SUPPORTED_EXTS: &[&str] = &[
     "py", "rs", "go", "rb", "php", "sql", "sh", "bash", "ps1",
     "docx", "doc", "xlsx", "xls", "pdf",
 ];
+const BLOCKED_EXEC_EXTS: &[&str] = &[
+    "exe", "dll", "msi", "bat", "cmd", "com", "scr", "vbs", "vbe", "jse",
+    "wsf", "wsh", "lnk", "reg", "sys", "pif", "cpl", "msp",
+];
 const MAX_LOCAL_OPEN_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
 const MAX_LOCAL_MD_BYTES: u64 = 20 * 1024 * 1024; // 20 MB
 
+static CUSTOM_FORMATS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+
+fn custom_formats_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return Some(PathBuf::from(appdata).join("YunShuNotes").join("custom_file_formats.json"));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("YunShuNotes").join("custom_file_formats.json"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return Some(PathBuf::from(home).join(".config").join("YunShuNotes").join("custom_file_formats.json"));
+    }
+    None
+}
+
+pub fn normalize_custom_format(raw: &str) -> Option<String> {
+    let clean = raw
+        .trim()
+        .trim_start_matches('*')
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 32 {
+        return None;
+    }
+    if !clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+')) {
+        return None;
+    }
+    if BLOCKED_EXEC_EXTS.contains(&clean.as_str()) {
+        return None;
+    }
+    Some(clean)
+}
+
+fn load_persisted_custom_formats() -> Vec<String> {
+    let Some(cfg_path) = custom_formats_config_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in parsed {
+        if let Some(clean) = normalize_custom_format(&item) {
+            if !out.contains(&clean) {
+                out.push(clean);
+            }
+        }
+    }
+    out
+}
+
+fn custom_formats_store() -> &'static RwLock<Vec<String>> {
+    CUSTOM_FORMATS.get_or_init(|| RwLock::new(load_persisted_custom_formats()))
+}
+
+fn is_custom_format(key: &str) -> bool {
+    let guard = match custom_formats_store().read() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.iter().any(|item| item == key)
+}
+
+/// 提取文件格式标识：常规文件取后缀（如 a.csproj -> csproj），点开头文件取去点名称（如 .gitignore -> gitignore），无后缀文件取文件名（如 Dockerfile -> dockerfile）
+pub fn extract_file_format_key(path: &Path) -> Option<String> {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if !lower.is_empty() {
+            return Some(lower);
+        }
+    }
+    let name = path.file_name()?.to_str()?;
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(stripped) = trimmed.strip_prefix('.') {
+        if !stripped.is_empty() {
+            return Some(stripped.to_ascii_lowercase());
+        }
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 pub fn is_supported_extension(path: &Path) -> Option<String> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if SUPPORTED_EXTS.contains(&ext.as_str()) {
-        Some(ext)
+    let key = extract_file_format_key(path)?;
+    if SUPPORTED_EXTS.contains(&key.as_str()) || is_custom_format(&key) {
+        Some(key)
     } else {
         None
     }
 }
 
 fn ensure_markdown_path(path: &Path) -> Result<(), String> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !TEXT_SYNC_EXTS.contains(&ext.as_str()) {
-        return Err(format!("安全限制：本地双向同步暂不支持 .{ext} 文件"));
+    let key = extract_file_format_key(path).unwrap_or_default();
+    if !TEXT_SYNC_EXTS.contains(&key.as_str()) && !is_custom_format(&key) {
+        return Err(format!("安全限制：本地双向同步暂不支持 .{key} 文件，可在「设置 → 默认打开方式」中自定义添加"));
     }
     Ok(())
+}
+
+/// 同步前端自定义文件格式列表（如 .gitignore / .csproj / Dockerfile）至桌面端内存与本地配置文件
+#[tauri::command]
+pub fn set_custom_file_formats(formats: Vec<String>) -> Result<usize, String> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for item in formats {
+        if let Some(norm) = normalize_custom_format(&item) {
+            if !cleaned.contains(&norm) {
+                cleaned.push(norm);
+            }
+        }
+    }
+    let count = cleaned.len();
+    {
+        let mut guard = match custom_formats_store().write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = cleaned.clone();
+    }
+    if let Some(cfg_path) = custom_formats_config_path() {
+        if let Some(parent) = cfg_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&cleaned) {
+            let _ = std::fs::write(cfg_path, json);
+        }
+    }
+    Ok(count)
 }
 
 fn normalize_newlines(raw: &str) -> String {
@@ -151,7 +271,7 @@ pub fn read_local_open_file(path: String) -> Result<LocalOpenFilePayload, String
         return Err(format!("本地文件不存在：{path}"));
     }
     let ext = is_supported_extension(&file_path)
-        .ok_or_else(|| "不支持的文件格式，仅支持 Markdown、Word、Excel、PDF".to_string())?;
+        .ok_or_else(|| "暂不支持该文件格式，可在「设置 → 默认打开方式」中自定义添加".to_string())?;
     let meta = std::fs::metadata(&file_path).map_err(|e| format!("读取文件信息失败：{e}"))?;
     if meta.len() > MAX_LOCAL_OPEN_FILE_BYTES {
         return Err("文件超过 100 MB 限制，请直接从网页端或文档区上传".to_string());
@@ -207,11 +327,7 @@ pub fn read_local_drop_file(
         return Err("单个文件超过 100 MB 限制".to_string());
     }
     let bytes = std::fs::read(&file_path).map_err(|e| format!("读取本地文件失败：{e}"))?;
-    let ext = file_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|v| v.to_ascii_lowercase())
-        .unwrap_or_default();
+    let ext = extract_file_format_key(&file_path).unwrap_or_default();
     let mime_type = match ext.as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -893,8 +1009,14 @@ pub fn scan_local_drop_folder(
 pub fn apply_windows_file_associations(extensions: Vec<String>) -> Result<usize, String> {
     let clean_exts: Vec<String> = extensions
         .into_iter()
-        .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-        .filter(|e| !e.is_empty() && SUPPORTED_EXTS.contains(&e.as_str()))
+        .filter_map(|e| {
+            let lower = e.trim().trim_start_matches('*').trim_start_matches('.').to_ascii_lowercase();
+            if SUPPORTED_EXTS.contains(&lower.as_str()) {
+                Some(lower)
+            } else {
+                normalize_custom_format(&lower)
+            }
+        })
         .collect();
 
     #[cfg(target_os = "windows")]

@@ -18,9 +18,11 @@ import {
 import { api, getApiBase, isTauriRuntime, tauriInvoke } from '../lib/api';
 import {
   ALL_SUPPORTED_EXTENSIONS,
+  getAllSupportedExtensions,
   getRegisteredAssociationExtensions,
   isTextSyncExtension,
   loadAppSettings,
+  normalizeCustomFormatInput,
   saveAppSettings,
   shouldRegisterExtAssoc,
   shouldUploadExtToCloud,
@@ -64,6 +66,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const [tab, setTab] = useState<SettingsTab>('file_assoc');
   const [settings, setSettings] = useState<YunShuAppSettings>(() => loadAppSettings());
   const [extKeyword, setExtKeyword] = useState('');
+  const [customFormatInput, setCustomFormatInput] = useState('');
   const [applyingAssoc, setApplyingAssoc] = useState(false);
   const [retentionDays, setRetentionDays] = useState<number>(30);
   const [savingRetention, setSavingRetention] = useState(false);
@@ -177,22 +180,61 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
           <div className={`flex-1 min-w-0 p-4 sm:p-6 ${tab === 'sync_trash' || tab === 'file_assoc' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-5'}`}>
             {tab === 'file_assoc' && (() => {
+              const allExts = getAllSupportedExtensions(settings);
+              const customSet = new Set(settings.customExtensions);
               const q = extKeyword.trim().toLowerCase().replace(/^\./, '');
-              const visibleExts = q
-                ? ALL_SUPPORTED_EXTENSIONS.filter((ext) => ext.includes(q))
-                : ALL_SUPPORTED_EXTENSIONS;
-              const regCount = ALL_SUPPORTED_EXTENSIONS.filter((ext) => shouldRegisterExtAssoc(ext, settings)).length;
-              const uploadCount = ALL_SUPPORTED_EXTENSIONS.filter((ext) => shouldUploadExtToCloud(ext, settings)).length;
+              const visibleExts = q ? allExts.filter((ext) => ext.includes(q)) : allExts;
+              const regCount = allExts.filter((ext) => shouldRegisterExtAssoc(ext, settings)).length;
+              const uploadCount = allExts.filter((ext) => shouldUploadExtToCloud(ext, settings)).length;
+
+              const handleAddCustomFormats = () => {
+                const rawItems = customFormatInput
+                  .split(/[,;\s]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean);
+                if (rawItems.length === 0) return;
+                const added: string[] = [];
+                for (const raw of rawItems) {
+                  const res = normalizeCustomFormatInput(raw);
+                  if (!res.ok) {
+                    showTip(res.error, 'error');
+                    continue;
+                  }
+                  if (ALL_SUPPORTED_EXTENSIONS.includes(res.ext) || settings.customExtensions.includes(res.ext) || added.includes(res.ext)) {
+                    showTip(`格式 .${res.ext} 已在列表中`);
+                    continue;
+                  }
+                  added.push(res.ext);
+                }
+                if (added.length > 0) {
+                  updateSettings((prev) => {
+                    const nextAssoc = { ...prev.extAssocOverrides };
+                    const nextUpload = { ...prev.extUploadOverrides };
+                    for (const ext of added) {
+                      nextAssoc[ext] = true;
+                      nextUpload[ext] = false;
+                    }
+                    return {
+                      ...prev,
+                      customExtensions: [...added, ...prev.customExtensions],
+                      extAssocOverrides: nextAssoc,
+                      extUploadOverrides: nextUpload,
+                    };
+                  });
+                  setCustomFormatInput('');
+                  showTip(`已添加自定义格式：${added.map((e) => `.${e}`).join('、')}（默认仅本地打开，可随时切换同步或应用到 Windows 打开方式）`);
+                }
+              };
 
               return (
                 <div className="flex-1 min-h-0 flex flex-col gap-3">
                   <div className="flex items-start justify-between gap-3 flex-wrap shrink-0">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">
-                        默认打开方式与云端同步策略（共 {ALL_SUPPORTED_EXTENSIONS.length} 种后缀）
+                        默认打开方式与云端同步策略（共 {allExts.length} 种，含 {settings.customExtensions.length} 种自定义）
                       </h3>
                       <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
-                        逐项独立配置每种文件后缀的「系统打开方式」与「打开后是否自动上传云端」；未开启上传的类型将在左侧「本地」打开。
+                        逐项独立配置每种文件格式的「系统打开方式」与「是否自动上传云端」，支持自定义添加如 .gitignore、.csproj、Dockerfile 等纯文本格式。
                       </p>
                     </div>
                     <button
@@ -206,12 +248,37 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                     </button>
                   </div>
 
+                  {/* 自定义文件格式添加栏 */}
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      type="text"
+                      value={customFormatInput}
+                      onChange={(e) => setCustomFormatInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddCustomFormats();
+                        }
+                      }}
+                      placeholder="添加自定义格式，如 .gitignore、.editorconfig、.csproj、Dockerfile（支持逗号/空格批量添加）"
+                      className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-black text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={!customFormatInput.trim()}
+                      onClick={handleAddCustomFormats}
+                      className="px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-900 hover:opacity-90 disabled:opacity-40 shrink-0"
+                    >
+                      添加格式
+                    </button>
+                  </div>
+
                   <div className="flex items-center justify-between gap-2 flex-wrap shrink-0 text-xs">
                     <input
                       type="text"
                       value={extKeyword}
                       onChange={(e) => setExtKeyword(e.target.value)}
-                      placeholder="筛选后缀，如 txt / java / cs / html / pdf..."
+                      placeholder="筛选后缀，如 gitignore / txt / java / cs / pdf..."
                       className="w-56 sm:w-64 px-2.5 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-900 text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
                     />
                     <div className="flex items-center gap-1.5 text-[11px] flex-wrap">
@@ -221,26 +288,26 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                       <button
                         type="button"
                         onClick={() => {
-                          const allOn = regCount === ALL_SUPPORTED_EXTENSIONS.length;
+                          const allOn = regCount === allExts.length;
                           const nextOverrides: Record<string, boolean> = {};
-                          for (const ext of ALL_SUPPORTED_EXTENSIONS) nextOverrides[ext] = !allOn;
+                          for (const ext of allExts) nextOverrides[ext] = !allOn;
                           updateSettings((prev) => ({ ...prev, extAssocOverrides: nextOverrides }));
                         }}
                         className="px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-600 dark:text-slate-300"
                       >
-                        {regCount === ALL_SUPPORTED_EXTENSIONS.length ? '取消全选打开方式' : '全选打开方式'}
+                        {regCount === allExts.length ? '取消全选打开方式' : '全选打开方式'}
                       </button>
                       <button
                         type="button"
                         onClick={() => {
-                          const allUp = uploadCount === ALL_SUPPORTED_EXTENSIONS.length;
+                          const allUp = uploadCount === allExts.length;
                           const nextOverrides: Record<string, boolean> = {};
-                          for (const ext of ALL_SUPPORTED_EXTENSIONS) nextOverrides[ext] = !allUp;
+                          for (const ext of allExts) nextOverrides[ext] = !allUp;
                           updateSettings((prev) => ({ ...prev, extUploadOverrides: nextOverrides }));
                         }}
                         className="px-2 py-1 rounded border border-slate-200 dark:border-neutral-800 hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-600 dark:text-slate-300"
                       >
-                        {uploadCount === ALL_SUPPORTED_EXTENSIONS.length ? '全部设为仅本地' : '全部设为上传云端'}
+                        {uploadCount === allExts.length ? '全部设为仅本地' : '全部设为上传云端'}
                       </button>
                     </div>
                   </div>
@@ -248,6 +315,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                   <div className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50/40 dark:bg-black/40 p-2">
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
                       {visibleExts.map((ext) => {
+                        const isCustom = customSet.has(ext);
                         const reg = shouldRegisterExtAssoc(ext, settings);
                         const upload = shouldUploadExtToCloud(ext, settings);
                         const twoWay = isTextSyncExtension(ext);
@@ -256,8 +324,15 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                             key={ext}
                             className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border border-slate-200/80 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-xs"
                           >
-                            <span className="font-mono font-semibold text-slate-800 dark:text-slate-100">.{ext}</span>
-                            <div className="flex items-center gap-3 text-[11px] shrink-0">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="font-mono font-semibold text-slate-800 dark:text-slate-100 truncate">.{ext}</span>
+                              {isCustom && (
+                                <span className="text-[10px] px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-300 shrink-0">
+                                  自定义
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-2.5 text-[11px] shrink-0">
                               <label className="inline-flex items-center gap-1 cursor-pointer select-none text-slate-600 dark:text-slate-300">
                                 <input
                                   type="checkbox"
@@ -297,6 +372,30 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                                 {upload ? <Cloud className="w-3 h-3" /> : <HardDrive className="w-3 h-3" />}
                                 <span>{upload ? (twoWay ? '上传同步' : '上传云端') : '仅本地'}</span>
                               </button>
+                              {isCustom && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    updateSettings((prev) => {
+                                      const nextAssoc = { ...prev.extAssocOverrides };
+                                      const nextUpload = { ...prev.extUploadOverrides };
+                                      delete nextAssoc[ext];
+                                      delete nextUpload[ext];
+                                      return {
+                                        ...prev,
+                                        customExtensions: prev.customExtensions.filter((x) => x !== ext),
+                                        extAssocOverrides: nextAssoc,
+                                        extUploadOverrides: nextUpload,
+                                      };
+                                    });
+                                    showTip(`已移除自定义格式 .${ext}`);
+                                  }}
+                                  className="p-0.5 rounded text-slate-400 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40"
+                                  title={`移除自定义格式 .${ext}`}
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </div>
                         );

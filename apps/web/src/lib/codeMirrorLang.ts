@@ -2,8 +2,9 @@ import type { Extension } from '@codemirror/state';
 import { StreamLanguage } from '@codemirror/language';
 
 export function extractExt(fileNameOrExt: string): string {
-  const trimmed = fileNameOrExt.trim().toLowerCase();
+  const trimmed = fileNameOrExt.trim().split(/[\\/]/).pop()?.trim().toLowerCase() || '';
   if (!trimmed) return '';
+  if (trimmed.startsWith('.') && trimmed.indexOf('.', 1) === -1) return trimmed.slice(1);
   if (!trimmed.includes('.')) return trimmed;
   return trimmed.split('.').pop() || '';
 }
@@ -58,6 +59,15 @@ const LANG_LABEL_MAP: Record<string, string> = {
   bat: 'Batch',
   cmd: 'Batch',
   ps1: 'PowerShell',
+  gitignore: 'Git Ignore',
+  dockerignore: 'Docker Ignore',
+  npmignore: 'NPM Ignore',
+  editorconfig: 'EditorConfig',
+  npmrc: 'NPM Config',
+  dockerfile: 'Dockerfile',
+  makefile: 'Makefile',
+  csproj: 'C# Project (XML)',
+  xaml: 'XAML',
 };
 
 export function getLanguageDisplayName(fileNameOrExt: string): string {
@@ -126,7 +136,15 @@ export async function loadCodeMirrorLanguage(fileNameOrExt: string): Promise<Ext
         const { json } = await import('@codemirror/lang-json');
         return [json()];
       }
-      case 'xml': {
+      case 'xml':
+      case 'csproj':
+      case 'vbproj':
+      case 'fsproj':
+      case 'props':
+      case 'targets':
+      case 'xaml':
+      case 'svg':
+      case 'plist': {
         const { xml } = await import('@codemirror/lang-xml');
         return [xml()];
       }
@@ -161,7 +179,12 @@ export async function loadCodeMirrorLanguage(fileNameOrExt: string): Promise<Ext
         return [markdown()];
       }
       case 'sh':
-      case 'bash': {
+      case 'bash':
+      case 'gitignore':
+      case 'dockerignore':
+      case 'npmignore':
+      case 'dockerfile':
+      case 'makefile': {
         const { shell } = await import('@codemirror/legacy-modes/mode/shell');
         return [StreamLanguage.define(shell)];
       }
@@ -173,7 +196,10 @@ export async function loadCodeMirrorLanguage(fileNameOrExt: string): Promise<Ext
       case 'properties':
       case 'conf':
       case 'cfg':
-      case 'env': {
+      case 'env':
+      case 'editorconfig':
+      case 'npmrc':
+      case 'yarnrc': {
         const { properties } = await import('@codemirror/legacy-modes/mode/properties');
         return [StreamLanguage.define(properties)];
       }

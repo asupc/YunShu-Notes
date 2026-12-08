@@ -1,3 +1,5 @@
+import { isTauriRuntime, tauriInvoke } from './api';
+
 export interface FileTypeGroupDef {
   id: string;
   label: string;
@@ -147,6 +149,44 @@ export interface YunShuAppSettings {
   extUploadOverrides: Record<string, boolean>;
   /** 按具体扩展名（不含点、小写）独立覆写是否注册系统打开方式 */
   extAssocOverrides: Record<string, boolean>;
+  /** 用户自定义允许打开与编辑的文本/代码格式（不含点、小写，如 gitignore / csproj / dockerfile） */
+  customExtensions: string[];
+}
+
+export const BLOCKED_CUSTOM_EXTENSIONS = new Set([
+  'exe', 'dll', 'msi', 'bat', 'cmd', 'com', 'scr', 'vbs', 'vbe', 'jse',
+  'wsf', 'wsh', 'lnk', 'reg', 'sys', 'pif', 'cpl', 'msp',
+]);
+
+export function normalizeCustomFormatInput(
+  raw: string
+): { ok: true; ext: string } | { ok: false; error: string } {
+  const clean = raw
+    .trim()
+    .replace(/^\*+/, '')
+    .replace(/^\.+/, '')
+    .toLowerCase();
+  if (!clean) return { ok: false, error: '请输入文件格式（如 .gitignore 或 csproj）' };
+  if (clean.length > 32 || !/^[a-z0-9][a-z0-9_+-]*$/.test(clean)) {
+    return { ok: false, error: `格式「${raw.trim()}」仅支持英文字母、数字、下划线、短横线或加号` };
+  }
+  if (BLOCKED_CUSTOM_EXTENSIONS.has(clean)) {
+    return { ok: false, error: `出于安全考虑，不允许关联可执行脚本/程序格式 .${clean}` };
+  }
+  return { ok: true, ext: clean };
+}
+
+export function extractFormatKeyFromFileName(titleOrName: string): string {
+  const base = titleOrName.trim().split(/[\/]/).pop()?.trim().toLowerCase() || '';
+  if (!base) return '';
+  if (base.startsWith('.') && base.indexOf('.', 1) === -1) {
+    return base.slice(1);
+  }
+  const idx = base.lastIndexOf('.');
+  if (idx > 0 && idx < base.length - 1) {
+    return base.slice(idx + 1);
+  }
+  return base;
 }
 
 const SETTINGS_STORAGE_KEY = 'yunshu_app_settings_v1';
@@ -181,6 +221,7 @@ export function buildDefaultSettings(): YunShuAppSettings {
     groupRules,
     extUploadOverrides: {},
     extAssocOverrides: {},
+    customExtensions: [],
   };
 }
 
@@ -212,6 +253,16 @@ export function loadAppSettings(): YunShuAppSettings {
     if (parsed.extAssocOverrides && typeof parsed.extAssocOverrides === 'object') {
       for (const [k, v] of Object.entries(parsed.extAssocOverrides)) {
         if (typeof v === 'boolean') extAssocOverrides[k.toLowerCase()] = v;
+      }
+    }
+    const customExtensions: string[] = [];
+    if (Array.isArray(parsed.customExtensions)) {
+      for (const item of parsed.customExtensions) {
+        if (typeof item !== 'string') continue;
+        const norm = normalizeCustomFormatInput(item);
+        if (norm.ok && !ALL_SUPPORTED_EXTENSIONS.includes(norm.ext) && !customExtensions.includes(norm.ext)) {
+          customExtensions.push(norm.ext);
+        }
       }
     }
     const validSyncSec = [10, 30, 60, 120, 300];
@@ -255,6 +306,7 @@ export function loadAppSettings(): YunShuAppSettings {
       groupRules: mergedRules,
       extUploadOverrides,
       extAssocOverrides,
+      customExtensions,
     };
   } catch {
     return defaults;
@@ -268,21 +320,34 @@ export function saveAppSettings(next: YunShuAppSettings): YunShuAppSettings {
   } catch {
     /* ignore */
   }
+  void syncCustomFormatsToDesktop(next);
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(APP_SETTINGS_CHANGED_EVENT, { detail: next }));
   }
   return next;
 }
 
+export async function syncCustomFormatsToDesktop(settings?: YunShuAppSettings): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const s = settings ?? loadAppSettings();
+  try {
+    await tauriInvoke<number>('set_custom_file_formats', { formats: s.customExtensions });
+  } catch {
+    /* 旧版客户端未包含该命令时静默忽略 */
+  }
+}
+
 export function isTextSyncExtension(ext: string): boolean {
-  return TEXT_SYNC_EXT_SET.has(ext.trim().replace(/^\./, '').toLowerCase());
+  const clean = ext.trim().replace(/^\./, '').toLowerCase();
+  if (!clean) return false;
+  if (TEXT_SYNC_EXT_SET.has(clean)) return true;
+  return loadAppSettings().customExtensions.includes(clean);
 }
 
 export function isCodeOrPlainTextFileName(titleOrName: string): boolean {
-  const m = titleOrName.trim().toLowerCase().match(/\.([a-z0-9]+)$/);
-  if (!m) return false;
-  const ext = m[1];
-  return TEXT_SYNC_EXT_SET.has(ext) && ext !== 'md' && ext !== 'markdown';
+  const ext = extractFormatKeyFromFileName(titleOrName);
+  if (!ext) return false;
+  return isTextSyncExtension(ext) && ext !== 'md' && ext !== 'markdown';
 }
 
 export function findGroupForExt(ext: string): FileTypeGroupDef | null {
@@ -308,12 +373,18 @@ export const ALL_SUPPORTED_EXTENSIONS: string[] = Array.from(
   new Set(FILE_TYPE_GROUPS.flatMap((g) => g.extensions))
 );
 
+export function getAllSupportedExtensions(settings?: YunShuAppSettings): string[] {
+  const s = settings ?? loadAppSettings();
+  return [...s.customExtensions, ...ALL_SUPPORTED_EXTENSIONS];
+}
+
 export function shouldRegisterExtAssoc(ext: string, settings?: YunShuAppSettings): boolean {
   const s = settings ?? loadAppSettings();
   const clean = ext.trim().replace(/^\./, '').toLowerCase();
   if (typeof s.extAssocOverrides?.[clean] === 'boolean') {
     return s.extAssocOverrides[clean];
   }
+  if (s.customExtensions.includes(clean)) return true;
   const group = findGroupForExt(clean);
   if (!group) return false;
   return s.groupRules[group.id]?.registerAssoc ?? group.defaultRegisterAssoc;
@@ -321,5 +392,5 @@ export function shouldRegisterExtAssoc(ext: string, settings?: YunShuAppSettings
 
 export function getRegisteredAssociationExtensions(settings?: YunShuAppSettings): string[] {
   const s = settings ?? loadAppSettings();
-  return ALL_SUPPORTED_EXTENSIONS.filter((ext) => shouldRegisterExtAssoc(ext, s));
+  return getAllSupportedExtensions(s).filter((ext) => shouldRegisterExtAssoc(ext, s));
 }
