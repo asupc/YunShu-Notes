@@ -168,7 +168,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
       const el = container.querySelector(`[data-drop-node-id="${activeNodeId}"]`) as HTMLElement | null;
       el?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     }, 60);
-  }, [activeNodeId, homeVisible]);
+  }, [activeNodeId, homeVisible, setLocalTabActive]);
   const [workspaceTags, setWorkspaceTags] = useState<TagSummary[]>([]);
   const [selectedTag, setSelectedTag] = useState<string | null>(null);
 
@@ -1019,7 +1019,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           onDrop={(e) => void handleFileDropOnRoot(e)}
         >
           {localTabActive ? (
-            <div className="px-2 space-y-1">
+            <div data-local-drop-zone="true" className="px-2 space-y-1 min-h-full">
               <LocalFolderExplorer />
               <div className="px-1.5 py-1 flex items-center justify-between text-[11px] text-slate-400">
                 <span>本地电脑打开记录（不上传云端）</span>

@@ -67,6 +67,16 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const [settings, setSettings] = useState<YunShuAppSettings>(() => loadAppSettings());
   const [extKeyword, setExtKeyword] = useState('');
   const [customFormatInput, setCustomFormatInput] = useState('');
+  const [folderMenuStatus, setFolderMenuStatus] = useState<{
+    supported: boolean;
+    directoryMenuExists: boolean;
+    backgroundMenuExists: boolean;
+    commandMatches: boolean;
+    exePath: string;
+    detail: string;
+  } | null>(null);
+  const [checkingFolderMenu, setCheckingFolderMenu] = useState(false);
+  const [repairingFolderMenu, setRepairingFolderMenu] = useState(false);
   const [applyingAssoc, setApplyingAssoc] = useState(false);
   const [retentionDays, setRetentionDays] = useState<number>(30);
   const [savingRetention, setSavingRetention] = useState(false);

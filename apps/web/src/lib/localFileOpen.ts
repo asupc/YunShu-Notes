@@ -146,10 +146,41 @@ export async function openLocalFileEntryFromDisk(localPath: string): Promise<voi
   }
 }
 
+function mountLocalFolderToExplorer(dirPath: string): void {
+  const clean = dirPath.trim();
+  if (!clean) return;
+  try {
+    const raw = localStorage.getItem('yunshu_local_folders_v1');
+    const prev: string[] = raw ? JSON.parse(raw) : [];
+    const list = Array.isArray(prev) ? prev.filter((s): s is string => typeof s === 'string') : [];
+    if (!list.some((p) => p.toLowerCase() === clean.toLowerCase())) {
+      localStorage.setItem('yunshu_local_folders_v1', JSON.stringify([clean, ...list]));
+    }
+  } catch {
+    /* ignore */
+  }
+  useAppStore.getState().setLocalNavActive(true);
+  window.dispatchEvent(new CustomEvent('yunshu-open-local-folder', { detail: { dirPath: clean } }));
+}
+
 export async function consumePendingLocalOpenFiles(): Promise<void> {
   if (!isTauriRuntime()) return;
   const store = useAppStore.getState();
   if (!store.user) return;
+
+  try {
+    const folders = await tauriInvoke<string[]>('take_pending_open_folders');
+    if (Array.isArray(folders) && folders.length > 0) {
+      for (const dir of folders) {
+        mountLocalFolderToExplorer(dir);
+      }
+      const last = folders[folders.length - 1];
+      const name = last.replace(/[\/]+$/, '').split(/[\/]/).pop() || last;
+      useAppStore.getState().showTip(`已在「本地」目录资源管理器中打开「${name}」`);
+    }
+  } catch {
+    /* 旧版客户端未包含该命令时静默忽略 */
+  }
 
   let paths: string[] = [];
   try {
@@ -435,6 +466,36 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
   const cssX = detail.x / dpr;
   const cssY = detail.y / dpr;
   const hitEl = document.elementFromPoint(cssX, cssY) as HTMLElement | null;
+  const isLocalNavMode =
+    useAppStore.getState().localNavActive || Boolean(hitEl?.closest('[data-local-drop-zone="true"]'));
+
+  // 在「本地」导航下拖拽文件夹或文件：一律仅在本地打开，永不自动上传服务器
+  if (isLocalNavMode) {
+    if (hasDirs && detail.dirPaths) {
+      for (const dirPath of detail.dirPaths) {
+        mountLocalFolderToExplorer(dirPath);
+      }
+      const last = detail.dirPaths[detail.dirPaths.length - 1];
+      const name = last.replace(/[\/]+$/, '').split(/[\/]/).pop() || last;
+      useAppStore.getState().showTip(`已挂载本地目录「${name}」（仅本地模式，不上传云端）`);
+    }
+    for (const filePath of detail.paths ?? []) {
+      const lower = filePath.toLowerCase();
+      if (
+        lower.endsWith('.pdf') ||
+        lower.endsWith('.docx') ||
+        lower.endsWith('.doc') ||
+        lower.endsWith('.xlsx') ||
+        lower.endsWith('.xls')
+      ) {
+        await openLocalFileEntryFromDisk(filePath);
+      } else {
+        await openLocalWorkspaceFileFromDisk(filePath, { registerInRecent: true });
+      }
+    }
+    return;
+  }
+
   const dropFolderAttr = hitEl?.closest('[data-drop-folder-id]')?.getAttribute('data-drop-folder-id');
   const resolvedFolderId = dropFolderAttr ? dropFolderAttr : null;
 
