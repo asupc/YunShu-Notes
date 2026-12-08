@@ -289,6 +289,7 @@ interface AppState {
   notesTree: NodeTreeItem[];
   docsTree: NodeTreeItem[];
   activeTab: WorkspaceSection;
+  localNavActive: boolean;
   activeNodeId: string | null;
   openTabIds: string[];
   pinnedTabIds: string[];
@@ -365,6 +366,7 @@ interface AppState {
   deleteNodeDurable: (nodeId: string) => Promise<void>;
 
   setActiveTab: (tab: WorkspaceSection) => void;
+  setLocalNavActive: (active: boolean) => void;
   selectNode: (id: string | null, opts?: { recordRecent?: boolean }) => void;
   openWorkspaceHome: () => void;
   closeTab: (id: string) => void;
@@ -431,6 +433,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   notesTree: [],
   docsTree: [],
   activeTab: loadSavedTab(),
+  localNavActive: false,
   activeNodeId: null,
   openTabIds: [],
   pinnedTabIds: [],
@@ -1450,8 +1453,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setActiveTab: (tab) => {
     localStorage.setItem(ACTIVE_TAB_KEY, tab);
-    set({ activeTab: tab });
+    set({ activeTab: tab, localNavActive: false });
   },
+
+  setLocalNavActive: (active) => set({ localNavActive: active }),
 
   selectNode: (id, opts) => {
     const wk = get().workspaceKey;

@@ -146,7 +146,8 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const [fileDropNodeId, setFileDropNodeId] = useState<string | null>(null);
   const isOffline = useAppStore((s) => s.isOffline);
   const [fileDropRoot, setFileDropRoot] = useState(false);
-  const [localTabActive, setLocalTabActive] = useState(false);
+  const localTabActive = useAppStore((s) => s.localNavActive);
+  const setLocalTabActive = useAppStore((s) => s.setLocalNavActive);
   const localOpenedFiles = useAppStore((s) => s.localOpenedFiles);
   const removeLocalOpenedFile = useAppStore((s) => s.removeLocalOpenedFile);
   const clearLocalOpenedFiles = useAppStore((s) => s.clearLocalOpenedFiles);

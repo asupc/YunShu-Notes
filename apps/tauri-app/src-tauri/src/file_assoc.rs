@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
 pub struct PendingOpenFiles(pub Mutex<Vec<String>>);
+pub struct PendingOpenFolders(pub Mutex<Vec<String>>);
 pub struct AllowedDropPaths(pub Mutex<HashSet<String>>);
 
 pub struct LocalMdWatcherHandle {
@@ -256,9 +257,44 @@ pub fn collect_supported_file_args() -> Vec<String> {
     collect_supported_file_args_from_strs(&args)
 }
 
+/// 从命令行参数中收集所有存在的本地目录路径（用于文件夹右键「使用云树笔记打开」）
+pub fn collect_folder_args_from_strs(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in args.iter().skip(1) {
+        if raw.starts_with('-') {
+            continue;
+        }
+        let candidate = PathBuf::from(raw);
+        if candidate.is_dir() {
+            let text = normalize_local_path(&candidate);
+            if !out.contains(&text) {
+                out.push(text);
+            }
+        }
+    }
+    out
+}
+
+pub fn collect_folder_args() -> Vec<String> {
+    let args: Vec<String> = std::env::args_os()
+        .map(|s| s.to_string_lossy().to_string())
+        .collect();
+    collect_folder_args_from_strs(&args)
+}
+
 /// 取出启动时通过系统「打开方式」传入的待打开文件列表
 #[tauri::command]
 pub fn take_pending_open_files(state: State<'_, PendingOpenFiles>) -> Vec<String> {
+    let mut guard = match state.0.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    std::mem::take(&mut *guard)
+}
+
+/// 取出启动或二次唤起时通过文件夹右键菜单传入的待打开目录列表
+#[tauri::command]
+pub fn take_pending_open_folders(state: State<'_, PendingOpenFolders>) -> Vec<String> {
     let mut guard = match state.0.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -1427,5 +1463,203 @@ pub fn reveal_local_path_in_explorer(path: String) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("打开文件管理器失败：{e}"))?;
         return Ok(());
+    }
+}
+
+
+// ================== Windows 文件夹右键菜单注入、检测与修复 ==================
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderContextMenuStatus {
+    pub supported: bool,
+    pub directory_menu_exists: bool,
+    pub background_menu_exists: bool,
+    pub command_matches: bool,
+    pub exe_path: String,
+    pub detail: String,
+}
+
+#[cfg(target_os = "windows")]
+fn query_reg_default_value(key: &str) -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let out = Command::new("reg")
+        .args(["query", key, "/ve"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn inspect_windows_folder_context_menu() -> FolderContextMenuStatus {
+    let exe_str = std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let dir_out = query_reg_default_value(r"HKCU\Software\Classes\Directory\shell\YunShuNotes\command");
+    let bg_out = query_reg_default_value(r"HKCU\Software\Classes\Directory\Background\shell\YunShuNotes\command");
+
+    let directory_menu_exists = dir_out.is_some();
+    let background_menu_exists = bg_out.is_some();
+    let exe_lower = exe_str.to_ascii_lowercase();
+    let dir_match = dir_out
+        .as_ref()
+        .map(|s| !exe_lower.is_empty() && s.to_ascii_lowercase().contains(&exe_lower))
+        .unwrap_or(false);
+    let bg_match = bg_out
+        .as_ref()
+        .map(|s| !exe_lower.is_empty() && s.to_ascii_lowercase().contains(&exe_lower))
+        .unwrap_or(false);
+    let command_matches = directory_menu_exists && background_menu_exists && dir_match && bg_match;
+
+    let detail = if command_matches {
+        "文件夹与目录空白处右键菜单已注册且程序路径有效".to_string()
+    } else if !directory_menu_exists && !background_menu_exists {
+        "尚未注册文件夹右键菜单，点击「一键修复」即可注入".to_string()
+    } else if !directory_menu_exists || !background_menu_exists {
+        "文件夹右键菜单注册不完整（缺少目录或空白处入口），建议点击「一键修复」".to_string()
+    } else {
+        "已检测到右键菜单，但指向的程序路径与当前客户端不一致，建议点击「一键修复」".to_string()
+    };
+
+    FolderContextMenuStatus {
+        supported: true,
+        directory_menu_exists,
+        background_menu_exists,
+        command_matches,
+        exe_path: exe_str,
+        detail,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_folder_context_menu() -> Result<FolderContextMenuStatus, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+    let exe_path = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
+    let exe_str = exe_path.to_string_lossy().to_string();
+    let icon_val = format!("\"{exe_str}\",0");
+    let dir_cmd = format!("\"{exe_str}\" \"%1\"");
+    let bg_cmd = format!("\"{exe_str}\" \"%V\"");
+
+    let run_reg = |args: &[&str]| -> Result<(), String> {
+        let out = Command::new("reg")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("执行 reg 命令失败：{e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "写入注册表失败：{}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(())
+    };
+
+    // 1. 文件夹本身右键菜单（HKCU\Software\Classes\Directory\shell\YunShuNotes）
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\Directory\shell\YunShuNotes",
+        "/ve",
+        "/d",
+        "使用 云树笔记 打开",
+        "/f",
+    ])?;
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\Directory\shell\YunShuNotes",
+        "/v",
+        "Icon",
+        "/d",
+        &icon_val,
+        "/f",
+    ])?;
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\Directory\shell\YunShuNotes\command",
+        "/ve",
+        "/d",
+        &dir_cmd,
+        "/f",
+    ])?;
+
+    // 2. 文件夹内部空白处右键菜单（HKCU\Software\Classes\Directory\Background\shell\YunShuNotes）
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\Directory\Background\shell\YunShuNotes",
+        "/ve",
+        "/d",
+        "使用 云树笔记 打开此目录",
+        "/f",
+    ])?;
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\Directory\Background\shell\YunShuNotes",
+        "/v",
+        "Icon",
+        "/d",
+        &icon_val,
+        "/f",
+    ])?;
+    run_reg(&[
+        "add",
+        r"HKCU\Software\Classes\Directory\Background\shell\YunShuNotes\command",
+        "/ve",
+        "/d",
+        &bg_cmd,
+        "/f",
+    ])?;
+
+    Ok(inspect_windows_folder_context_menu())
+}
+
+#[cfg(target_os = "windows")]
+pub fn register_windows_folder_context_menu_silent() {
+    let status = inspect_windows_folder_context_menu();
+    if !status.command_matches {
+        let _ = write_windows_folder_context_menu();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn register_windows_folder_context_menu_silent() {}
+
+#[tauri::command]
+pub fn check_windows_folder_context_menu() -> FolderContextMenuStatus {
+    #[cfg(target_os = "windows")]
+    {
+        inspect_windows_folder_context_menu()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        FolderContextMenuStatus {
+            supported: false,
+            directory_menu_exists: false,
+            background_menu_exists: false,
+            command_matches: false,
+            exe_path: String::new(),
+            detail: "文件夹右键菜单检测与修复仅支持 Windows 桌面端".to_string(),
+        }
+    }
+}
+
+#[tauri::command]
+pub fn repair_windows_folder_context_menu() -> Result<FolderContextMenuStatus, String> {
+    #[cfg(target_os = "windows")]
+    {
+        write_windows_folder_context_menu()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("仅 Windows 桌面端支持注入文件夹右键菜单".to_string())
     }
 }
