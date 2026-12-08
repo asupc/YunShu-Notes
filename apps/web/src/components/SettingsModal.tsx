@@ -82,10 +82,72 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const [savingRetention, setSavingRetention] = useState(false);
   const [localLinks, setLocalLinks] = useState<LocalMarkdownLink[]>([]);
 
+  const refreshFolderContextMenuStatus = async () => {
+    if (!isTauriRuntime()) {
+      setFolderMenuStatus({
+        supported: false,
+        directoryMenuExists: false,
+        backgroundMenuExists: false,
+        commandMatches: false,
+        exePath: '',
+        detail: '当前为网页端，文件夹右键菜单仅支持 Windows 桌面端',
+      });
+      return;
+    }
+    setCheckingFolderMenu(true);
+    try {
+      const res = await tauriInvoke<{
+        supported: boolean;
+        directoryMenuExists: boolean;
+        backgroundMenuExists: boolean;
+        commandMatches: boolean;
+        exePath: string;
+        detail: string;
+      }>('check_windows_folder_context_menu');
+      setFolderMenuStatus(res);
+    } catch {
+      setFolderMenuStatus({
+        supported: false,
+        directoryMenuExists: false,
+        backgroundMenuExists: false,
+        commandMatches: false,
+        exePath: '',
+        detail: '当前桌面端版本暂不支持右键菜单检测，请从最新分支重新打包桌面客户端',
+      });
+    } finally {
+      setCheckingFolderMenu(false);
+    }
+  };
+
+  const handleRepairFolderContextMenu = async () => {
+    if (!isTauriRuntime()) {
+      showTip('仅 Windows 桌面端支持注入文件夹右键菜单', 'error');
+      return;
+    }
+    setRepairingFolderMenu(true);
+    try {
+      const res = await tauriInvoke<{
+        supported: boolean;
+        directoryMenuExists: boolean;
+        backgroundMenuExists: boolean;
+        commandMatches: boolean;
+        exePath: string;
+        detail: string;
+      }>('repair_windows_folder_context_menu');
+      setFolderMenuStatus(res);
+      showTip(res.commandMatches ? '已注入并修复 Windows 文件夹右键菜单' : res.detail);
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '修复文件夹右键菜单失败', 'error');
+    } finally {
+      setRepairingFolderMenu(false);
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
     setSettings(loadAppSettings());
     setLocalLinks(listLocalMarkdownLinks(workspaceKey));
+    void refreshFolderContextMenuStatus();
     if (!isOffline) {
       void api
         .getTrashSettings()
@@ -256,6 +318,58 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                       <RefreshCw className={`w-3.5 h-3.5 ${applyingAssoc ? 'animate-spin' : ''}`} />
                       <span>{applyingAssoc ? '正在注册...' : `应用到 Windows 打开方式 (${regCount})`}</span>
                     </button>
+                  </div>
+
+                  {/* Windows 文件夹右键菜单检测与修复 */}
+                  <div className="rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50/70 dark:bg-neutral-950 px-3 py-2.5 flex items-center justify-between gap-3 flex-wrap shrink-0">
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <FolderOpen className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                          Windows 文件夹右键菜单（使用 云树笔记 打开）
+                        </span>
+                        {folderMenuStatus && (
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${
+                              !folderMenuStatus.supported
+                                ? 'bg-slate-200/80 dark:bg-neutral-800 text-slate-500'
+                                : folderMenuStatus.commandMatches
+                                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                            }`}
+                          >
+                            {!folderMenuStatus.supported
+                              ? '未在桌面端'
+                              : folderMenuStatus.commandMatches
+                              ? '● 已就绪'
+                              : '● 需修复'}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate" title={folderMenuStatus?.exePath || ''}>
+                        {checkingFolderMenu
+                          ? '正在检测注册表状态...'
+                          : folderMenuStatus?.detail || '检测文件夹与目录空白处右键「使用 云树笔记 打开」菜单'}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={checkingFolderMenu}
+                        onClick={() => void refreshFolderContextMenuStatus()}
+                        className="px-2.5 py-1 text-[11px] font-medium rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-black hover:bg-slate-100 dark:hover:bg-neutral-900 text-slate-700 dark:text-slate-200 disabled:opacity-40"
+                      >
+                        {checkingFolderMenu ? '检测中...' : '检测状态'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={repairingFolderMenu || !folderMenuStatus?.supported}
+                        onClick={() => void handleRepairFolderContextMenu()}
+                        className="px-2.5 py-1 text-[11px] font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
+                      >
+                        {repairingFolderMenu ? '修复中...' : folderMenuStatus?.commandMatches ? '重新注入' : '一键修复'}
+                      </button>
+                    </div>
                   </div>
 
                   {/* 自定义文件格式添加栏 */}
