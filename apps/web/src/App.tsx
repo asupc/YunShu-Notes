@@ -16,6 +16,7 @@ import { WorkspaceHome } from './components/WorkspaceHome';
 import { SidebarTree } from './components/SidebarTree';
 import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
+import { APP_SETTINGS_CHANGED_EVENT, loadAppSettings } from './lib/appSettings';
 import { consumePendingLocalOpenFiles, handleNativeFileDrop, openLocalFileEntryFromDisk, type NativeFileDropDetail } from './lib/localFileOpen';
 import { findLocalMarkdownLinkByPath, syncWatchedLocalMarkdownFiles } from './lib/localMdSync';
 import { useAppStore } from './store/useAppStore';
@@ -195,29 +196,41 @@ export const App: React.FC = () => {
 
   const hasActionablePending = durableOps.some((o) => o.status === 'pending' || o.status === 'sending');
 
-  // 仅在离线或存在可自动重放的 pending 操作时每 15 秒尝试连接并同步；冲突/永久失败项不再反复轮询
+  const [syncSettingsTick, setSyncSettingsTick] = useState(0);
   useEffect(() => {
+    const onSettingsChanged = () => {
+      setSyncSettingsTick((t) => t + 1);
+      void syncWatchedLocalMarkdownFiles(useAppStore.getState().workspaceKey);
+    };
+    window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+    return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
+  }, []);
+
+  // 按设置中的自动同步开关与重连巡检间隔执行后台同步；关闭自动同步时不主动轮询
+  useEffect(() => {
+    const appCfg = loadAppSettings();
+    if (!appCfg.autoSyncEnabled) return;
     if (!user || authExpired || needsServerUpgrade) return;
     if (!isOffline && !hasActionablePending) return;
 
     const onOnline = () => {
-      void tryReconnect(false);
+      if (loadAppSettings().autoSyncEnabled) void tryReconnect(false);
     };
     const onVisible = () => {
-      if (document.visibilityState === 'visible') void tryReconnect(true);
+      if (document.visibilityState === 'visible' && loadAppSettings().autoSyncEnabled) void tryReconnect(true);
     };
     window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
     const timer = window.setInterval(() => {
-      void tryReconnect(true);
-    }, 15000);
+      if (loadAppSettings().autoSyncEnabled) void tryReconnect(true);
+    }, Math.max(5_000, (appCfg.reconnectIntervalSec || 15) * 1000));
 
     return () => {
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisible);
       window.clearInterval(timer);
     };
-  }, [user, isOffline, hasActionablePending, authExpired, needsServerUpgrade, tryReconnect]);
+  }, [user, isOffline, hasActionablePending, authExpired, needsServerUpgrade, tryReconnect, syncSettingsTick]);
 
   // 当切换到尚未载入内存的本地文件 Tab（如重启恢复的标签）时自动从本机磁盘读取
   useEffect(() => {

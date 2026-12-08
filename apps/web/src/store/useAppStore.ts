@@ -1,3 +1,4 @@
+import { loadAppSettings } from '../lib/appSettings';
 import { create } from 'zustand';
 import {
   buildNodeTree,
@@ -92,7 +93,7 @@ function getScopedPinnedTabs(workspaceKey: string | null): string[] {
 function setScopedPinnedTabs(workspaceKey: string | null, ids: string[]): void {
   if (!workspaceKey) return;
   try {
-    localStorage.setItem(`${PINNED_TABS_PREFIX}${workspaceKey}`, JSON.stringify(ids.slice(0, 20)));
+    localStorage.setItem(`${PINNED_TABS_PREFIX}${workspaceKey}`, JSON.stringify(ids.slice(0, loadAppSettings().maxOpenTabs)));
   } catch {
     /* ignore */
   }
@@ -104,7 +105,7 @@ function getScopedOpenTabs(workspaceKey: string | null): string[] {
     const raw = localStorage.getItem(`${OPEN_TABS_PREFIX}${workspaceKey}`);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, 20) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string').slice(0, loadAppSettings().maxOpenTabs) : [];
   } catch {
     return [];
   }
@@ -113,7 +114,7 @@ function getScopedOpenTabs(workspaceKey: string | null): string[] {
 function setScopedOpenTabs(workspaceKey: string | null, ids: string[]): void {
   if (!workspaceKey) return;
   try {
-    localStorage.setItem(`${OPEN_TABS_PREFIX}${workspaceKey}`, JSON.stringify(ids.slice(0, 20)));
+    localStorage.setItem(`${OPEN_TABS_PREFIX}${workspaceKey}`, JSON.stringify(ids.slice(0, loadAppSettings().maxOpenTabs)));
   } catch {
     /* ignore */
   }
@@ -1457,7 +1458,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const isLocal = Boolean(id && id.startsWith('local:'));
       if (id && (isLocal || (target && target.nodeType !== 'folder'))) {
         if (!s.openTabIds.includes(id)) {
-          nextTabs = [...s.openTabIds, id].slice(-20);
+          nextTabs = [...s.openTabIds, id].slice(-loadAppSettings().maxOpenTabs);
           setScopedOpenTabs(wk, nextTabs);
         }
       }

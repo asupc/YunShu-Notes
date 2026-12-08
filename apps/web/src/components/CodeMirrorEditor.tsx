@@ -17,6 +17,7 @@ import {
   foldGutter,
   foldKeymap,
   indentOnInput,
+  indentUnit,
   syntaxHighlighting,
 } from '@codemirror/language';
 import {
@@ -30,6 +31,7 @@ import {
   setSearchQuery,
 } from '@codemirror/search';
 import { oneDark } from '@codemirror/theme-one-dark';
+import { APP_SETTINGS_CHANGED_EVENT, loadAppSettings } from '../lib/appSettings';
 import { getLanguageDisplayName, loadCodeMirrorLanguage } from '../lib/codeMirrorLang';
 import { useAppStore } from '../store/useAppStore';
 
@@ -130,12 +132,17 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   const langCompartmentRef = useRef(new Compartment());
   const themeCompartmentRef = useRef(new Compartment());
   const wrapCompartmentRef = useRef(new Compartment());
+  const fontCompartmentRef = useRef(new Compartment());
+  const tabCompartmentRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
 
-  const [wordWrap, setWordWrap] = useState(true);
+  const initialCfg = loadAppSettings();
+  const [wordWrap, setWordWrap] = useState(initialCfg.codeWordWrap);
+  const [fontSize, setFontSize] = useState(initialCfg.codeFontSize);
+  const [tabSize, setTabSize] = useState<2 | 4>(initialCfg.codeTabSize);
   const [findQuery, setFindQuery] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [replaceOpen, setReplaceOpen] = useState(false);
@@ -209,6 +216,8 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
         EditorState.readOnly.of(readOnly),
         themeCompartmentRef.current.of(theme === 'dark' ? pureBlackDarkTheme : lightTheme),
         wrapCompartmentRef.current.of(wordWrap ? EditorView.lineWrapping : []),
+        fontCompartmentRef.current.of(EditorView.theme({ '&': { fontSize: `${fontSize}px` } })),
+        tabCompartmentRef.current.of([EditorState.tabSize.of(tabSize), indentUnit.of(' '.repeat(tabSize))]),
         langCompartmentRef.current.of([]),
         keymap.of([
           {
@@ -333,6 +342,29 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
       effects: wrapCompartmentRef.current.reconfigure(wordWrap ? EditorView.lineWrapping : []),
     });
   }, [wordWrap]);
+
+  // 监听全局设置变更（字号、Tab 缩进宽度、默认自动换行）即时生效
+  useEffect(() => {
+    const onSettings = () => {
+      const cfg = loadAppSettings();
+      setFontSize(cfg.codeFontSize);
+      setTabSize(cfg.codeTabSize);
+      setWordWrap(cfg.codeWordWrap);
+    };
+    window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettings);
+    return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettings);
+  }, []);
+
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: [
+        fontCompartmentRef.current.reconfigure(EditorView.theme({ '&': { fontSize: `${fontSize}px` } })),
+        tabCompartmentRef.current.reconfigure([EditorState.tabSize.of(tabSize), indentUnit.of(' '.repeat(tabSize))]),
+      ],
+    });
+  }, [fontSize, tabSize]);
 
   // 动态懒加载语法高亮语言包
   useEffect(() => {

@@ -1,4 +1,5 @@
 import { api, isTauriRuntime, tauriInvoke } from './api';
+import { loadAppSettings } from './appSettings';
 import { markdownToHtml, resolveMarkdownSource } from './markdown';
 
 export interface LocalMarkdownLink {
@@ -77,7 +78,8 @@ const relativeAssetCache = new Map<
 
 export async function syncWatchedLocalMarkdownFiles(workspaceKey: string | null | undefined): Promise<void> {
   if (!isTauriRuntime() || !workspaceKey) return;
-  const paths = listLocalMarkdownLinks(workspaceKey).map((l) => l.localPath);
+  const enabled = loadAppSettings().watchLocalFilesEnabled;
+  const paths = enabled ? listLocalMarkdownLinks(workspaceKey).map((l) => l.localPath) : [];
   try {
     await tauriInvoke<number>('watch_local_markdown_files', { paths });
   } catch {

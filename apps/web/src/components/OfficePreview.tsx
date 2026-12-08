@@ -10,6 +10,7 @@ import type {
   OnlyOfficeConfigResponse,
 } from '@yunshu/shared';
 import { api, getApiBase, isTauriRuntime, sha256File, tauriInvoke } from '../lib/api';
+import { loadAppSettings } from '../lib/appSettings';
 import { parseCanvasHtml, serializeCanvasBlocks } from '../lib/canvasFormat';
 import { consumePendingDocJump, DOC_JUMP_EVENT, type DocJumpTarget } from '../lib/deepLink';
 import { markdownToHtml, resolveMarkdownSource } from '../lib/markdown';
@@ -277,6 +278,7 @@ export const OfficePreview: React.FC<Props> = ({ node, headerMetaSlot, headerAct
       applyJumpOrProgress(pendingJump, true);
       return;
     }
+    if (!loadAppSettings().resumeReadingProgress) return;
     let cancelled = false;
     void (async () => {
       let prog: { page?: number; scrollRatio?: number; headingText?: string } | null = null;

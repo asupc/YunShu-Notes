@@ -374,6 +374,79 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                   </div>
                 </div>
 
+                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 space-y-3">
+                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100">代码与文本编辑器参数</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-300">代码字号</span>
+                      <select
+                        value={settings.codeFontSize}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, codeFontSize: Number(e.target.value) }))
+                        }
+                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100"
+                      >
+                        {[12, 13, 13.5, 14, 15, 16].map((sz) => (
+                          <option key={sz} value={sz}>
+                            {sz} px
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-300">Tab 缩进宽度</span>
+                      <select
+                        value={settings.codeTabSize}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, codeTabSize: Number(e.target.value) === 4 ? 4 : 2 }))
+                        }
+                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100"
+                      >
+                        <option value={2}>2 空格</option>
+                        <option value={4}>4 空格</option>
+                      </select>
+                    </div>
+                    <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                      <span className="text-slate-600 dark:text-slate-300">代码编辑器默认自动换行</span>
+                      <input
+                        type="checkbox"
+                        checked={settings.codeWordWrap}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, codeWordWrap: e.target.checked }))
+                        }
+                        className="rounded accent-blue-600"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
+                      <span className="text-slate-600 dark:text-slate-300">PDF / Word 自动断点续读</span>
+                      <input
+                        type="checkbox"
+                        checked={settings.resumeReadingProgress}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, resumeReadingProgress: e.target.checked }))
+                        }
+                        className="rounded accent-blue-600"
+                      />
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-300">多文档 Tab 最大数量</span>
+                      <select
+                        value={settings.maxOpenTabs}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, maxOpenTabs: Number(e.target.value) }))
+                        }
+                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100"
+                      >
+                        {[10, 20, 30, 50].map((n) => (
+                          <option key={n} value={n}>
+                            最多 {n} 个标签
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+                </div>
+
                 <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4">
                   <div>
                     <div className="text-xs font-bold text-slate-900 dark:text-slate-100">界面布局尺寸</div>
@@ -392,12 +465,83 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             )}
 
             {tab === 'sync_trash' && (
-              <div className="flex-1 min-h-0 flex flex-col gap-4">
-                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 space-y-2 text-xs">
-                  <div className="font-bold text-slate-900 dark:text-slate-100">账号与云端服务器</div>
-                  <div className="text-slate-500">当前账号：{user?.displayName}（{user?.email}）</div>
-                  <div className="text-slate-500">服务端地址：{getApiBase() || window.location.origin}</div>
-                  <div className="text-slate-500">连接状态：{isOffline ? '离线模式（本地耐久队列缓存）' : '在线已连接'}</div>
+              <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
+                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-3.5 space-y-3 text-xs shrink-0">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <div className="font-bold text-slate-900 dark:text-slate-100">同步规则配置</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        服务端：{getApiBase() || window.location.origin} · {user?.displayName}（{isOffline ? '离线' : '在线'}）
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-neutral-900/70 cursor-pointer select-none">
+                      <div>
+                        <div className="font-medium text-slate-800 dark:text-slate-100">启用自动同步</div>
+                        <div className="text-[10px] text-slate-400">关闭后仅保存本机，需手动点击同步</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoSyncEnabled}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, autoSyncEnabled: e.target.checked }))
+                        }
+                        className="rounded accent-blue-600"
+                      />
+                    </label>
+
+                    <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-neutral-900/70 cursor-pointer select-none">
+                      <div>
+                        <div className="font-medium text-slate-800 dark:text-slate-100">本地文件变更实时监听</div>
+                        <div className="text-[10px] text-slate-400">外部编辑器保存后自动触发同步检测</div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.watchLocalFilesEnabled}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, watchLocalFilesEnabled: e.target.checked }))
+                        }
+                        className="rounded accent-blue-600"
+                      />
+                    </label>
+
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-neutral-900/70">
+                      <span className="text-slate-700 dark:text-slate-200">自动同步间隔</span>
+                      <select
+                        disabled={!settings.autoSyncEnabled}
+                        value={settings.autoSyncIntervalSec}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, autoSyncIntervalSec: Number(e.target.value) }))
+                        }
+                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100 disabled:opacity-45"
+                      >
+                        <option value={10}>10 秒</option>
+                        <option value={30}>30 秒（默认）</option>
+                        <option value={60}>1 分钟</option>
+                        <option value={120}>2 分钟</option>
+                        <option value={300}>5 分钟</option>
+                      </select>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-neutral-900/70">
+                      <span className="text-slate-700 dark:text-slate-200">断网重连巡检间隔</span>
+                      <select
+                        disabled={!settings.autoSyncEnabled}
+                        value={settings.reconnectIntervalSec}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({ ...prev, reconnectIntervalSec: Number(e.target.value) }))
+                        }
+                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100 disabled:opacity-45"
+                      >
+                        <option value={10}>10 秒</option>
+                        <option value={15}>15 秒（默认）</option>
+                        <option value={30}>30 秒</option>
+                        <option value={60}>60 秒</option>
+                      </select>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4">

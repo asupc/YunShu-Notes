@@ -46,6 +46,7 @@ import {
 } from '../lib/canvasFormat';
 import { useAppStore } from '../store/useAppStore';
 import { CanvasBlockEditor } from './CanvasBlockEditor';
+import { loadAppSettings } from '../lib/appSettings';
 import { handleYunshuUri } from '../lib/deepLink';
 import { DocumentFindBar } from './DocumentFindBar';
 import { KnowledgeFooterBar } from './KnowledgeFooterBar';
@@ -294,17 +295,19 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
       const inConflict = useAppStore
         .getState()
         .durableOps.some((o) => o.nodeId === node.id && o.status === 'conflict');
-      if (!inConflict) {
+      const syncCfg = loadAppSettings();
+      if (!inConflict && syncCfg.autoSyncEnabled) {
+        const intervalMs = Math.max(5_000, (syncCfg.autoSyncIntervalSec || 30) * 1000);
         saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
+          if (!loadAppSettings().autoSyncEnabled) return;
           void replayDurableQueue({ silent: true }).then(() => {
             const hasOpsForMe = useAppStore
               .getState()
               .durableOps.some((o) => o.nodeId === node.id);
-            // 在线时状态胶囊本就显示「已同步」，这里不再重复置位，避免状态来回跳变
             if (!hasOpsForMe) dirtyRef.current = false;
           });
-        }, AUTO_SAVE_INTERVAL_MS);
+        }, intervalMs);
       }
     },
     [node.id, persistBlocks, replayDurableQueue]

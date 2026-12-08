@@ -47,7 +47,7 @@ import {
 import { loadDraft, saveDraftClean } from '../lib/syncDb';
 import { useAppStore } from '../store/useAppStore';
 import { formatFileSize } from './FileAttachmentExtension';
-import { isCodeOrPlainTextFileName } from '../lib/appSettings';
+import { isCodeOrPlainTextFileName, loadAppSettings } from '../lib/appSettings';
 import { handleYunshuUri } from '../lib/deepLink';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
 import { DocumentFindBar } from './DocumentFindBar';
@@ -472,19 +472,19 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
         window.clearTimeout(saveTimerRef.current);
         saveTimerRef.current = null;
       }
-      if (!immediate && !inConflict) {
+      const syncCfg = loadAppSettings();
+      if (!immediate && !inConflict && syncCfg.autoSyncEnabled) {
+        const intervalMs = Math.max(5_000, (syncCfg.autoSyncIntervalSec || 30) * 1000);
         saveTimerRef.current = window.setTimeout(() => {
           saveTimerRef.current = null;
+          if (!loadAppSettings().autoSyncEnabled) return;
           void replayDurableQueue({ silent: true }).then(() => {
             const hasOpsForMe = useAppStore
               .getState()
               .durableOps.some((o) => o.nodeId === node.id);
-            if (!hasOpsForMe) {
-              dirtyRef.current = false;
-              setSaveState('synced');
-            }
+            if (!hasOpsForMe) dirtyRef.current = false;
           });
-        }, 800);
+        }, intervalMs);
       }
     },
     [node.id, persistMarkdown, replayDurableQueue]
