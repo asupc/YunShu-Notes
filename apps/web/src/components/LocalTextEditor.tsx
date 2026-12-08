@@ -13,7 +13,6 @@ import type { NodeType } from '@yunshu/shared';
 import { api } from '../lib/api';
 import { loadAppSettings } from '../lib/appSettings';
 import {
-  readLocalRelativeImage,
   revealLocalMarkdownInExplorer,
   saveLocalMarkdownLink,
   sha256Text,
@@ -25,11 +24,15 @@ import {
   slugifyHeading,
   type MarkdownHeadingItem,
 } from '../lib/markdown';
-import { renderMermaidSvg } from '../lib/mermaidRender';
 import { useAppStore } from '../store/useAppStore';
 import { MoveNodeDialog, type MoveFolderOption } from './AppDialog';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
 import { DocumentFindBar } from './DocumentFindBar';
+import {
+  MarkdownPreviewPane,
+  MarkdownTocSidebar,
+  type MarkdownLightboxPayload,
+} from './MarkdownPreviewPane';
 import { MediaLightbox } from './MediaLightbox';
 
 export interface LocalOnlyFileSession {
@@ -63,7 +66,8 @@ async function computeSha256Hex(bytes: Uint8Array): Promise<string> {
 
 /**
  * 本地电脑文件查看与编辑器：
- * - Markdown (.md / .markdown)：支持 预览 / 分屏 / 源码 多视图、大纲目录跳转、Mermaid/KaTeX 渲染、本地相对图片解析与 Ctrl+S 存盘
+ * - Markdown (.md / .markdown)：与云端笔记共用同一 MarkdownPreviewPane / MarkdownTocSidebar 渲染组件，
+ *   保证预览宽度、排版、Mermaid/KaTeX、目录跳转完全一致
  * - 其他纯文本/代码文件：纯净 CodeMirror 6 编辑与存盘
  * - PDF / Office：本地阅读与一键上传至云端
  */
@@ -81,11 +85,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
     typeof window !== 'undefined' ? window.innerWidth >= 960 : true
   );
   const [activeHeadingIdx, setActiveHeadingIdx] = useState<number>(0);
-  const [lightbox, setLightbox] = useState<
-    | { kind: 'mermaid'; svgHtml: string; title?: string }
-    | { kind: 'image'; imageSrc: string; imageAlt?: string }
-    | null
-  >(null);
+  const [lightbox, setLightbox] = useState<MarkdownLightboxPayload | null>(null);
 
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const previewBodyRef = useRef<HTMLDivElement>(null);
@@ -160,180 +160,30 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  // Markdown 大纲提取与渲染 HTML
   const outline = useMemo(() => (isMarkdown ? extractMarkdownOutline(content) : []), [isMarkdown, content]);
   const hasOutline = outline.length > 0;
-  const minHeadingLevel = useMemo(
-    () => (outline.length > 0 ? Math.min(...outline.map((h) => h.level)) : 1),
-    [outline]
-  );
-  const renderedHtml = useMemo(() => {
-    if (!isMarkdown || viewMode === 'edit') return '';
-    return markdownToHtml(content);
-  }, [isMarkdown, content, viewMode]);
 
-  // 预览区后处理：表格横向滚动、Mermaid 图表渲染、代码块复制栏、本地相对路径图片解析
-  useEffect(() => {
-    if (!isMarkdown || viewMode === 'edit') return;
-    const container = previewBodyRef.current;
-    if (!container) return;
-
-    let cancelled = false;
-
-    container.querySelectorAll('table').forEach((tbl) => {
-      if (tbl.parentElement?.classList.contains('md-table-wrap')) return;
-      const wrap = document.createElement('div');
-      wrap.className = 'md-table-wrap';
-      tbl.parentNode?.insertBefore(wrap, tbl);
-      wrap.appendChild(tbl);
-    });
-
-    const preList = Array.from(container.querySelectorAll('pre'));
-    preList.forEach((pre, idx) => {
-      const codeEl = pre.querySelector('code');
-      const cls = codeEl?.className || '';
-      const langMatch = cls.match(/language-([a-z0-9_+-]+)/i);
-      const lang = langMatch ? langMatch[1].toLowerCase() : '';
-      const rawCode = codeEl?.textContent || pre.textContent || '';
-
-      if (lang === 'mermaid') {
-        const card = document.createElement('div');
-        card.className = 'md-mermaid-card';
-
-        const bar = document.createElement('div');
-        bar.className = 'md-mermaid-bar';
-        bar.innerHTML = `<span class="md-mermaid-label">Mermaid 架构图 / 流程图</span>`;
-
-        const actions = document.createElement('div');
-        actions.className = 'md-mermaid-actions';
-
-        const zoomBtn = document.createElement('button');
-        zoomBtn.type = 'button';
-        zoomBtn.className = 'md-code-btn';
-        zoomBtn.textContent = '放大';
-        zoomBtn.disabled = true;
-
-        const copyBtn = document.createElement('button');
-        copyBtn.type = 'button';
-        copyBtn.className = 'md-code-btn';
-        copyBtn.textContent = '复制源码';
-        copyBtn.onclick = () => {
-          void navigator.clipboard?.writeText(rawCode).then(() => {
-            copyBtn.textContent = '已复制';
-            window.setTimeout(() => {
-              copyBtn.textContent = '复制源码';
-            }, 1500);
-          });
-        };
-
-        actions.appendChild(zoomBtn);
-        actions.appendChild(copyBtn);
-        bar.appendChild(actions);
-
-        const body = document.createElement('div');
-        body.className = 'md-mermaid-body';
-        body.innerHTML = '<div class="md-mermaid-loading">正在渲染 Mermaid 图表...</div>';
-
-        card.appendChild(bar);
-        card.appendChild(body);
-        pre.replaceWith(card);
-
-        const diagramId = `yunshu-local-mermaid-${idx}-${Date.now().toString(36)}`;
-        void renderMermaidSvg(rawCode.trim(), diagramId, theme)
-          .then((svg) => {
-            if (cancelled) return;
-            body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="双击放大查看">${svg}</div>`;
-            const host = body.querySelector('.mermaid-svg-host') as HTMLElement | null;
-            const openZoom = () => {
-              setLightbox({ kind: 'mermaid', svgHtml: svg, title: 'Mermaid 架构图预览' });
-            };
-            if (host) host.ondblclick = openZoom;
-            zoomBtn.disabled = false;
-            zoomBtn.onclick = openZoom;
-          })
-          .catch((err) => {
-            if (cancelled) return;
-            const msg = err instanceof Error ? err.message : 'Mermaid 语法解析失败';
-            body.innerHTML = `<div class="md-mermaid-error">Mermaid 渲染失败：${msg}</div>`;
-          });
-        return;
-      }
-
-      if (pre.parentElement?.classList.contains('md-code-wrap')) return;
-      const wrap = document.createElement('div');
-      wrap.className = 'md-code-wrap';
-
-      const bar = document.createElement('div');
-      bar.className = 'md-code-bar';
-      const langSpan = document.createElement('span');
-      langSpan.className = 'md-code-lang';
-      langSpan.textContent = lang || 'text';
-
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'md-code-btn';
-      copyBtn.textContent = '复制';
-      copyBtn.onclick = () => {
-        void navigator.clipboard?.writeText(rawCode).then(() => {
-          copyBtn.textContent = '已复制';
-          window.setTimeout(() => {
-            copyBtn.textContent = '复制';
-          }, 1500);
-        });
-      };
-
-      bar.appendChild(langSpan);
-      bar.appendChild(copyBtn);
-      pre.parentNode?.insertBefore(wrap, pre);
-      wrap.appendChild(bar);
-      wrap.appendChild(pre);
-    });
-
-    // 解析本地相对路径图片
-    const imgs = Array.from(container.querySelectorAll('img'));
-    for (const img of imgs) {
-      const rawSrc = img.getAttribute('src') || '';
-      if (!rawSrc || /^(https?:|data:|blob:|\/api\/)/i.test(rawSrc)) continue;
-      void readLocalRelativeImage(session.localPath, rawSrc).then((asset) => {
-        if (cancelled || !asset) return;
-        img.setAttribute('src', asset.dataUrl);
-      });
+  const scrollToHeadingInPreview = (item: MarkdownHeadingItem) => {
+    const root = previewBodyRef.current;
+    if (!root) return;
+    const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
+    const target =
+      headings[item.index] ?? headings.find((h) => slugifyHeading(h.textContent || '') === item.slug);
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      target.classList.add('md-heading-flash');
+      window.setTimeout(() => target.classList.remove('md-heading-flash'), 1200);
     }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [isMarkdown, renderedHtml, theme, viewMode, session.localPath]);
+  };
 
   const jumpToHeading = (item: MarkdownHeadingItem) => {
     setActiveHeadingIdx(item.index);
     if (viewMode === 'edit') {
       setViewMode('split');
-      window.setTimeout(() => {
-        const root = previewBodyRef.current;
-        if (!root) return;
-        const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
-        const target =
-          headings[item.index] ?? headings.find((h) => slugifyHeading(h.textContent || '') === item.slug);
-        if (target) {
-          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          target.classList.add('md-heading-flash');
-          window.setTimeout(() => target.classList.remove('md-heading-flash'), 1200);
-        }
-      }, 60);
+      window.setTimeout(() => scrollToHeadingInPreview(item), 60);
       return;
     }
-    const root = previewBodyRef.current;
-    if (root) {
-      const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6'));
-      const target =
-        headings[item.index] ?? headings.find((h) => slugifyHeading(h.textContent || '') === item.slug);
-      if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        target.classList.add('md-heading-flash');
-        window.setTimeout(() => target.classList.remove('md-heading-flash'), 1200);
-      }
-    }
+    scrollToHeadingInPreview(item);
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
       setTocOpen(false);
     }
@@ -490,7 +340,7 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
     <div className="flex-1 min-w-0 h-full flex flex-col bg-white dark:bg-black overflow-hidden">
       {isMarkdown ? (
         <>
-          {/* 本地 Markdown 精简视图切换与目录栏 */}
+          {/* 本地 Markdown 视图切换与目录栏 */}
           <div className="px-3 py-1.5 border-b border-slate-200 dark:border-neutral-800 bg-slate-50/70 dark:bg-black flex items-center justify-between gap-2 flex-wrap shrink-0">
             <div className="flex items-center gap-2">
               <div className="inline-flex rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-0.5">
@@ -569,40 +419,15 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
             </div>
           </div>
 
-          {/* 主工作区：左侧大纲目录 + 中间源码/分屏/预览 */}
-          <div className="flex-1 min-h-0 flex overflow-hidden">
+          {/* 主工作区：共享 MarkdownTocSidebar + 源码/分屏 + 共享 MarkdownPreviewPane */}
+          <div className="flex-1 min-h-0 flex overflow-hidden relative">
             {tocOpen && (
-              <aside className="w-56 shrink-0 border-r border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-black flex flex-col overflow-hidden">
-                <div className="px-3 py-2 text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-neutral-900 shrink-0">
-                  文档目录
-                </div>
-                <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-                  {hasOutline ? (
-                    outline.map((item) => {
-                      const indent = Math.max(0, item.level - minHeadingLevel) * 12;
-                      const isActive = item.index === activeHeadingIdx;
-                      return (
-                        <button
-                          key={`${item.index}-${item.slug}`}
-                          type="button"
-                          onClick={() => jumpToHeading(item)}
-                          style={{ paddingLeft: `${8 + indent}px` }}
-                          className={`w-full text-left pr-2 py-1 rounded text-xs truncate transition-colors ${
-                            isActive
-                              ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 font-medium'
-                              : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-neutral-900'
-                          }`}
-                          title={item.text}
-                        >
-                          {item.text}
-                        </button>
-                      );
-                    })
-                  ) : (
-                    <div className="px-2 py-4 text-xs text-slate-400">暂无标题大纲</div>
-                  )}
-                </div>
-              </aside>
+              <MarkdownTocSidebar
+                outline={outline}
+                activeHeadingIdx={activeHeadingIdx}
+                onSelectHeading={jumpToHeading}
+                onClose={() => setTocOpen(false)}
+              />
             )}
 
             <div className="flex-1 min-w-0 h-full flex overflow-hidden">
@@ -628,25 +453,15 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
               )}
 
               {(viewMode === 'preview' || viewMode === 'split') && (
-                <div
-                  ref={previewScrollRef}
+                <MarkdownPreviewPane
+                  markdown={content}
+                  theme={theme}
+                  localBasePath={session.localPath}
+                  scrollRef={previewScrollRef}
+                  bodyRef={previewBodyRef}
                   onScroll={handlePreviewScroll}
-                  className={`${
-                    viewMode === 'split' ? 'w-1/2' : 'w-full'
-                  } h-full overflow-y-auto bg-white dark:bg-black px-6 sm:px-10 py-6`}
-                >
-                  <div
-                    ref={previewBodyRef}
-                    className="md-preview max-w-4xl mx-auto"
-                    onClick={(e) => {
-                      const img = (e.target as HTMLElement | null)?.closest('img');
-                      if (img instanceof HTMLImageElement && img.src) {
-                        setLightbox({ kind: 'image', imageSrc: img.src, imageAlt: img.alt || '图片预览' });
-                      }
-                    }}
-                    dangerouslySetInnerHTML={{ __html: renderedHtml }}
-                  />
-                </div>
+                  onOpenLightbox={setLightbox}
+                />
               )}
             </div>
           </div>

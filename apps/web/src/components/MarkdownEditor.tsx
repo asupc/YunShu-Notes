@@ -29,7 +29,6 @@ import {
 import type { NodeMeta } from '@yunshu/shared';
 import { api, isOfflineError, isTauriRuntime } from '../lib/api';
 import { extractMarkdownOutline, htmlToMarkdown, markdownToHtml, resolveMarkdownSource, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
-import { renderMermaidSvg } from '../lib/mermaidRender';
 import { isTempNodeId } from '../lib/offlineCache';
 import {
   backupLocalMarkdownConflict,
@@ -52,6 +51,7 @@ import { handleYunshuUri } from '../lib/deepLink';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
 import { buildDocumentFindRegExp, DocumentFindBar, type FindMatchOptions } from './DocumentFindBar';
 import { KnowledgeFooterBar } from './KnowledgeFooterBar';
+import { MarkdownPreviewPane, MarkdownTocSidebar } from './MarkdownPreviewPane';
 import { MediaLightbox } from './MediaLightbox';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
@@ -121,7 +121,6 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   const [viewMode, setViewMode] = useState<MarkdownViewMode>(loadSavedMdViewMode);
   const [tocOpen, setTocOpen] = useState<boolean>(loadSavedTocOpen);
   const [tocWidth, setTocWidth] = useState<number>(loadSavedTocWidth);
-  const [isResizingToc, setIsResizingToc] = useState<boolean>(false);
   const latestTocWidthRef = useRef<number>(tocWidth);
   latestTocWidthRef.current = tocWidth;
   const [activeHeadingIdx, setActiveHeadingIdx] = useState<number>(0);
@@ -192,10 +191,6 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
   // 自动提取文档标题大纲
   const outline = useMemo(() => extractMarkdownOutline(markdown), [markdown]);
   const hasOutline = outline.length > 0;
-  const minHeadingLevel = useMemo(
-    () => (outline.length > 0 ? Math.min(...outline.map((h) => h.level)) : 1),
-    [outline]
-  );
 
   const jumpToHeading = (item: MarkdownHeadingItem) => {
     setActiveHeadingIdx(item.index);
@@ -524,131 +519,6 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     return markdownToHtml(markdown);
   }, [markdown, viewMode]);
 
-  // 预览区后处理：实时渲染 Mermaid SVG、给普通代码块加语言条/复制按钮、给表格加横向滚动包裹
-  useEffect(() => {
-    if (viewMode === 'edit') return;
-    const container = previewBodyRef.current;
-    if (!container) return;
-
-    let cancelled = false;
-
-    // 1. 表格横向滚动包裹
-    container.querySelectorAll('table').forEach((tbl) => {
-      if (tbl.parentElement?.classList.contains('md-table-wrap')) return;
-      const wrap = document.createElement('div');
-      wrap.className = 'md-table-wrap';
-      tbl.parentNode?.insertBefore(wrap, tbl);
-      wrap.appendChild(tbl);
-    });
-
-    // 2. 处理代码块（Mermaid 渲染为交互 SVG，普通代码块加复制按钮）
-    const preList = Array.from(container.querySelectorAll('pre'));
-    preList.forEach((pre, idx) => {
-      const codeEl = pre.querySelector('code');
-      const cls = codeEl?.className || '';
-      const langMatch = cls.match(/language-([a-z0-9_+-]+)/i);
-      const lang = langMatch ? langMatch[1].toLowerCase() : '';
-      const rawCode = codeEl?.textContent || pre.textContent || '';
-
-      if (lang === 'mermaid') {
-        const card = document.createElement('div');
-        card.className = 'md-mermaid-card';
-
-        const bar = document.createElement('div');
-        bar.className = 'md-mermaid-bar';
-        bar.innerHTML = `<span class="md-mermaid-label">Mermaid 架构图 / 流程图</span>`;
-
-        const actions = document.createElement('div');
-        actions.className = 'md-mermaid-actions';
-
-        const zoomBtn = document.createElement('button');
-        zoomBtn.type = 'button';
-        zoomBtn.className = 'md-code-btn';
-        zoomBtn.textContent = '放大';
-        zoomBtn.disabled = true;
-
-        const copyBtn = document.createElement('button');
-        copyBtn.type = 'button';
-        copyBtn.className = 'md-code-btn';
-        copyBtn.textContent = '复制源码';
-        copyBtn.onclick = () => {
-          void navigator.clipboard?.writeText(rawCode).then(() => {
-            copyBtn.textContent = '已复制';
-            window.setTimeout(() => {
-              copyBtn.textContent = '复制源码';
-            }, 1500);
-          });
-        };
-
-        actions.appendChild(zoomBtn);
-        actions.appendChild(copyBtn);
-        bar.appendChild(actions);
-
-        const body = document.createElement('div');
-        body.className = 'md-mermaid-body';
-        body.innerHTML = '<div class="md-mermaid-loading">正在渲染 Mermaid 图表...</div>';
-
-        card.appendChild(bar);
-        card.appendChild(body);
-        pre.replaceWith(card);
-
-        const diagramId = `yunshu-md-mermaid-${idx}-${Date.now().toString(36)}`;
-        void renderMermaidSvg(rawCode.trim(), diagramId, theme)
-          .then((svg) => {
-            if (cancelled) return;
-            body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="双击放大查看">${svg}</div>`;
-            const host = body.querySelector('.mermaid-svg-host') as HTMLElement | null;
-            const openZoom = () => {
-              setLightbox({ kind: 'mermaid', svgHtml: svg, title: 'Mermaid 架构图预览' });
-            };
-            if (host) host.ondblclick = openZoom;
-            zoomBtn.disabled = false;
-            zoomBtn.onclick = openZoom;
-          })
-          .catch((err) => {
-            if (cancelled) return;
-            const msg = err instanceof Error ? err.message : 'Mermaid 语法解析失败';
-            body.innerHTML = `<div class="md-mermaid-error">Mermaid 渲染失败：${msg}</div>`;
-          });
-        return;
-      }
-
-      // 普通代码块：包装语言角标 + 复制按钮
-      if (pre.parentElement?.classList.contains('md-code-wrap')) return;
-      const wrap = document.createElement('div');
-      wrap.className = 'md-code-wrap';
-
-      const bar = document.createElement('div');
-      bar.className = 'md-code-bar';
-      const langSpan = document.createElement('span');
-      langSpan.className = 'md-code-lang';
-      langSpan.textContent = lang || 'text';
-
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'md-code-btn';
-      copyBtn.textContent = '复制';
-      copyBtn.onclick = () => {
-        void navigator.clipboard?.writeText(rawCode).then(() => {
-          copyBtn.textContent = '已复制';
-          window.setTimeout(() => {
-            copyBtn.textContent = '复制';
-          }, 1500);
-        });
-      };
-
-      bar.appendChild(langSpan);
-      bar.appendChild(copyBtn);
-      pre.parentNode?.insertBefore(wrap, pre);
-      wrap.appendChild(bar);
-      wrap.appendChild(pre);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [renderedHtml, theme, viewMode]);
-
   // 文本插入辅助（用于工具栏快捷语法与图片上传）
   const insertSnippet = (before: string, after = '', placeholder = '') => {
     const el = textareaRef.current;
@@ -728,50 +598,6 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     }
   };
 
-  const handleTocResizeStart = (e: React.PointerEvent) => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const startX = e.clientX;
-    const startW = latestTocWidthRef.current;
-    setIsResizingToc(true);
-    document.body.style.userSelect = 'none';
-    document.body.style.cursor = 'col-resize';
-
-    const onMove = (ev: PointerEvent) => {
-      if (ev.cancelable) ev.preventDefault();
-      const maxAllowed = Math.min(480, Math.max(240, Math.floor(window.innerWidth * 0.45)));
-      const next = Math.max(160, Math.min(maxAllowed, Math.round(startW + (ev.clientX - startX))));
-      latestTocWidthRef.current = next;
-      setTocWidth(next);
-    };
-    const onUp = () => {
-      setIsResizingToc(false);
-      document.body.style.userSelect = '';
-      document.body.style.cursor = '';
-      try {
-        localStorage.setItem(MD_TOC_WIDTH_KEY, String(latestTocWidthRef.current));
-      } catch {
-        /* ignore */
-      }
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
-    };
-    window.addEventListener('pointermove', onMove, { passive: false });
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
-  };
-
-  const handleResetTocWidth = () => {
-    latestTocWidthRef.current = DEFAULT_TOC_WIDTH;
-    setTocWidth(DEFAULT_TOC_WIDTH);
-    try {
-      localStorage.setItem(MD_TOC_WIDTH_KEY, String(DEFAULT_TOC_WIDTH));
-    } catch {
-      /* ignore */
-    }
-  };
 
   const handleSplitDragStart = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -876,65 +702,6 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       document.removeEventListener('visibilitychange', onFocusOrVisible);
     };
   }, [watchedLocalPath, node.id, node.title, clearLocalMdConflict, setLocalMdConflict, persistMarkdown, showTip]);
-
-  // 桌面端预览自动解析本地 Markdown 相对路径图片（./assets/xxx.png 等）
-  useEffect(() => {
-    if (!localLink?.localPath || !previewBodyRef.current) return;
-    let cancelled = false;
-    const imgs = Array.from(previewBodyRef.current.querySelectorAll('img'));
-    for (const img of imgs) {
-      const rawSrc = img.getAttribute('src') || '';
-      if (!rawSrc || /^(https?:|data:|blob:|\/api\/)/i.test(rawSrc)) continue;
-      void readLocalRelativeImage(localLink.localPath, rawSrc).then((asset) => {
-        if (cancelled || !asset) return;
-        img.setAttribute('data-local-rel-src', rawSrc);
-        img.setAttribute('src', asset.dataUrl);
-      });
-    }
-    return () => {
-      cancelled = true;
-    };
-  }, [localLink?.localPath, renderedHtml, viewMode]);
-
-  // 为预览中的非 Mermaid 代码块注入语言标签与一键复制按钮
-  useEffect(() => {
-    const root = previewBodyRef.current;
-    if (!root) return;
-    const pres = Array.from(root.querySelectorAll('pre'));
-    for (const pre of pres) {
-      const code = pre.querySelector('code');
-      if (!code) continue;
-      if (code.classList.contains('language-mermaid') || pre.closest('.mermaid-preview-card')) continue;
-      if (pre.querySelector('.yunshu-code-copy-bar')) continue;
-
-      pre.style.position = 'relative';
-      const langMatch = code.className.match(/language-([a-z0-9_+-]+)/i);
-      const lang = langMatch ? langMatch[1] : 'text';
-      const bar = document.createElement('div');
-      bar.className =
-        'yunshu-code-copy-bar absolute top-2 right-2 flex items-center gap-1.5 px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-200 text-[10px] select-none';
-      const langSpan = document.createElement('span');
-      langSpan.className = 'uppercase opacity-75 font-mono';
-      langSpan.textContent = lang;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-white font-medium cursor-pointer';
-      btn.textContent = '复制';
-      btn.onclick = (e) => {
-        e.stopPropagation();
-        const text = code.textContent || '';
-        void navigator.clipboard.writeText(text).then(() => {
-          btn.textContent = '已复制';
-          window.setTimeout(() => {
-            btn.textContent = '复制';
-          }, 1500);
-        });
-      };
-      bar.appendChild(langSpan);
-      bar.appendChild(btn);
-      pre.appendChild(bar);
-    }
-  }, [renderedHtml, viewMode]);
 
   const handleUploadLocalImagesToCloud = async () => {
     if (!localLink?.localPath) return;
@@ -1743,76 +1510,24 @@ ${bodyHtml}
 
       {/* 主工作区：左侧目录大纲 + 纯文本 / 左右分屏 / 纯预览 */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
-        {/* 左侧目录大纲栏（有标题且展开时显示；移动端浮层抽屉，桌面端常驻侧栏） */}
+        {/* 左侧目录大纲栏（与本地 Markdown 共用统一目录组件） */}
         {loadedNodeId === node.id && hasOutline && tocOpen && (
-          <>
-            <div
-              className="md:hidden fixed inset-0 z-30 bg-black/35"
-              onClick={() => setTocOpen(false)}
-            />
-            <aside
-              aria-label="文档目录"
-              style={{ width: `${tocWidth}px` }}
-              className="fixed md:relative inset-y-0 left-0 z-40 md:z-auto max-w-[78vw] h-full shrink-0 border-r border-slate-200 dark:border-neutral-800 bg-slate-50/95 md:bg-slate-50/60 dark:bg-neutral-950 flex flex-col overflow-hidden shadow-xl md:shadow-none"
-            >
-              <div className="px-3 py-2 border-b border-slate-200/80 dark:border-neutral-800 flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200">
-                  <ListTree className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                  <span>目录</span>
-                  <span className="text-[10px] font-normal text-slate-400">({outline.length})</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={toggleTocOpen}
-                  className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-neutral-900"
-                  title="收起目录"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-              <nav className="flex-1 overflow-y-auto py-2 px-1.5 space-y-0.5">
-                {outline.map((item) => {
-                  const indent = Math.max(0, item.level - minHeadingLevel);
-                  const isActive = activeHeadingIdx === item.index;
-                  return (
-                    <button
-                      key={`${item.index}-${item.slug}`}
-                      type="button"
-                      onClick={() => jumpToHeading(item)}
-                      style={{ paddingLeft: `${10 + indent * 12}px` }}
-                      title={item.text}
-                      className={`w-full text-left pr-2.5 py-1.5 rounded-md text-xs leading-snug truncate transition-colors block ${
-                        isActive
-                          ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300 font-semibold'
-                          : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-neutral-900 hover:text-slate-900 dark:hover:text-slate-200'
-                      }`}
-                    >
-                      {item.text}
-                    </button>
-                  );
-                })}
-              </nav>
-              {/* 桌面端目录右侧拖拽调宽手柄（双击恢复默认 248px） */}
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="拖拽调整文档目录宽度"
-                onPointerDown={handleTocResizeStart}
-                onDoubleClick={handleResetTocWidth}
-                style={{ touchAction: 'none' }}
-                title="左右拖动调整目录宽度（双击恢复默认）"
-                className="hidden md:flex group absolute top-0 -right-[4px] bottom-0 w-[8px] z-20 cursor-col-resize items-center justify-center"
-              >
-                <div
-                  className={`h-full transition-all ${
-                    isResizingToc
-                      ? 'w-[3px] bg-blue-500'
-                      : 'w-[2px] bg-transparent group-hover:bg-blue-500/70'
-                  }`}
-                />
-              </div>
-            </aside>
-          </>
+          <MarkdownTocSidebar
+            outline={outline}
+            activeHeadingIdx={activeHeadingIdx}
+            onSelectHeading={jumpToHeading}
+            onClose={toggleTocOpen}
+            width={tocWidth}
+            onWidthChange={(w) => {
+              latestTocWidthRef.current = w;
+              setTocWidth(w);
+              try {
+                localStorage.setItem(MD_TOC_WIDTH_KEY, String(w));
+              } catch {
+                /* ignore */
+              }
+            }}
+          />
         )}
 
         <div ref={splitContainerRef} className="flex-1 min-w-0 min-h-0 flex overflow-hidden relative">
@@ -1950,20 +1665,21 @@ ${bodyHtml}
               />
             )}
 
-            {/* 实时预览面板 */}
+            {/* 实时预览面板（与本地 Markdown 共用统一渲染组件） */}
             {(viewMode === 'preview' || viewMode === 'split') && (
-              <div
-                ref={previewScrollRef}
-                onClick={handlePreviewClick}
+              <MarkdownPreviewPane
+                markdown={markdown}
+                theme={theme}
+                localBasePath={localLink?.localPath}
+                scrollRef={previewScrollRef}
+                bodyRef={previewBodyRef}
                 onScroll={handlePreviewScroll}
-                className="flex-1 min-w-0 h-full overflow-auto bg-white dark:bg-black"
-              >
-                <div
-                  ref={previewBodyRef}
-                  className="md-preview w-full max-w-none px-5 sm:px-8 lg:px-10 py-5"
-                  dangerouslySetInnerHTML={{ __html: renderedHtml }}
-                />
-              </div>
+                onOpenLightbox={setLightbox}
+                onCustomClick={(e) => {
+                  handlePreviewClick(e);
+                  return true;
+                }}
+              />
             )}
           </>
         )}
