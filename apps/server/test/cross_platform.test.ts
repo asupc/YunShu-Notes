@@ -520,3 +520,92 @@ test('P1/P2: 反向链接、标签聚合与 PDF/Word 断点续读', async () => 
   assert.equal(getProg.json().progress.page, 12);
   assert.equal(getProg.json().progress.headingText, '第三章');
 });
+
+
+test('VS Code 风格高级搜索（Aa/全词/正则/包含排除/按行匹配）与跨文档替换', async () => {
+  const folderRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: { title: 'Frontend', nodeType: 'folder', section: 'notes' },
+  });
+  assert.equal(folderRes.statusCode, 200);
+  const folderId = folderRes.json().node.id as string;
+
+  const docA = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: {
+      parentId: folderId,
+      title: 'api-client.md',
+      nodeType: 'markdown',
+      section: 'notes',
+      plainText: 'line1: fetchUser\nline2: fetchUserList\nline3: FetchUser TODO-42',
+    },
+  });
+  assert.equal(docA.statusCode, 200);
+  const docAId = docA.json().node.id as string;
+
+  const exactRes = await app.inject({
+    method: 'GET',
+    url: '/api/v1/search?q=fetchUser&caseSensitive=1&wholeWord=1&include=Frontend',
+    headers: authHeaders(),
+  });
+  assert.equal(exactRes.statusCode, 200, exactRes.body);
+  const exactJson = exactRes.json() as {
+    hits: Array<{ id: string; matchCount: number; matches: Array<{ line: number }> }>;
+  };
+  const hitA = exactJson.hits.find((h) => h.id === docAId);
+  assert.ok(hitA, '应命中 api-client.md');
+  assert.equal(hitA!.matchCount, 1);
+  assert.equal(hitA!.matches[0].line, 1);
+
+  const regexRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/search?q=${encodeURIComponent('TODO-\\d+')}&regex=1`,
+    headers: authHeaders(),
+  });
+  assert.equal(regexRes.statusCode, 200, regexRes.body);
+  const rxHit = (regexRes.json().hits as Array<{ id: string; matches: Array<{ line: number }> }>).find(
+    (h) => h.id === docAId
+  );
+  assert.ok(rxHit, '正则应命中 TODO-42');
+  assert.equal(rxHit!.matches[0].line, 3);
+
+  const excludedRes = await app.inject({
+    method: 'GET',
+    url: '/api/v1/search?q=fetchUser&exclude=Frontend',
+    headers: authHeaders(),
+  });
+  assert.equal(excludedRes.statusCode, 200);
+  assert.ok(!(excludedRes.json().hits as Array<{ id: string }>).some((h) => h.id === docAId));
+
+  const repRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/search/replace',
+    headers: authHeaders(),
+    payload: {
+      query: 'fetchUser',
+      replaceWith: 'loadUser',
+      caseSensitive: true,
+      wholeWord: true,
+      regex: false,
+      nodeIds: [docAId],
+    },
+  });
+  assert.equal(repRes.statusCode, 200, repRes.body);
+  assert.equal(repRes.json().replacedFiles, 1);
+  assert.equal(repRes.json().replacedCount, 1);
+
+  const afterNode = await app.inject({
+    method: 'GET',
+    url: `/api/v1/nodes/${docAId}`,
+    headers: authHeaders(),
+  });
+  assert.equal(afterNode.statusCode, 200);
+  const plainAfter = afterNode.json().plainText as string;
+  assert.ok(plainAfter.includes('line1: loadUser'));
+  assert.ok(plainAfter.includes('line2: fetchUserList'));
+  assert.ok(plainAfter.includes('line3: FetchUser'));
+});

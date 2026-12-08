@@ -116,6 +116,13 @@ export interface FileAccessUrls {
   previewStatus: PreviewStatus;
 }
 
+export interface SearchLineMatch {
+  line: number;
+  text: string;
+  matchStart: number;
+  matchEnd: number;
+}
+
 export interface SearchHit {
   id: string;
   title: string;
@@ -123,6 +130,15 @@ export interface SearchHit {
   breadcrumb: string[];
   snippet: string;
   updatedAt: string;
+  matchCount?: number;
+  matches?: SearchLineMatch[];
+}
+
+export interface SearchResponse {
+  hits: SearchHit[];
+  totalMatches?: number;
+  totalFiles?: number;
+  regexError?: string;
 }
 
 export interface ImportJobState {

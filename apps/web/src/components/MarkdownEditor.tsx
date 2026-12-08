@@ -50,7 +50,7 @@ import { formatFileSize } from './FileAttachmentExtension';
 import { isCodeOrPlainTextFileName, loadAppSettings } from '../lib/appSettings';
 import { handleYunshuUri } from '../lib/deepLink';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
-import { DocumentFindBar } from './DocumentFindBar';
+import { buildDocumentFindRegExp, DocumentFindBar, type FindMatchOptions } from './DocumentFindBar';
 import { KnowledgeFooterBar } from './KnowledgeFooterBar';
 import { MediaLightbox } from './MediaLightbox';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
@@ -1151,27 +1151,35 @@ ${bodyHtml}
     }, 300);
   };
 
-  const handleReplaceCurrent = (find: string, replaceWith: string, caseSensitive: boolean, activeIndex: number) => {
+  const handleReplaceCurrent = (
+    find: string,
+    replaceWith: string,
+    caseSensitive: boolean,
+    activeIndex: number,
+    opts?: FindMatchOptions
+  ) => {
     if (!find) return false;
+    const matchOpts: FindMatchOptions = opts ?? { caseSensitive, wholeWord: false, useRegexp: false };
+    const { re } = buildDocumentFindRegExp(find, matchOpts);
+    if (!re) return false;
     const src = latestMarkdownRef.current;
-    const hay = caseSensitive ? src : src.toLowerCase();
-    const needle = caseSensitive ? find : find.toLowerCase();
-    let idx = -1;
-    let from = 0;
-    let count = 0;
-    while (true) {
-      const found = hay.indexOf(needle, from);
-      if (found === -1) break;
-      if (count === activeIndex) {
-        idx = found;
-        break;
+    const matches: Array<{ start: number; end: number; raw: string }> = [];
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src)) !== null) {
+      if (m[0].length === 0) {
+        re.lastIndex += 1;
+        if (re.lastIndex > src.length) break;
+        continue;
       }
-      count += 1;
-      from = found + needle.length;
+      matches.push({ start: m.index, end: m.index + m[0].length, raw: m[0] });
     }
-    if (idx === -1) idx = hay.indexOf(needle);
-    if (idx === -1) return false;
-    const next = src.slice(0, idx) + replaceWith + src.slice(idx + find.length);
+    if (matches.length === 0) return false;
+    const target = matches[activeIndex] ?? matches[0];
+    const replacement = matchOpts.useRegexp
+      ? target.raw.replace(new RegExp(re.source, matchOpts.caseSensitive ? 'u' : 'iu'), replaceWith)
+      : replaceWith;
+    const next = src.slice(0, target.start) + replacement + src.slice(target.end);
     setMarkdown(next);
     latestMarkdownRef.current = next;
     dirtyRef.current = true;
@@ -1180,14 +1188,21 @@ ${bodyHtml}
     return true;
   };
 
-  const handleReplaceAll = (find: string, replaceWith: string, caseSensitive: boolean) => {
+  const handleReplaceAll = (
+    find: string,
+    replaceWith: string,
+    caseSensitive: boolean,
+    opts?: FindMatchOptions
+  ) => {
     if (!find) return 0;
+    const matchOpts: FindMatchOptions = opts ?? { caseSensitive, wholeWord: false, useRegexp: false };
+    const { re } = buildDocumentFindRegExp(find, matchOpts);
+    if (!re) return 0;
     const src = latestMarkdownRef.current;
-    const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
     const matches = src.match(re);
     if (!matches || matches.length === 0) return 0;
-    const next = src.replace(re, () => replaceWith);
+    re.lastIndex = 0;
+    const next = matchOpts.useRegexp ? src.replace(re, replaceWith) : src.replace(re, () => replaceWith);
     setMarkdown(next);
     latestMarkdownRef.current = next;
     dirtyRef.current = true;

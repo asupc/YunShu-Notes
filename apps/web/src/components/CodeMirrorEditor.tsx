@@ -147,7 +147,9 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   const [replaceText, setReplaceText] = useState('');
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
   const [useRegexp, setUseRegexp] = useState(false);
+  const [regexInvalid, setRegexInvalid] = useState(false);
   const [matchStats, setMatchStats] = useState<{ active: number; total: number }>({ active: 0, total: 0 });
   const syncingExternalRef = useRef(false);
   const [cursorInfo, setCursorInfo] = useState<{ line: number; col: number; lines: number; chars: number }>({
@@ -158,21 +160,29 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   });
 
   const syncSearchToView = useCallback(
-    (q: string, rep: string, cs: boolean, re: boolean) => {
+    (q: string, rep: string, cs: boolean, ww: boolean, re: boolean) => {
       const view = viewRef.current;
       if (!view) return;
       const sq = new SearchQuery({
         search: q,
         replace: rep,
         caseSensitive: cs,
+        wholeWord: ww,
         regexp: re,
       });
       view.dispatch({ effects: setSearchQuery.of(sq) });
 
-      if (!q || !sq.valid) {
+      if (!q) {
+        setRegexInvalid(false);
         setMatchStats({ active: 0, total: 0 });
         return;
       }
+      if (!sq.valid) {
+        setRegexInvalid(true);
+        setMatchStats({ active: 0, total: 0 });
+        return;
+      }
+      setRegexInvalid(false);
 
       const cursor = sq.getCursor(view.state.doc);
       const selFrom = view.state.selection.main.from;
@@ -230,18 +240,24 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
           },
           {
             key: 'Mod-f',
-            run: () => {
-              searchInputRef.current?.focus();
-              searchInputRef.current?.select();
+            run: (v) => {
+              const sel = v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to);
+              if (sel && !sel.includes('\n') && sel.length <= 120) setFindQuery(sel);
+              window.setTimeout(() => {
+                searchInputRef.current?.focus();
+                searchInputRef.current?.select();
+              }, 10);
               return true;
             },
           },
           {
             key: 'Mod-h',
-            run: () => {
+            run: (v) => {
+              const sel = v.state.sliceDoc(v.state.selection.main.from, v.state.selection.main.to);
+              if (sel && !sel.includes('\n') && sel.length <= 120) setFindQuery(sel);
               setReplaceOpen(true);
               window.setTimeout(() => {
-                if (!searchInputRef.current?.value) searchInputRef.current?.focus();
+                if (!sel && !searchInputRef.current?.value) searchInputRef.current?.focus();
                 else {
                   replaceInputRef.current?.focus();
                   replaceInputRef.current?.select();
@@ -277,18 +293,30 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     const view = new EditorView({ state, parent: host });
     viewRef.current = view;
 
+    const pickViewSel = (): string => {
+      const curView = viewRef.current;
+      if (!curView) return '';
+      const sel = curView.state.sliceDoc(curView.state.selection.main.from, curView.state.selection.main.to);
+      return sel && !sel.includes('\n') && sel.length <= 120 ? sel : '';
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         e.stopPropagation();
-        searchInputRef.current?.focus();
-        searchInputRef.current?.select();
+        const sel = pickViewSel();
+        if (sel) setFindQuery(sel);
+        window.setTimeout(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        }, 10);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'h' && !readOnly) {
         e.preventDefault();
         e.stopPropagation();
+        const sel = pickViewSel();
+        if (sel) setFindQuery(sel);
         setReplaceOpen(true);
         window.setTimeout(() => {
-          if (!searchInputRef.current?.value) searchInputRef.current?.focus();
+          if (!sel && !searchInputRef.current?.value) searchInputRef.current?.focus();
           else {
             replaceInputRef.current?.focus();
             replaceInputRef.current?.select();
@@ -297,9 +325,29 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
       }
     };
     const onFindInDoc = (ev: Event) => {
-      const q = (ev as CustomEvent<{ query?: string }>).detail?.query;
-      if (q && q.trim()) {
-        setFindQuery(q.trim());
+      const detail = (
+        ev as CustomEvent<{
+          query?: string;
+          line?: number;
+          caseSensitive?: boolean;
+          wholeWord?: boolean;
+          regex?: boolean;
+        }>
+      ).detail;
+      if (typeof detail?.caseSensitive === 'boolean') setCaseSensitive(detail.caseSensitive);
+      if (typeof detail?.wholeWord === 'boolean') setWholeWord(detail.wholeWord);
+      if (typeof detail?.regex === 'boolean') setUseRegexp(detail.regex);
+      if (detail?.query && detail.query.trim()) {
+        setFindQuery(detail.query);
+      }
+      if (typeof detail?.line === 'number' && detail.line > 0 && viewRef.current) {
+        const doc = viewRef.current.state.doc;
+        const safeLine = Math.min(Math.max(1, detail.line), doc.lines);
+        const lineObj = doc.line(safeLine);
+        viewRef.current.dispatch({
+          selection: { anchor: lineObj.from },
+          effects: EditorView.scrollIntoView(lineObj.from, { y: 'center' }),
+        });
       }
       searchInputRef.current?.focus();
     };
@@ -388,29 +436,29 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
 
   // 搜索词或选项变化时同步高亮与匹配计数
   useEffect(() => {
-    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
-  }, [findQuery, replaceText, caseSensitive, useRegexp, value, syncSearchToView]);
+    syncSearchToView(findQuery, replaceText, caseSensitive, wholeWord, useRegexp);
+  }, [findQuery, replaceText, caseSensitive, wholeWord, useRegexp, value, syncSearchToView]);
 
   const handleFindStep = (dir: 1 | -1) => {
     const view = viewRef.current;
-    if (!view || !findQuery) return;
+    if (!view || !findQuery || regexInvalid) return;
     if (dir === 1) findNext(view);
     else findPrevious(view);
-    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
+    syncSearchToView(findQuery, replaceText, caseSensitive, wholeWord, useRegexp);
   };
 
   const handleReplaceCurrent = () => {
     const view = viewRef.current;
-    if (!view || !findQuery || readOnly) return;
+    if (!view || !findQuery || readOnly || regexInvalid) return;
     replaceNext(view);
-    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
+    syncSearchToView(findQuery, replaceText, caseSensitive, wholeWord, useRegexp);
   };
 
   const handleReplaceAll = () => {
     const view = viewRef.current;
-    if (!view || !findQuery || readOnly) return;
+    if (!view || !findQuery || readOnly || regexInvalid) return;
     replaceAll(view);
-    syncSearchToView(findQuery, replaceText, caseSensitive, useRegexp);
+    syncSearchToView(findQuery, replaceText, caseSensitive, wholeWord, useRegexp);
   };
 
   return (
@@ -418,7 +466,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
       {/* 统一中文紧凑搜索与替换栏（固定常驻，保留 Ctrl+F / Ctrl+H） */}
       <div className="px-3 py-1.5 border-b border-slate-200 dark:border-neutral-800 bg-slate-50/80 dark:bg-neutral-950 flex items-center justify-between gap-2 flex-wrap shrink-0">
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="inline-flex items-center gap-1 px-2 py-0.5 h-7 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-black focus-within:border-blue-500 transition-colors">
+          <div className={`inline-flex items-center gap-1 px-2 py-0.5 h-7 rounded-md border bg-white dark:bg-black transition-colors ${regexInvalid ? 'border-red-500' : 'border-slate-200 dark:border-neutral-800 focus-within:border-blue-500'}`}>
             <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <input
               ref={searchInputRef}
@@ -447,9 +495,21 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
                   ? 'bg-blue-600 text-white'
                   : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
               }`}
-              title="区分大小写"
+              title="区分大小写 (Aa)"
             >
               Aa
+            </button>
+            <button
+              type="button"
+              onClick={() => setWholeWord((v) => !v)}
+              className={`px-1 py-0.5 rounded text-[10px] font-mono font-semibold underline decoration-dotted shrink-0 transition-colors ${
+                wholeWord
+                  ? 'bg-blue-600 text-white'
+                  : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+              }`}
+              title="全词匹配 (ab)"
+            >
+              ab
             </button>
             <button
               type="button"
@@ -479,8 +539,10 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
             )}
             {findQuery !== '' && (
               <>
-                <span className="text-[10px] font-mono text-slate-400 dark:text-neutral-500 shrink-0 tabular-nums px-0.5">
-                  {matchStats.total > 0
+                <span className={`text-[10px] font-mono shrink-0 tabular-nums px-0.5 ${regexInvalid ? 'text-red-500' : 'text-slate-400 dark:text-neutral-500'}`}>
+                  {regexInvalid
+                    ? 'Err'
+                    : matchStats.total > 0
                     ? `${matchStats.active > 0 ? matchStats.active : 1}/${matchStats.total}${matchStats.total >= 5000 ? '+' : ''}`
                     : '0/0'}
                 </span>

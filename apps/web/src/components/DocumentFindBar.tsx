@@ -1,6 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronUp, Replace, Search, X } from 'lucide-react';
 
+export interface FindMatchOptions {
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  useRegexp: boolean;
+}
+
 interface DocumentFindBarProps {
   /** DOM 预览/富文本容器（支持多块画布或 Markdown 预览区） */
   containerRef: React.RefObject<HTMLElement | null>;
@@ -12,13 +18,40 @@ interface DocumentFindBarProps {
   contentKey?: string | number;
   placeholder?: string;
   /** 可选：替换当前匹配项 */
-  onReplaceCurrent?: (find: string, replaceWith: string, caseSensitive: boolean, activeIndex: number) => boolean | void;
+  onReplaceCurrent?: (
+    find: string,
+    replaceWith: string,
+    caseSensitive: boolean,
+    activeIndex: number,
+    opts?: FindMatchOptions
+  ) => boolean | void;
   /** 可选：替换全部匹配项，返回替换数量 */
-  onReplaceAll?: (find: string, replaceWith: string, caseSensitive: boolean) => number | void;
+  onReplaceAll?: (
+    find: string,
+    replaceWith: string,
+    caseSensitive: boolean,
+    opts?: FindMatchOptions
+  ) => number | void;
 }
 
 const HIGHLIGHT_ALL = 'yunshu-find-all';
 const HIGHLIGHT_ACTIVE = 'yunshu-find-active';
+
+export function buildDocumentFindRegExp(
+  rawQuery: string,
+  opts: FindMatchOptions
+): { re: RegExp | null; error?: string } {
+  if (!rawQuery) return { re: null };
+  let source = opts.useRegexp ? rawQuery : rawQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (opts.wholeWord) {
+    source = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
+  }
+  try {
+    return { re: new RegExp(source, opts.caseSensitive ? 'gu' : 'giu') };
+  } catch (err) {
+    return { re: null, error: err instanceof Error ? err.message : '正则表达式语法错误' };
+  }
+}
 
 function clearCssHighlights() {
   const hl = (CSS as unknown as { highlights?: Map<string, unknown> }).highlights;
@@ -47,9 +80,7 @@ function applyCssHighlights(ranges: Range[], activeIdx: number) {
   }
 }
 
-function collectDomRanges(root: HTMLElement, query: string, caseSensitive: boolean): Range[] {
-  const q = caseSensitive ? query : query.toLowerCase();
-  if (!q) return [];
+function collectDomRanges(root: HTMLElement, re: RegExp): Range[] {
   const ranges: Range[] = [];
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
@@ -63,35 +94,39 @@ function collectDomRanges(root: HTMLElement, query: string, caseSensitive: boole
   });
 
   let cur = walker.nextNode();
-  while (cur) {
+  while (cur && ranges.length < 5000) {
     const text = cur.textContent || '';
-    const hay = caseSensitive ? text : text.toLowerCase();
-    let idx = hay.indexOf(q);
-    while (idx !== -1) {
+    re.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(text)) !== null) {
+      if (m[0].length === 0) {
+        re.lastIndex += 1;
+        if (re.lastIndex > text.length) break;
+        continue;
+      }
       const range = document.createRange();
-      range.setStart(cur, idx);
-      range.setEnd(cur, idx + q.length);
+      range.setStart(cur, m.index);
+      range.setEnd(cur, m.index + m[0].length);
       ranges.push(range);
-      idx = hay.indexOf(q, idx + q.length);
+      if (ranges.length >= 5000) break;
     }
     cur = walker.nextNode();
   }
   return ranges;
 }
 
-function collectTextOffsets(
-  text: string,
-  query: string,
-  caseSensitive: boolean
-): Array<{ start: number; end: number }> {
-  const q = caseSensitive ? query : query.toLowerCase();
-  if (!q) return [];
-  const hay = caseSensitive ? text : text.toLowerCase();
+function collectTextOffsets(text: string, re: RegExp): Array<{ start: number; end: number }> {
   const hits: Array<{ start: number; end: number }> = [];
-  let idx = hay.indexOf(q);
-  while (idx !== -1) {
-    hits.push({ start: idx, end: idx + q.length });
-    idx = hay.indexOf(q, idx + q.length);
+  re.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      if (re.lastIndex > text.length) break;
+      continue;
+    }
+    hits.push({ start: m.index, end: m.index + m[0].length });
+    if (hits.length >= 5000) break;
   }
   return hits;
 }
@@ -109,6 +144,9 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
   const [replaceText, setReplaceText] = useState('');
   const [replaceOpen, setReplaceOpen] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [useRegexp, setUseRegexp] = useState(false);
+  const [regexError, setRegexError] = useState<string | null>(null);
   const [matchCount, setMatchCount] = useState(0);
   const [activeIndex, setActiveIndex] = useState(-1);
 
@@ -116,22 +154,42 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
   const replaceInputRef = useRef<HTMLInputElement>(null);
   const domRangesRef = useRef<Range[]>([]);
   const textHitsRef = useRef<Array<{ start: number; end: number }>>([]);
+  const pendingTargetLineRef = useRef<number | null>(null);
   const canReplace = Boolean(onReplaceCurrent || onReplaceAll);
 
-  // 保留 Ctrl+F / Cmd+F 聚焦搜索，Ctrl+H / Cmd+H 展开替换行，支持全局搜索跳转高亮
+  const pickSelectedText = useCallback((): string => {
+    if (textMode && textareaRef?.current) {
+      const ta = textareaRef.current;
+      if (ta.selectionEnd > ta.selectionStart) {
+        const sel = ta.value.slice(ta.selectionStart, ta.selectionEnd);
+        if (sel && !sel.includes('\n') && sel.length <= 120) return sel;
+      }
+    }
+    const sel = window.getSelection()?.toString() || '';
+    if (sel && !sel.includes('\n') && sel.length <= 120) return sel;
+    return '';
+  }, [textMode, textareaRef]);
+
+  // Ctrl+F / Ctrl+H 自动带入当前选中文本（对齐 VS Code），并支持全局搜索带行号与选项跳转
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         e.stopPropagation();
-        inputRef.current?.focus();
-        inputRef.current?.select();
+        const selected = pickSelectedText();
+        if (selected) setQuery(selected);
+        window.setTimeout(() => {
+          inputRef.current?.focus();
+          inputRef.current?.select();
+        }, 10);
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === 'h' && canReplace) {
         e.preventDefault();
         e.stopPropagation();
+        const selected = pickSelectedText();
+        if (selected) setQuery(selected);
         setReplaceOpen(true);
         window.setTimeout(() => {
-          if (!inputRef.current?.value) {
+          if (!selected && !inputRef.current?.value) {
             inputRef.current?.focus();
           } else {
             replaceInputRef.current?.focus();
@@ -141,9 +199,23 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
       }
     };
     const onFindInDoc = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ query?: string }>).detail;
+      const detail = (
+        ev as CustomEvent<{
+          query?: string;
+          line?: number;
+          caseSensitive?: boolean;
+          wholeWord?: boolean;
+          regex?: boolean;
+        }>
+      ).detail;
+      if (typeof detail?.caseSensitive === 'boolean') setCaseSensitive(detail.caseSensitive);
+      if (typeof detail?.wholeWord === 'boolean') setWholeWord(detail.wholeWord);
+      if (typeof detail?.regex === 'boolean') setUseRegexp(detail.regex);
+      if (typeof detail?.line === 'number' && detail.line > 0) {
+        pendingTargetLineRef.current = detail.line;
+      }
       if (detail?.query && detail.query.trim()) {
-        setQuery(detail.query.trim());
+        setQuery(detail.query);
       }
     };
     window.addEventListener('keydown', onKeyDown, true);
@@ -152,7 +224,7 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('yunshu-find-in-doc', onFindInDoc);
     };
-  }, [canReplace]);
+  }, [canReplace, pickSelectedText]);
 
   useEffect(() => () => clearCssHighlights(), []);
 
@@ -169,12 +241,8 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
         const totalLines = Math.max(1, ta.value.split('\n').length);
         const ratio = totalLines > 1 ? beforeLines / (totalLines - 1) : 0;
         ta.scrollTop = Math.max(0, ratio * (ta.scrollHeight - ta.clientHeight) - 80);
-        if (stealFocus) {
-          ta.focus();
-          ta.setSelectionRange(hit.start, hit.end);
-        } else {
-          ta.setSelectionRange(hit.start, hit.end);
-        }
+        if (stealFocus) ta.focus();
+        ta.setSelectionRange(hit.start, hit.end);
         return;
       }
 
@@ -210,18 +278,40 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
       textHitsRef.current = [];
       setMatchCount(0);
       setActiveIndex(-1);
+      setRegexError(null);
       clearCssHighlights();
       return;
     }
 
+    const { re, error } = buildDocumentFindRegExp(trimmed, { caseSensitive, wholeWord, useRegexp });
+    if (!re) {
+      domRangesRef.current = [];
+      textHitsRef.current = [];
+      setMatchCount(0);
+      setActiveIndex(-1);
+      setRegexError(error || '正则无效');
+      clearCssHighlights();
+      return;
+    }
+    setRegexError(null);
+
     if (textMode && textareaRef?.current) {
       clearCssHighlights();
-      const hits = collectTextOffsets(textareaRef.current.value, trimmed, caseSensitive);
+      const textVal = textareaRef.current.value;
+      const hits = collectTextOffsets(textVal, re);
       textHitsRef.current = hits;
       domRangesRef.current = [];
       setMatchCount(hits.length);
       if (hits.length > 0) {
-        const nextIdx = activeIndex >= 0 && activeIndex < hits.length ? activeIndex : 0;
+        let nextIdx = activeIndex >= 0 && activeIndex < hits.length ? activeIndex : 0;
+        if (pendingTargetLineRef.current !== null) {
+          const targetLine = pendingTargetLineRef.current;
+          pendingTargetLineRef.current = null;
+          const byLine = hits.findIndex(
+            (h) => textVal.slice(0, h.start).split('\n').length === targetLine
+          );
+          if (byLine >= 0) nextIdx = byLine;
+        }
         setActiveIndex(nextIdx);
         focusMatch(nextIdx, false);
       } else {
@@ -239,7 +329,7 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
       return;
     }
 
-    const ranges = collectDomRanges(root, trimmed, caseSensitive);
+    const ranges = collectDomRanges(root, re);
     domRangesRef.current = ranges;
     textHitsRef.current = [];
     setMatchCount(ranges.length);
@@ -253,7 +343,7 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
       setActiveIndex(-1);
       clearCssHighlights();
     }
-  }, [query, caseSensitive, textMode, contentKey, containerRef, textareaRef, focusMatch]);
+  }, [query, caseSensitive, wholeWord, useRegexp, textMode, contentKey, containerRef, textareaRef, focusMatch]);
 
   const handleStep = (delta: number) => {
     if (matchCount === 0) return;
@@ -261,10 +351,19 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
     focusMatch(next, false);
   };
 
+  const matchOpts: FindMatchOptions = { caseSensitive, wholeWord, useRegexp };
+
   return (
     <div className="relative inline-flex items-center shrink-0">
-      <div className="inline-flex items-center gap-1 px-2 py-0.5 h-7 rounded-md border border-slate-200 dark:border-neutral-800 bg-slate-50/90 dark:bg-neutral-900/90 focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-neutral-950 transition-colors shrink-0">
-        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+      <div
+        className={`inline-flex items-center gap-0.5 px-2 py-0.5 h-7 rounded-md border bg-slate-50/90 dark:bg-neutral-900/90 transition-colors shrink-0 ${
+          regexError
+            ? 'border-red-500'
+            : 'border-slate-200 dark:border-neutral-800 focus-within:border-blue-500 focus-within:bg-white dark:focus-within:bg-neutral-950'
+        }`}
+        title={regexError ? `正则语法错误：${regexError}` : undefined}
+      >
+        <Search className="w-3.5 h-3.5 text-slate-400 shrink-0 mr-0.5" />
         <input
           ref={inputRef}
           type="text"
@@ -292,9 +391,33 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
               ? 'bg-blue-600 text-white'
               : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
           }`}
-          title="区分大小写"
+          title="区分大小写 (Aa)"
         >
           Aa
+        </button>
+        <button
+          type="button"
+          onClick={() => setWholeWord((v) => !v)}
+          className={`px-1 py-0.5 rounded text-[10px] font-mono font-semibold underline decoration-dotted shrink-0 transition-colors ${
+            wholeWord
+              ? 'bg-blue-600 text-white'
+              : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+          }`}
+          title="全词匹配 (ab)"
+        >
+          ab
+        </button>
+        <button
+          type="button"
+          onClick={() => setUseRegexp((v) => !v)}
+          className={`px-1 py-0.5 rounded text-[10px] font-mono font-semibold shrink-0 transition-colors ${
+            useRegexp
+              ? 'bg-blue-600 text-white'
+              : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800'
+          }`}
+          title="使用正则表达式 (.*)"
+        >
+          .*
         </button>
         {canReplace && (
           <button
@@ -312,8 +435,8 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
         )}
         {query.trim() !== '' && (
           <>
-            <span className="text-[10px] font-mono text-slate-400 dark:text-neutral-500 shrink-0 tabular-nums">
-              {matchCount > 0 ? `${activeIndex + 1}/${matchCount}` : '0/0'}
+            <span className="text-[10px] font-mono text-slate-400 dark:text-neutral-500 shrink-0 tabular-nums px-0.5">
+              {regexError ? 'Err' : matchCount > 0 ? `${activeIndex + 1}/${matchCount}` : '0/0'}
             </span>
             <button
               type="button"
@@ -353,9 +476,9 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
             value={replaceText}
             onChange={(e) => setReplaceText(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && query && onReplaceCurrent) {
+              if (e.key === 'Enter' && query && !regexError && onReplaceCurrent) {
                 e.preventDefault();
-                onReplaceCurrent(query, replaceText, caseSensitive, Math.max(0, activeIndex));
+                onReplaceCurrent(query, replaceText, caseSensitive, Math.max(0, activeIndex), matchOpts);
               } else if (e.key === 'Escape') {
                 e.preventDefault();
                 setReplaceOpen(false);
@@ -367,8 +490,8 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
           {onReplaceCurrent && (
             <button
               type="button"
-              disabled={!query || matchCount === 0}
-              onClick={() => onReplaceCurrent(query, replaceText, caseSensitive, Math.max(0, activeIndex))}
+              disabled={!query || Boolean(regexError) || matchCount === 0}
+              onClick={() => onReplaceCurrent(query, replaceText, caseSensitive, Math.max(0, activeIndex), matchOpts)}
               className="px-2 py-1 text-[11px] font-medium rounded bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-40 whitespace-nowrap"
             >
               替换
@@ -377,8 +500,8 @@ export const DocumentFindBar: React.FC<DocumentFindBarProps> = ({
           {onReplaceAll && (
             <button
               type="button"
-              disabled={!query || matchCount === 0}
-              onClick={() => onReplaceAll(query, replaceText, caseSensitive)}
+              disabled={!query || Boolean(regexError) || matchCount === 0}
+              onClick={() => onReplaceAll(query, replaceText, caseSensitive, matchOpts)}
               className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-neutral-700 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-700 dark:text-slate-200 disabled:opacity-40 whitespace-nowrap"
             >
               全部替换

@@ -12,6 +12,7 @@ import type {
   BacklinkItem,
   ReadingProgress,
   SearchHit,
+  SearchResponse,
   TagSummary,
   ArchiveInboxResponse,
   InboxItem,
@@ -311,11 +312,45 @@ export const api = {
       method: 'DELETE',
     }),
 
-  search: (q: string, types?: string[]) => {
+  search: (
+    q: string,
+    opts?:
+      | string[]
+      | {
+          types?: string[];
+          caseSensitive?: boolean;
+          wholeWord?: boolean;
+          regex?: boolean;
+          include?: string;
+          exclude?: string;
+        }
+  ) => {
     const params = new URLSearchParams({ q });
-    if (types && types.length > 0) params.set('types', types.join(','));
-    return request<{ hits: SearchHit[] }>(`/api/v1/search?${params.toString()}`);
+    if (Array.isArray(opts)) {
+      if (opts.length > 0) params.set('types', opts.join(','));
+    } else if (opts) {
+      if (opts.types && opts.types.length > 0) params.set('types', opts.types.join(','));
+      if (opts.caseSensitive) params.set('caseSensitive', '1');
+      if (opts.wholeWord) params.set('wholeWord', '1');
+      if (opts.regex) params.set('regex', '1');
+      if (opts.include?.trim()) params.set('include', opts.include.trim());
+      if (opts.exclude?.trim()) params.set('exclude', opts.exclude.trim());
+    }
+    return request<SearchResponse>(`/api/v1/search?${params.toString()}`);
   },
+
+  searchReplace: (payload: {
+    query: string;
+    replaceWith: string;
+    caseSensitive?: boolean;
+    wholeWord?: boolean;
+    regex?: boolean;
+    nodeIds: string[];
+  }) =>
+    request<{ ok: boolean; replacedFiles: number; replacedCount: number; updatedNodeIds: string[] }>(
+      '/api/v1/search/replace',
+      { method: 'POST', body: JSON.stringify(payload) }
+    ),
 
   presignFile: (payload: {
     nodeId: string;

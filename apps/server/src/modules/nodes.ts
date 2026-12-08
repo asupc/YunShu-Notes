@@ -833,13 +833,132 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true, deletedCount: info.changes };
   });
 
-  // 全文检索（优先 SQLite FTS5 BM25 索引 + CJK 子串 LIKE 回退融合，按路径精准查祖先面包屑）
+  function escapeRegexStr(raw: string): string {
+    return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function buildSearchRegExp(
+    rawQuery: string,
+    opts: { caseSensitive: boolean; wholeWord: boolean; regex: boolean }
+  ): { re: RegExp | null; error?: string } {
+    if (!rawQuery) return { re: null };
+    let source = opts.regex ? rawQuery : escapeRegexStr(rawQuery);
+    if (opts.wholeWord) {
+      source = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
+    }
+    const flags = opts.caseSensitive ? 'gu' : 'giu';
+    try {
+      return { re: new RegExp(source, flags) };
+    } catch (err) {
+      return { re: null, error: err instanceof Error ? err.message : '正则表达式语法错误' };
+    }
+  }
+
+  function matchFilterList(fullPath: string, rawList: string): boolean {
+    const tokens = rawList
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (tokens.length === 0) return false;
+    const lowerPath = fullPath.toLowerCase();
+    for (const token of tokens) {
+      if (token.includes('*') || token.includes('?')) {
+        const globRe = new RegExp(
+          '^' +
+            token
+              .toLowerCase()
+              .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+              .replace(/\*/g, '.*')
+              .replace(/\?/g, '.') +
+            '$'
+        );
+        const fileName = lowerPath.split('/').pop() || lowerPath;
+        if (globRe.test(lowerPath) || globRe.test(fileName)) return true;
+      } else if (lowerPath.includes(token.toLowerCase())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function extractLineMatches(
+    text: string,
+    re: RegExp,
+    maxPerFile = 25
+  ): { matches: Array<{ line: number; text: string; matchStart: number; matchEnd: number }>; total: number } {
+    const matches: Array<{ line: number; text: string; matchStart: number; matchEnd: number }> = [];
+    let total = 0;
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    for (let i = 0; i < lines.length; i += 1) {
+      const lineText = lines[i];
+      if (!lineText) continue;
+      re.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(lineText)) !== null) {
+        const matchedStr = m[0];
+        if (matchedStr.length === 0) {
+          re.lastIndex += 1;
+          if (re.lastIndex > lineText.length) break;
+          continue;
+        }
+        total += 1;
+        if (matches.length < maxPerFile) {
+          const rawStart = m.index;
+          const rawEnd = m.index + matchedStr.length;
+          const winStart = Math.max(0, rawStart - 36);
+          const winEnd = Math.min(lineText.length, rawEnd + 72);
+          const prefix = winStart > 0 ? '…' : '';
+          const suffix = winEnd < lineText.length ? '…' : '';
+          const sliced = prefix + lineText.slice(winStart, winEnd) + suffix;
+          const offsetDelta = prefix.length - winStart;
+          matches.push({
+            line: i + 1,
+            text: sliced,
+            matchStart: rawStart + offsetDelta,
+            matchEnd: rawEnd + offsetDelta,
+          });
+        }
+      }
+    }
+    return { matches, total };
+  }
+
+  // 全文检索（VS Code 风格：支持 FTS5 + 区分大小写/全词匹配/正则/包含排除路径过滤 + 按行展开精确命中）
   app.get('/api/v1/search', async (req, reply) => {
     const auth = await requireAuth(req, reply);
     if (!auth) return;
-    const { q = '', types } = req.query as { q?: string; types?: string };
-    const keyword = q.trim();
-    if (!keyword) return { hits: [] };
+    const {
+      q = '',
+      types,
+      caseSensitive: csRaw,
+      wholeWord: wwRaw,
+      regex: rxRaw,
+      include = '',
+      exclude = '',
+    } = req.query as {
+      q?: string;
+      types?: string;
+      caseSensitive?: string;
+      wholeWord?: string;
+      regex?: string;
+      include?: string;
+      exclude?: string;
+    };
+    const keyword = q;
+    if (!keyword.trim()) return { hits: [], totalMatches: 0, totalFiles: 0 };
+
+    const caseSensitive = csRaw === '1' || csRaw === 'true';
+    const wholeWord = wwRaw === '1' || wwRaw === 'true';
+    const useRegex = rxRaw === '1' || rxRaw === 'true';
+
+    const { re: compiledRe, error: regexError } = buildSearchRegExp(keyword, {
+      caseSensitive,
+      wholeWord,
+      regex: useRegex,
+    });
+    if (!compiledRe) {
+      return { hits: [], totalMatches: 0, totalFiles: 0, regexError: regexError || '无效的搜索表达式' };
+    }
 
     const typeList = types
       ? types.split(',').filter((t) => ['folder', 'note', 'markdown', 'docx', 'xlsx', 'pdf'].includes(t))
@@ -859,56 +978,72 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
 
     const mergedMap = new Map<string, SearchRow>();
 
-    if (fts5Available) {
-      const ftsTokens = keyword
-        .split(/\s+/)
-        .map((t) => t.replace(/["'*^():-]/g, '').trim())
-        .filter(Boolean);
-      if (ftsTokens.length > 0) {
-        const ftsMatch = ftsTokens.map((t) => `"${t}"*`).join(' AND ');
-        try {
-          const ftsRows = db
-            .prepare(
-              `SELECT n.id, n.path, n.title, n.node_type, n.plain_text, n.updated_at
-               FROM nodes_fts f
-               JOIN nodes n ON n.id = f.node_id
-               WHERE f.user_id = ? AND n.user_id = ? AND n.is_deleted = 0
-                 AND nodes_fts MATCH ?
-                 ${typeClause}
-               ORDER BY bm25(nodes_fts, 4.0, 1.0), n.updated_at DESC
-               LIMIT 40`
-            )
-            .all(auth.userId, auth.userId, ftsMatch, ...typeList) as SearchRow[];
-          for (const r of ftsRows) mergedMap.set(r.id, r);
-        } catch {
-          // FTS5 语法异常时自动回退至 LIKE
-        }
-      }
-    }
-
-    if (mergedMap.size < 40) {
-      const pattern = `%${keyword}%`;
-      const likeRows = db
+    if (useRegex) {
+      // 正则模式直接拉取用户未删除文档做精确正则扫描（最多 500 篇）
+      const allRows = db
         .prepare(
           `SELECT n.id, n.path, n.title, n.node_type, n.plain_text, n.updated_at
            FROM nodes n
            WHERE n.user_id = ? AND n.is_deleted = 0
-             AND (n.title LIKE ? OR n.plain_text LIKE ?)
              ${typeClause}
-           ORDER BY (CASE WHEN n.title LIKE ? THEN 0 ELSE 1 END), n.updated_at DESC
-           LIMIT 40`
+           ORDER BY n.updated_at DESC
+           LIMIT 500`
         )
-        .all(auth.userId, pattern, pattern, ...typeList, pattern) as SearchRow[];
-      for (const r of likeRows) {
-        if (!mergedMap.has(r.id)) mergedMap.set(r.id, r);
+        .all(auth.userId, ...typeList) as SearchRow[];
+      for (const r of allRows) mergedMap.set(r.id, r);
+    } else {
+      const trimmed = keyword.trim();
+      if (fts5Available) {
+        const ftsTokens = trimmed
+          .split(/\s+/)
+          .map((t) => t.replace(/["'*^():-]/g, '').trim())
+          .filter(Boolean);
+        if (ftsTokens.length > 0) {
+          const ftsMatch = ftsTokens.map((t) => `"${t}"*`).join(' AND ');
+          try {
+            const ftsRows = db
+              .prepare(
+                `SELECT n.id, n.path, n.title, n.node_type, n.plain_text, n.updated_at
+                 FROM nodes_fts f
+                 JOIN nodes n ON n.id = f.node_id
+                 WHERE f.user_id = ? AND n.user_id = ? AND n.is_deleted = 0
+                   AND nodes_fts MATCH ?
+                   ${typeClause}
+                 ORDER BY bm25(nodes_fts, 4.0, 1.0), n.updated_at DESC
+                 LIMIT 80`
+              )
+              .all(auth.userId, auth.userId, ftsMatch, ...typeList) as SearchRow[];
+            for (const r of ftsRows) mergedMap.set(r.id, r);
+          } catch {
+            // FTS5 语法异常时自动回退至 LIKE
+          }
+        }
+      }
+
+      if (mergedMap.size < 80) {
+        const pattern = `%${trimmed}%`;
+        const likeRows = db
+          .prepare(
+            `SELECT n.id, n.path, n.title, n.node_type, n.plain_text, n.updated_at
+             FROM nodes n
+             WHERE n.user_id = ? AND n.is_deleted = 0
+               AND (n.title LIKE ? OR n.plain_text LIKE ?)
+               ${typeClause}
+             ORDER BY (CASE WHEN n.title LIKE ? THEN 0 ELSE 1 END), n.updated_at DESC
+             LIMIT 80`
+          )
+          .all(auth.userId, pattern, pattern, ...typeList, pattern) as SearchRow[];
+        for (const r of likeRows) {
+          if (!mergedMap.has(r.id)) mergedMap.set(r.id, r);
+        }
       }
     }
 
-    const rows = Array.from(mergedMap.values()).slice(0, 40);
+    const candidateRows = Array.from(mergedMap.values());
 
-    // 仅收集命中路径上的祖先 ID 一次主键查询
+    // 收集候选路径祖先标题，供面包屑与 include/exclude 过滤使用
     const ancestorIds = new Set<string>();
-    for (const r of rows) {
+    for (const r of candidateRows) {
       const parts = r.path.split('/').filter((seg) => seg && seg !== 'root' && seg !== r.id);
       for (const pid of parts) ancestorIds.add(pid);
     }
@@ -922,28 +1057,179 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
       for (const a of ancRows) titleMap.set(a.id, a.title);
     }
 
-    const hits = rows.map((r) => {
-      const lower = r.plain_text.toLowerCase();
-      const idx = lower.indexOf(keyword.toLowerCase());
-      const snippet =
-        idx >= 0
-          ? r.plain_text.slice(Math.max(0, idx - 24), idx + keyword.length + 56).replace(/\s+/g, ' ')
-          : r.plain_text.slice(0, 80).replace(/\s+/g, ' ');
+    const hasInclude = include.trim().length > 0;
+    const hasExclude = exclude.trim().length > 0;
+
+    const hits: Array<{
+      id: string;
+      title: string;
+      nodeType: NodeType;
+      breadcrumb: string[];
+      snippet: string;
+      updatedAt: string;
+      matchCount: number;
+      matches: Array<{ line: number; text: string; matchStart: number; matchEnd: number }>;
+    }> = [];
+
+    let totalMatches = 0;
+
+    for (const r of candidateRows) {
       const breadcrumb = r.path
         .split('/')
         .filter((seg) => seg && seg !== 'root' && seg !== r.id)
         .map((pid) => titleMap.get(pid))
         .filter((t): t is string => Boolean(t));
-      return {
+      const fullPath = [...breadcrumb, r.title].join('/');
+
+      if (hasInclude && !matchFilterList(fullPath, include)) continue;
+      if (hasExclude && matchFilterList(fullPath, exclude)) continue;
+
+      compiledRe.lastIndex = 0;
+      const titleMatched = compiledRe.test(r.title);
+      const { matches, total: bodyCount } = extractLineMatches(r.plain_text || '', compiledRe, 20);
+
+      if (!titleMatched && bodyCount === 0) continue;
+
+      const matchCount = bodyCount + (titleMatched && bodyCount === 0 ? 1 : 0);
+      totalMatches += matchCount;
+
+      const snippet =
+        matches.length > 0
+          ? matches[0].text
+          : (r.plain_text || '').slice(0, 80).replace(/\s+/g, ' ');
+
+      hits.push({
         id: r.id,
         title: r.title,
         nodeType: r.node_type,
         breadcrumb,
         snippet,
         updatedAt: r.updated_at,
-      };
-    });
+        matchCount,
+        matches,
+      });
 
-    return { hits };
+      if (hits.length >= 60) break;
+    }
+
+    return { hits, totalMatches, totalFiles: hits.length };
+  });
+
+  // 跨文档批量查找替换（VS Code Ctrl+Shift+H 风格，仅作用于 note / markdown 文本类节点）
+  app.post('/api/v1/search/replace', async (req, reply) => {
+    const auth = await requireAuth(req, reply);
+    if (!auth) return;
+    const body = (req.body || {}) as {
+      query?: string;
+      replaceWith?: string;
+      caseSensitive?: boolean;
+      wholeWord?: boolean;
+      regex?: boolean;
+      nodeIds?: string[];
+    };
+
+    const query = typeof body.query === 'string' ? body.query : '';
+    const replaceWith = typeof body.replaceWith === 'string' ? body.replaceWith : '';
+    const nodeIds = Array.isArray(body.nodeIds)
+      ? Array.from(new Set(body.nodeIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))).slice(0, 100)
+      : [];
+
+    if (!query) {
+      return reply.code(400).send({ error: '查找内容不能为空' });
+    }
+    if (nodeIds.length === 0) {
+      return reply.code(400).send({ error: '请至少选择一个需要替换的文档' });
+    }
+
+    const { re, error } = buildSearchRegExp(query, {
+      caseSensitive: Boolean(body.caseSensitive),
+      wholeWord: Boolean(body.wholeWord),
+      regex: Boolean(body.regex),
+    });
+    if (!re) {
+      return reply.code(400).send({ error: error || '无效的正则表达式' });
+    }
+
+    const placeholders = nodeIds.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT id, title, node_type, content_html, plain_text, note_revision
+         FROM nodes
+         WHERE user_id = ? AND is_deleted = 0 AND node_type IN ('markdown', 'note')
+           AND id IN (${placeholders})`
+      )
+      .all(auth.userId, ...nodeIds) as Array<{
+      id: string;
+      title: string;
+      node_type: NodeType;
+      content_html: string;
+      plain_text: string;
+      note_revision: number;
+    }>;
+
+    const now = new Date().toISOString();
+    const updatedNodeIds: string[] = [];
+    let replacedCount = 0;
+
+    const replaceHtmlTextNodes = (html: string, pattern: RegExp, rep: string): string => {
+      // 仅替换 HTML 标签外部的纯文本片段，避免破坏标签属性
+      return html.replace(/(^|>)([^<]+)(?=<|$)/g, (_full, gt: string, segment: string) => {
+        pattern.lastIndex = 0;
+        const nextSeg = body.regex ? segment.replace(pattern, rep) : segment.replace(pattern, () => rep);
+        return `${gt}${nextSeg}`;
+      });
+    };
+
+    const updateStmt = db.prepare(
+      `UPDATE nodes
+       SET content_html = ?, plain_text = ?, note_revision = note_revision + 1, updated_at = ?
+       WHERE id = ? AND user_id = ?`
+    );
+
+    const tx = db.transaction(() => {
+      for (const row of rows) {
+        const srcPlain = row.plain_text || '';
+        re.lastIndex = 0;
+        let fileCount = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(srcPlain)) !== null) {
+          if (m[0].length === 0) {
+            re.lastIndex += 1;
+            if (re.lastIndex > srcPlain.length) break;
+            continue;
+          }
+          fileCount += 1;
+        }
+        if (fileCount === 0) continue;
+
+        re.lastIndex = 0;
+        const nextPlain = body.regex
+          ? srcPlain.replace(re, replaceWith)
+          : srcPlain.replace(re, () => replaceWith);
+
+        let nextHtml = row.content_html || '';
+        if (row.node_type === 'note') {
+          nextHtml = replaceHtmlTextNodes(nextHtml, re, replaceWith);
+        } else {
+          // Markdown 节点前端优先读 plainText 原文，contentHtml 同步更新为转义后安全文本
+          nextHtml = `<pre><code>${nextPlain
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')}</code></pre>`;
+        }
+
+        updateStmt.run(nextHtml, nextPlain, now, row.id, auth.userId);
+        updatedNodeIds.push(row.id);
+        replacedCount += fileCount;
+      }
+    });
+    tx();
+
+    return {
+      ok: true,
+      replacedFiles: updatedNodeIds.length,
+      replacedCount,
+      updatedNodeIds,
+    };
   });
 }

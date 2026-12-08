@@ -333,10 +333,21 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') ||
-        ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f')
-      ) {
+      const selectedStr = (() => {
+        const s = window.getSelection()?.toString() || '';
+        return s && !s.includes('\n') && s.length <= 120 ? s : '';
+      })();
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        window.dispatchEvent(
+          new CustomEvent('yunshu-open-search-with-options', { detail: { query: selectedStr, replace: false } })
+        );
+      } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        window.dispatchEvent(
+          new CustomEvent('yunshu-open-search-with-options', { detail: { query: selectedStr, replace: true } })
+        );
+      } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
         e.preventDefault();
         setSearchOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {

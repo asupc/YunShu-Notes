@@ -48,7 +48,7 @@ import { useAppStore } from '../store/useAppStore';
 import { CanvasBlockEditor } from './CanvasBlockEditor';
 import { loadAppSettings } from '../lib/appSettings';
 import { handleYunshuUri } from '../lib/deepLink';
-import { DocumentFindBar } from './DocumentFindBar';
+import { buildDocumentFindRegExp, DocumentFindBar } from './DocumentFindBar';
 import { KnowledgeFooterBar } from './KnowledgeFooterBar';
 import { NoteHistoryDrawer } from './NoteHistoryDrawer';
 
@@ -1513,10 +1513,12 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
             containerRef={canvasStageRef}
             contentKey={`${node.id}:${blocks.length}:${saveState}`}
             placeholder="搜索/替换 (Ctrl+F)"
-            onReplaceCurrent={(find, replaceWith, caseSensitive) => {
+            onReplaceCurrent={(find, replaceWith, caseSensitive, _activeIndex, opts) => {
               if (!find) return false;
-              const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              const re = new RegExp(escaped, caseSensitive ? '' : 'i');
+              const matchOpts = opts ?? { caseSensitive, wholeWord: false, useRegexp: false };
+              const { re } = buildDocumentFindRegExp(find, matchOpts);
+              if (!re) return false;
+              const singleRe = new RegExp(re.source, matchOpts.caseSensitive ? 'u' : 'iu');
               let replaced = false;
               const nextBlocks = latestBlocksRef.current.map((b) => {
                 if (replaced) return b;
@@ -1525,8 +1527,10 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
                 let cur = walker.nextNode();
                 while (cur && !replaced) {
                   const val = cur.textContent || '';
-                  if (re.test(val)) {
-                    cur.textContent = val.replace(re, () => replaceWith);
+                  if (singleRe.test(val)) {
+                    cur.textContent = matchOpts.useRegexp
+                      ? val.replace(singleRe, replaceWith)
+                      : val.replace(singleRe, () => replaceWith);
                     replaced = true;
                   }
                   cur = walker.nextNode();
@@ -1542,10 +1546,11 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
               }
               return replaced;
             }}
-            onReplaceAll={(find, replaceWith, caseSensitive) => {
+            onReplaceAll={(find, replaceWith, caseSensitive, opts) => {
               if (!find) return 0;
-              const escaped = find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              const re = new RegExp(escaped, caseSensitive ? 'g' : 'gi');
+              const matchOpts = opts ?? { caseSensitive, wholeWord: false, useRegexp: false };
+              const { re } = buildDocumentFindRegExp(find, matchOpts);
+              if (!re) return 0;
               let total = 0;
               const nextBlocks = latestBlocksRef.current.map((b) => {
                 const doc = new DOMParser().parseFromString(b.html, 'text/html');
@@ -1554,10 +1559,14 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
                 let blockChanged = false;
                 while (cur) {
                   const val = cur.textContent || '';
+                  re.lastIndex = 0;
                   const m = val.match(re);
                   if (m && m.length > 0) {
                     total += m.length;
-                    cur.textContent = val.replace(re, () => replaceWith);
+                    re.lastIndex = 0;
+                    cur.textContent = matchOpts.useRegexp
+                      ? val.replace(re, replaceWith)
+                      : val.replace(re, () => replaceWith);
                     blockChanged = true;
                   }
                   cur = walker.nextNode();
