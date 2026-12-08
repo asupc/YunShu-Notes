@@ -207,7 +207,10 @@ pub fn set_custom_file_formats(formats: Vec<String>) -> Result<usize, String> {
 }
 
 fn normalize_newlines(raw: &str) -> String {
-    raw.replace("\r\n", "\n").replace('\r', "\n")
+    raw.strip_prefix('\u{FEFF}')
+        .unwrap_or(raw)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
 }
 
 fn sha256_hex_str(text: &str) -> String {

@@ -38,7 +38,7 @@ interface LocalMarkdownWriteResult {
 const STORAGE_PREFIX = 'yunshu_local_md_links_v1_';
 
 function normalizeLf(raw: string): string {
-  return raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  return raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
 export async function sha256Text(text: string): Promise<string> {
@@ -525,10 +525,11 @@ export async function syncLinkedLocalFileFromDisk(
 
     const autoSyncEnabled = loadAppSettings().autoSyncEnabled;
 
-    // 离线、关闭自动同步或该节点已有未同步队列时：与本地草稿三路核对后写入待同步队列
+    // 离线、关闭自动同步或该节点已有未同步队列时：仅在本地存在草稿基线时才做三路核对，避免无草稿误判冲突
     if (opts.isOffline || opts.hasPendingOps || !autoSyncEnabled) {
       const draft = await loadDraft(workspaceKey, nodeId).catch(() => null);
-      const baseMd = resolveMarkdownSource(draft?.plainText, draft?.contentHtml);
+      if (!draft) return { status: 'unchanged' };
+      const baseMd = resolveMarkdownSource(draft.plainText, draft.contentHtml);
       const title = draft?.title || opts.fallbackTitle;
       const rec = await reconcileLinkedLocalMarkdown(workspaceKey, nodeId, baseMd, draft?.baseRevision ?? link.lastSyncedRevision);
       if (rec.status === 'pull_from_local') {

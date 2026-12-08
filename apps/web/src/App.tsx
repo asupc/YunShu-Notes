@@ -161,10 +161,11 @@ export const App: React.FC = () => {
       const detail = (ev as CustomEvent<NativeFileDropDetail>).detail;
       if (detail) void handleNativeFileDrop(detail);
     };
-    const syncBackgroundLinkedFile = async (wk: string, nodeId: string) => {
+    const syncBackgroundLinkedFile = async (wk: string, nodeId: string, silentRepeatConflict = false) => {
       const st = useAppStore.getState();
-      const targetNode = st.nodes.find((n) => n.id === nodeId);
-      const fallbackTitle = targetNode?.title || '未命名文档';
+      const targetNode = st.nodes.find((n) => n.id === nodeId && !n.isDeleted);
+      if (!targetNode) return;
+      const fallbackTitle = targetNode.title || '未命名文档';
       const hasPendingOps = st.durableOps.some((o) => o.nodeId === nodeId);
       try {
         const res = await syncLinkedLocalFileFromDisk(wk, nodeId, {
@@ -184,11 +185,20 @@ export const App: React.FC = () => {
           useAppStore.getState().clearLocalMdConflict(nodeId);
           useAppStore.getState().showTip(`检测到本地文件「${res.title}」在外部被修改，已保存至待同步队列`);
         } else if (res.status === 'conflict') {
+          const prevConflict = useAppStore.getState().localMdConflicts[nodeId];
+          const isSameConflict =
+            prevConflict &&
+            prevConflict.kind === res.conflict.kind &&
+            prevConflict.localHash === res.conflict.localHash &&
+            prevConflict.noteHash === res.conflict.noteHash;
           useAppStore.getState().setLocalMdConflict(res.conflict);
-          useAppStore.getState().showTip(
-            `本地文件「${res.title}」在外部被修改且与云端存在冲突，请打开文档处理`,
-            'error'
-          );
+          if (!(silentRepeatConflict && isSameConflict)) {
+            const msg =
+              res.conflict.kind === 'local_missing'
+                ? `本地关联文件「${res.title}」已移动或删除，请打开文档重新关联或解除绑定`
+                : `本地文件「${res.title}」在外部被修改且与云端存在冲突，请打开文档处理`;
+            useAppStore.getState().showTip(msg, 'error');
+          }
         }
       } catch {
         /* 忽略外部软件写入瞬间产生的瞬时读锁 */
@@ -219,12 +229,14 @@ export const App: React.FC = () => {
       const activeId = useAppStore.getState().activeNodeId;
       const links = listLocalMarkdownLinks(wk);
       void (async () => {
+        const activeNodes = useAppStore.getState().nodes;
         for (const link of links) {
           if (link.nodeId === activeId) continue;
+          if (!activeNodes.some((n) => n.id === link.nodeId && !n.isDeleted)) continue;
           try {
             const disk = await readLocalMarkdownDisk(link.localPath);
             if (!disk.exists || disk.sha256 !== link.lastSyncedHash) {
-              await syncBackgroundLinkedFile(wk, link.nodeId);
+              await syncBackgroundLinkedFile(wk, link.nodeId, true);
             }
           } catch {
             /* ignore */
