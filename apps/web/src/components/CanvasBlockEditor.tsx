@@ -103,6 +103,28 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
     ],
     content: block.html || '',
     editorProps: {
+      handleKeyDown: (view, event): boolean => {
+        if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          if (editor?.isActive('table')) return false;
+          if (event.shiftKey) {
+            if (editor?.isActive('taskItem')) {
+              event.preventDefault();
+              editor.commands.liftListItem('taskItem');
+              return true;
+            }
+            if (editor?.isActive('listItem')) {
+              event.preventDefault();
+              editor.commands.liftListItem('listItem');
+              return true;
+            }
+            return false;
+          }
+          event.preventDefault();
+          view.dispatch(view.state.tr.insertText('\t'));
+          return true;
+        }
+        return false;
+      },
       handlePaste: (_view, event) => {
         if (!editor) return false;
         const dt = event.clipboardData;

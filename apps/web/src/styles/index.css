@@ -90,6 +90,7 @@ body,
   min-height: 100%;
   line-height: 1.75;
   font-size: 15px;
+  tab-size: 4;
 }
 .ProseMirror p {
   margin: 0.45rem 0;
@@ -189,12 +190,39 @@ body,
 .ProseMirror ul[data-type='taskList'] {
   list-style: none;
   padding-left: 0;
+  margin: 0.45rem 0;
 }
 .ProseMirror ul[data-type='taskList'] li {
   display: flex;
   align-items: flex-start;
   gap: 0.5rem;
   margin-bottom: 0.35rem;
+}
+.ProseMirror ul[data-type='taskList'] li > label {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 1.75em;
+  margin: 0;
+  user-select: none;
+  cursor: pointer;
+}
+.ProseMirror ul[data-type='taskList'] li > label input[type='checkbox'] {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+  accent-color: #2563eb;
+}
+.ProseMirror ul[data-type='taskList'] li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ProseMirror ul[data-type='taskList'] li > div > p {
+  margin: 0;
+}
+.ProseMirror ul[data-type='taskList'] li > div > p + p {
+  margin-top: 0.35rem;
 }
 .ProseMirror pre {
   background: #171717;
@@ -292,6 +320,7 @@ body,
 .md-preview {
   line-height: 1.78;
   font-size: 15px;
+  tab-size: 4;
   color: var(--text-primary);
   word-break: break-word;
 }
@@ -352,11 +381,34 @@ body,
 .md-preview ul[data-type='taskList'] {
   list-style: none;
   padding-left: 0;
+  margin: 0.45rem 0;
 }
 .md-preview ul[data-type='taskList'] li {
   display: flex;
   align-items: flex-start;
   gap: 0.5rem;
+  margin: 0.25rem 0;
+}
+.md-preview ul[data-type='taskList'] li > label {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 1.75em;
+  margin: 0;
+  user-select: none;
+}
+.md-preview ul[data-type='taskList'] li > label input[type='checkbox'] {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: #2563eb;
+}
+.md-preview ul[data-type='taskList'] li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.md-preview ul[data-type='taskList'] li > div > p {
+  margin: 0;
 }
 .md-preview blockquote {
   margin: 0.9rem 0;

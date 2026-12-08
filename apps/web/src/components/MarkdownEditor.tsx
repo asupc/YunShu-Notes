@@ -712,7 +712,7 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     }
     if (e.key === 'Tab') {
       e.preventDefault();
-      insertSnippet('  ');
+      insertSnippet('\t');
     }
   };
 

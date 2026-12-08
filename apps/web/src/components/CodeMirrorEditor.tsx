@@ -228,7 +228,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
         themeCompartmentRef.current.of(theme === 'dark' ? pureBlackDarkTheme : lightTheme),
         wrapCompartmentRef.current.of(wordWrap ? EditorView.lineWrapping : []),
         fontCompartmentRef.current.of(EditorView.theme({ '&': { fontSize: `${fontSize}px` } })),
-        tabCompartmentRef.current.of([EditorState.tabSize.of(tabSize), indentUnit.of(' '.repeat(tabSize))]),
+        tabCompartmentRef.current.of([EditorState.tabSize.of(tabSize), indentUnit.of('\t')]),
         langCompartmentRef.current.of([]),
         keymap.of([
           {
@@ -415,7 +415,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     view.dispatch({
       effects: [
         fontCompartmentRef.current.reconfigure(EditorView.theme({ '&': { fontSize: `${fontSize}px` } })),
-        tabCompartmentRef.current.reconfigure([EditorState.tabSize.of(tabSize), indentUnit.of(' '.repeat(tabSize))]),
+        tabCompartmentRef.current.reconfigure([EditorState.tabSize.of(tabSize), indentUnit.of('\t')]),
       ],
     });
   }, [fontSize, tabSize]);
