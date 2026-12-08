@@ -3,13 +3,19 @@ use sha2::{Digest, Sha256};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
 pub struct PendingOpenFiles(pub Mutex<Vec<String>>);
 pub struct AllowedDropPaths(pub Mutex<HashSet<String>>);
-pub struct LocalMdWatcherState(pub Mutex<Option<RecommendedWatcher>>);
+
+pub struct LocalMdWatcherHandle {
+    pub _watcher: RecommendedWatcher,
+    pub _stop_tx: mpsc::Sender<()>,
+}
+
+pub struct LocalMdWatcherState(pub Mutex<Option<LocalMdWatcherHandle>>);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -245,7 +251,29 @@ pub fn read_local_markdown_meta(path: String) -> Result<LocalMarkdownMeta, Strin
     if meta.len() > MAX_LOCAL_MD_BYTES {
         return Err("本地 Markdown 文件超过 20 MB，已跳过自动同步".to_string());
     }
-    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取本地 Markdown 文件失败：{e}"))?;
+    // 外部软件（VS Code / Typora / Notepad++ 等）保存瞬间可能短暂占用文件句柄，做短暂退避重试
+    let mut last_err = None;
+    let mut bytes_opt = None;
+    for attempt in 0..4 {
+        match std::fs::read(&file_path) {
+            Ok(b) => {
+                bytes_opt = Some(b);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        }
+    }
+    let bytes = bytes_opt.ok_or_else(|| {
+        format!(
+            "读取本地 Markdown 文件失败：{}",
+            last_err.map(|e| e.to_string()).unwrap_or_else(|| "文件被占用".to_string())
+        )
+    })?;
     let raw_text = String::from_utf8_lossy(&bytes).to_string();
     let normalized = normalize_newlines(&raw_text);
     let sha256 = sha256_hex_str(&normalized);
@@ -565,7 +593,7 @@ fn path_compare_key(p: &Path) -> String {
     let norm = normalize_local_path(p);
     #[cfg(target_os = "windows")]
     {
-        norm.to_ascii_lowercase()
+        norm.replace('/', "\\").to_ascii_lowercase()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -573,7 +601,8 @@ fn path_compare_key(p: &Path) -> String {
     }
 }
 
-/// 监听所有已关联的本地 Markdown 文件，外部修改保存后向前端派发 yunshu-local-md-changed 事件（350ms 防抖）
+/// 监听所有已关联的本地双向同步文件，使用尾沿防抖（450ms）避免原子保存/临时文件替换丢事件，
+/// 外部保存稳定后向前端派发 yunshu-local-md-changed 事件触发自动同步
 #[tauri::command]
 pub fn watch_local_markdown_files(
     app: AppHandle,
@@ -611,8 +640,61 @@ pub fn watch_local_markdown_files(
     }
 
     let watched_count = target_map.len();
-    let last_emitted: Mutex<HashMap<String, Instant>> = Mutex::new(HashMap::new());
+    let (ev_tx, ev_rx) = mpsc::channel::<(String, String)>();
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let app_handle = app.clone();
+
+    // 独立尾沿防抖线程：同一文件在 450ms 内多次触发（如先清空再写入、或临时文件 rename 覆盖）
+    // 仅在最后一次事件静默 450ms 后派发一次，确保读到外部软件完整落盘后的内容
+    std::thread::spawn(move || {
+        let debounce = Duration::from_millis(450);
+        let tick = Duration::from_millis(120);
+        let mut pending: HashMap<String, (String, Instant)> = HashMap::new();
+
+        loop {
+            match stop_rx.try_recv() {
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => break,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+
+            match ev_rx.recv_timeout(tick) {
+                Ok((key, original_path)) => {
+                    pending.insert(key, (original_path, Instant::now()));
+                    while let Ok((k, orig)) = ev_rx.try_recv() {
+                        pending.insert(k, (orig, Instant::now()));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            if pending.is_empty() {
+                continue;
+            }
+            let now = Instant::now();
+            let mut ready: Vec<(String, String)> = Vec::new();
+            pending.retain(|k, (orig, ts)| {
+                if now.duration_since(*ts) >= debounce {
+                    ready.push((k.clone(), orig.clone()));
+                    false
+                } else {
+                    true
+                }
+            });
+
+            for (_, original_path) in ready {
+                let payload = serde_json::json!({ "path": original_path });
+                if let Ok(json) = serde_json::to_string(&payload) {
+                    let js = format!(
+                        "window.dispatchEvent(new CustomEvent('yunshu-local-md-changed', {{ detail: {json} }}));"
+                    );
+                    for (_, webview) in app_handle.webview_windows() {
+                        let _ = webview.eval(&js);
+                    }
+                }
+            }
+        }
+    });
 
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
         let Ok(event) = res else {
@@ -620,7 +702,7 @@ pub fn watch_local_markdown_files(
         };
         let is_write_like = matches!(
             event.kind,
-            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_) | EventKind::Any
         );
         if !is_write_like {
             return;
@@ -630,28 +712,7 @@ pub fn watch_local_markdown_files(
             let Some(original_path) = target_map.get(&key) else {
                 continue;
             };
-            let now = Instant::now();
-            {
-                let mut map = match last_emitted.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                if let Some(prev) = map.get(&key) {
-                    if now.duration_since(*prev) < Duration::from_millis(350) {
-                        continue;
-                    }
-                }
-                map.insert(key.clone(), now);
-            }
-            let payload = serde_json::json!({ "path": original_path });
-            if let Ok(json) = serde_json::to_string(&payload) {
-                let js = format!(
-                    "window.dispatchEvent(new CustomEvent('yunshu-local-md-changed', {{ detail: {json} }}));"
-                );
-                for (_, webview) in app_handle.webview_windows() {
-                    let _ = webview.eval(&js);
-                }
-            }
+            let _ = ev_tx.send((key, original_path.clone()));
         }
     })
     .map_err(|e| format!("创建本地文件监听器失败：{e}"))?;
@@ -660,7 +721,10 @@ pub fn watch_local_markdown_files(
         let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
     }
 
-    *guard = Some(watcher);
+    *guard = Some(LocalMdWatcherHandle {
+        _watcher: watcher,
+        _stop_tx: stop_tx,
+    });
     Ok(watched_count)
 }
 

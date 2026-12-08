@@ -403,7 +403,8 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       mdText: string,
       saveVersion: 'auto' | 'manual' = 'auto',
       includeTitle?: string,
-      triggerReplayNow = false
+      triggerReplayNow = false,
+      skipLocalPush = false
     ): Promise<boolean> => {
       const effectiveTitle = includeTitle || latestTitleRef.current.trim() || node.title;
       const contentHtml = markdownToHtml(mdText);
@@ -431,9 +432,9 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       const ok = await writePromise;
       if (!ok) return false;
 
-      // 桌面端：若已关联本机 .md 文件，笔记修改同步写回本地磁盘（写入前校验磁盘哈希防覆盖）
+      // 桌面端：若已关联本机 .md 文件，笔记修改同步写回本地磁盘（写入前校验磁盘哈希防覆盖；刚从本地拉入时跳过回写）
       const wkNow = useAppStore.getState().workspaceKey;
-      if (wkNow && isTauriRuntime() && getLocalMarkdownLink(wkNow, targetNodeId)) {
+      if (!skipLocalPush && wkNow && isTauriRuntime() && getLocalMarkdownLink(wkNow, targetNodeId)) {
         try {
           const pushRes = await pushNoteToLocalMarkdown(wkNow, targetNodeId, mdText, baseRevisionRef.current);
           if (pushRes.status === 'synced') {
@@ -807,38 +808,74 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     }
   };
 
-  // 监听桌面端本地文件外部保存事件（notify 防抖派发），自动拉取或触发冲突提醒
+  // 监听桌面端本地文件外部保存事件（notify 尾沿防抖派发）及窗口重获焦点兜底检测，自动拉取并同步上云
+  const watchedLocalPath = localLink?.localPath ?? null;
   useEffect(() => {
-    if (!localLink) return;
+    if (!watchedLocalPath) return;
+    let running = false;
+    const syncFromExternalDisk = async () => {
+      if (running) return;
+      const wk = useAppStore.getState().workspaceKey;
+      if (!wk) return;
+      running = true;
+      try {
+        const rec = await reconcileLinkedLocalMarkdown(wk, node.id, latestMarkdownRef.current, baseRevisionRef.current);
+        if (rec.status === 'pull_from_local') {
+          setLocalLink(rec.link);
+          clearLocalMdConflict(node.id);
+          setMarkdown(rec.localText);
+          latestMarkdownRef.current = rec.localText;
+          dirtyRef.current = false;
+          const st = useAppStore.getState();
+          const inConflict = st.durableOps.some((o) => o.nodeId === node.id && o.status === 'conflict');
+          const pushCloudNow = loadAppSettings().autoSyncEnabled && !st.isOffline && !inConflict;
+          await persistMarkdown(
+            node.id,
+            rec.localText,
+            'auto',
+            latestTitleRef.current || node.title,
+            pushCloudNow,
+            true
+          );
+          showTip(
+            pushCloudNow
+              ? `检测到本地文件「${node.title}」在外部被修改，已自动同步到云端`
+              : `检测到本地文件「${node.title}」在外部被修改，已同步到当前文档`
+          );
+        } else if (rec.status === 'in_sync') {
+          setLocalLink(rec.link);
+          clearLocalMdConflict(node.id);
+        } else if (rec.status === 'conflict') {
+          setLocalMdConflict(rec.conflict);
+          showTip('检测到本地文件外部修改与当前笔记冲突，请选择合并方案', 'error');
+        }
+      } catch {
+        /* ignore transient lock while external editor writes */
+      } finally {
+        running = false;
+      }
+    };
+
     const onExternalChanged = (ev: Event) => {
       const changedPath = (ev as CustomEvent<{ path?: string }>).detail?.path;
       if (!changedPath) return;
-      if (changedPath.toLowerCase() !== localLink.localPath.toLowerCase()) return;
-      void (async () => {
-        const wk = useAppStore.getState().workspaceKey;
-        if (!wk) return;
-        try {
-          const rec = await reconcileLinkedLocalMarkdown(wk, node.id, latestMarkdownRef.current, baseRevisionRef.current);
-          if (rec.status === 'pull_from_local') {
-            setLocalLink(rec.link);
-            clearLocalMdConflict(node.id);
-            setMarkdown(rec.localText);
-            latestMarkdownRef.current = rec.localText;
-            dirtyRef.current = true;
-            await persistMarkdown(node.id, rec.localText, 'auto', latestTitleRef.current || node.title, false);
-            showTip('检测到外部修改了本地 Markdown，已自动同步到云树笔记');
-          } else if (rec.status === 'conflict') {
-            setLocalMdConflict(rec.conflict);
-            showTip('检测到本地文件外部修改与当前笔记冲突，请选择合并方案', 'error');
-          }
-        } catch {
-          /* ignore transient lock while external editor writes */
-        }
-      })();
+      if (changedPath.toLowerCase() !== watchedLocalPath.toLowerCase()) return;
+      void syncFromExternalDisk();
+    };
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (!loadAppSettings().watchLocalFilesEnabled) return;
+      void syncFromExternalDisk();
     };
     window.addEventListener('yunshu-local-md-changed', onExternalChanged);
-    return () => window.removeEventListener('yunshu-local-md-changed', onExternalChanged);
-  }, [localLink, node.id, node.title, clearLocalMdConflict, setLocalMdConflict, persistMarkdown, showTip]);
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('yunshu-local-md-changed', onExternalChanged);
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, [watchedLocalPath, node.id, node.title, clearLocalMdConflict, setLocalMdConflict, persistMarkdown, showTip]);
 
   // 桌面端预览自动解析本地 Markdown 相对路径图片（./assets/xxx.png 等）
   useEffect(() => {

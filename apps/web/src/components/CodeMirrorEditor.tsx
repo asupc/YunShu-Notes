@@ -149,6 +149,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   const [caseSensitive, setCaseSensitive] = useState(false);
   const [useRegexp, setUseRegexp] = useState(false);
   const [matchStats, setMatchStats] = useState<{ active: number; total: number }>({ active: 0, total: 0 });
+  const syncingExternalRef = useRef(false);
   const [cursorInfo, setCursorInfo] = useState<{ line: number; col: number; lines: number; chars: number }>({
     line: 1,
     col: 1,
@@ -255,7 +256,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
           ...foldKeymap,
         ]),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged) {
+          if (update.docChanged && !syncingExternalRef.current) {
             const next = update.state.doc.toString();
             onChangeRef.current(next);
           }
@@ -313,15 +314,20 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     };
   }, [readOnly]);
 
-  // 同步外部文本变更
+  // 同步外部文本变更（标记 syncingExternalRef，避免触发 onChange 造成重复保存循环）
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     const cur = view.state.doc.toString();
     if (cur !== value) {
-      view.dispatch({
-        changes: { from: 0, to: cur.length, insert: value },
-      });
+      syncingExternalRef.current = true;
+      try {
+        view.dispatch({
+          changes: { from: 0, to: cur.length, insert: value },
+        });
+      } finally {
+        syncingExternalRef.current = false;
+      }
     }
   }, [value]);
 

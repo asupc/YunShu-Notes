@@ -1,6 +1,7 @@
 import { api, isTauriRuntime, tauriInvoke } from './api';
 import { loadAppSettings } from './appSettings';
 import { markdownToHtml, resolveMarkdownSource } from './markdown';
+import { loadDraft, saveDraftClean } from './syncDb';
 
 export interface LocalMarkdownLink {
   nodeId: string;
@@ -76,12 +77,24 @@ const relativeAssetCache = new Map<
   { dataUrl: string; mimeType: string; fileName: string; resolvedPath: string }
 >();
 
-export async function syncWatchedLocalMarkdownFiles(workspaceKey: string | null | undefined): Promise<void> {
+let lastWatchedSignature: string | null = null;
+
+export async function syncWatchedLocalMarkdownFiles(
+  workspaceKey: string | null | undefined,
+  force = false
+): Promise<void> {
   if (!isTauriRuntime() || !workspaceKey) return;
   const enabled = loadAppSettings().watchLocalFilesEnabled;
-  const paths = enabled ? listLocalMarkdownLinks(workspaceKey).map((l) => l.localPath) : [];
+  const paths = enabled
+    ? Array.from(new Set(listLocalMarkdownLinks(workspaceKey).map((l) => l.localPath))).sort()
+    : [];
+  const signature = `${enabled ? '1' : '0'}|${paths.join('\n')}`;
+  if (!force && signature === lastWatchedSignature) {
+    return;
+  }
   try {
     await tauriInvoke<number>('watch_local_markdown_files', { paths });
+    lastWatchedSignature = signature;
   } catch {
     /* 旧版客户端未包含监听命令时静默忽略 */
   }
@@ -439,9 +452,16 @@ export async function syncAllLinkedLocalMarkdownOnPull(
           baseRevision: detail.node.noteRevision,
         });
         const refreshed = await api.getNode(node.id).catch(() => null);
+        const nextRev = refreshed?.node.noteRevision ?? (detail.node.noteRevision ?? 0) + 1;
+        await saveDraftClean(workspaceKey, node.id, {
+          title: detail.node.title || node.title,
+          contentHtml: markdownToHtml(res.localText),
+          plainText: res.localText,
+          baseRevision: nextRev,
+        }).catch(() => {});
         saveLocalMarkdownLink(workspaceKey, {
           ...res.link,
-          lastSyncedRevision: refreshed?.node.noteRevision ?? (detail.node.noteRevision ?? 0) + 1,
+          lastSyncedRevision: nextRev,
           lastSyncedAt: new Date().toISOString(),
         });
         pulledToNoteCount += 1;
@@ -454,4 +474,130 @@ export async function syncAllLinkedLocalMarkdownOnPull(
   }
 
   return { wroteLocalCount, pulledToNoteCount, conflicts };
+}
+
+export type SyncSingleLocalFileResult =
+  | { status: 'unchanged' }
+  | { status: 'pulled_to_cloud'; nodeId: string; title: string; localText: string }
+  | { status: 'saved_offline_draft'; nodeId: string; title: string }
+  | { status: 'wrote_local'; nodeId: string; title: string }
+  | { status: 'conflict'; nodeId: string; title: string; conflict: LocalMarkdownConflict };
+
+const inFlightLocalNodeSyncs = new Set<string>();
+
+/**
+ * 监听到某个双向同步本地文件在外部被修改（非当前打开的编辑器节点）时，
+ * 立即执行三路核对并自动同步到云端（离线或关闭自动同步时写入本机待同步队列）。
+ */
+export async function syncLinkedLocalFileFromDisk(
+  workspaceKey: string,
+  nodeId: string,
+  opts: {
+    fallbackTitle: string;
+    isOffline: boolean;
+    hasPendingOps: boolean;
+    saveOfflineDraft: (input: {
+      nodeId: string;
+      title: string;
+      contentHtml: string;
+      plainText: string;
+      baseRevision?: number;
+      saveVersion: 'auto';
+    }) => Promise<void>;
+  }
+): Promise<SyncSingleLocalFileResult> {
+  if (!isTauriRuntime() || !workspaceKey || !nodeId) {
+    return { status: 'unchanged' };
+  }
+  const lockKey = `${workspaceKey}::${nodeId}`;
+  if (inFlightLocalNodeSyncs.has(lockKey)) {
+    return { status: 'unchanged' };
+  }
+  inFlightLocalNodeSyncs.add(lockKey);
+  try {
+    const link = getLocalMarkdownLink(workspaceKey, nodeId);
+    if (!link) return { status: 'unchanged' };
+
+    const disk = await readLocalMarkdownDisk(link.localPath);
+    if (disk.exists && disk.sha256 === link.lastSyncedHash) {
+      return { status: 'unchanged' };
+    }
+
+    const autoSyncEnabled = loadAppSettings().autoSyncEnabled;
+
+    // 离线、关闭自动同步或该节点已有未同步队列时：与本地草稿三路核对后写入待同步队列
+    if (opts.isOffline || opts.hasPendingOps || !autoSyncEnabled) {
+      const draft = await loadDraft(workspaceKey, nodeId).catch(() => null);
+      const baseMd = resolveMarkdownSource(draft?.plainText, draft?.contentHtml);
+      const title = draft?.title || opts.fallbackTitle;
+      const rec = await reconcileLinkedLocalMarkdown(workspaceKey, nodeId, baseMd, draft?.baseRevision ?? link.lastSyncedRevision);
+      if (rec.status === 'pull_from_local') {
+        await opts.saveOfflineDraft({
+          nodeId,
+          title,
+          contentHtml: markdownToHtml(rec.localText),
+          plainText: rec.localText,
+          baseRevision: draft?.baseRevision ?? link.lastSyncedRevision,
+          saveVersion: 'auto',
+        });
+        return { status: 'saved_offline_draft', nodeId, title };
+      }
+      if (rec.status === 'conflict') {
+        return { status: 'conflict', nodeId, title, conflict: rec.conflict };
+      }
+      if (rec.status === 'wrote_local') {
+        return { status: 'wrote_local', nodeId, title };
+      }
+      return { status: 'unchanged' };
+    }
+
+    // 在线且开启自动同步：拉取云端最新内容执行三路合并并直接同步上云
+    const detail = await api.getNode(nodeId);
+    const title = detail.node.title || opts.fallbackTitle;
+    const remoteMd = resolveMarkdownSource(detail.plainText, detail.contentHtml);
+    const rec = await reconcileLinkedLocalMarkdown(workspaceKey, nodeId, remoteMd, detail.node.noteRevision);
+
+    if (rec.status === 'pull_from_local') {
+      const html = markdownToHtml(rec.localText);
+      await api.updateNode(nodeId, {
+        title,
+        contentHtml: html,
+        plainText: rec.localText,
+        saveVersion: 'auto',
+        baseRevision: detail.node.noteRevision,
+      });
+      const refreshed = await api.getNode(nodeId).catch(() => null);
+      const nextRev = refreshed?.node.noteRevision ?? (detail.node.noteRevision ?? 0) + 1;
+      await saveDraftClean(workspaceKey, nodeId, {
+        title,
+        contentHtml: html,
+        plainText: rec.localText,
+        baseRevision: nextRev,
+      }).catch(() => {});
+      saveLocalMarkdownLink(workspaceKey, {
+        ...rec.link,
+        lastSyncedRevision: nextRev,
+        lastSyncedAt: new Date().toISOString(),
+      });
+      return { status: 'pulled_to_cloud', nodeId, title, localText: rec.localText };
+    }
+
+    if (rec.status === 'wrote_local') {
+      await saveDraftClean(workspaceKey, nodeId, {
+        title,
+        contentHtml: detail.contentHtml || markdownToHtml(remoteMd),
+        plainText: remoteMd,
+        baseRevision: detail.node.noteRevision,
+      }).catch(() => {});
+      return { status: 'wrote_local', nodeId, title };
+    }
+
+    if (rec.status === 'conflict') {
+      return { status: 'conflict', nodeId, title, conflict: rec.conflict };
+    }
+
+    return { status: 'unchanged' };
+  } finally {
+    inFlightLocalNodeSyncs.delete(lockKey);
+  }
 }

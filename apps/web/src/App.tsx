@@ -18,7 +18,13 @@ import { useLayoutMode } from './hooks/useLayoutMode';
 import { isTauriRuntime } from './lib/api';
 import { APP_SETTINGS_CHANGED_EVENT, loadAppSettings } from './lib/appSettings';
 import { consumePendingLocalOpenFiles, handleNativeFileDrop, openLocalFileEntryFromDisk, type NativeFileDropDetail } from './lib/localFileOpen';
-import { findLocalMarkdownLinkByPath, syncWatchedLocalMarkdownFiles } from './lib/localMdSync';
+import {
+  findLocalMarkdownLinkByPath,
+  listLocalMarkdownLinks,
+  readLocalMarkdownDisk,
+  syncLinkedLocalFileFromDisk,
+  syncWatchedLocalMarkdownFiles,
+} from './lib/localMdSync';
 import { useAppStore } from './store/useAppStore';
 
 function formatSyncTime(iso: string | null): string {
@@ -80,6 +86,7 @@ class EditorErrorBoundary extends React.Component<
 
 export const App: React.FC = () => {
   const user = useAppStore((s) => s.user);
+  const workspaceKey = useAppStore((s) => s.workspaceKey);
   const authChecked = useAppStore((s) => s.authChecked);
   const nodes = useAppStore((s) => s.nodes);
   const activeNodeId = useAppStore((s) => s.activeNodeId);
@@ -154,19 +161,79 @@ export const App: React.FC = () => {
       const detail = (ev as CustomEvent<NativeFileDropDetail>).detail;
       if (detail) void handleNativeFileDrop(detail);
     };
+    const syncBackgroundLinkedFile = async (wk: string, nodeId: string) => {
+      const st = useAppStore.getState();
+      const targetNode = st.nodes.find((n) => n.id === nodeId);
+      const fallbackTitle = targetNode?.title || '未命名文档';
+      const hasPendingOps = st.durableOps.some((o) => o.nodeId === nodeId);
+      try {
+        const res = await syncLinkedLocalFileFromDisk(wk, nodeId, {
+          fallbackTitle,
+          isOffline: st.isOffline,
+          hasPendingOps,
+          saveOfflineDraft: async (input) => {
+            await useAppStore.getState().saveNoteDraft(input);
+          },
+        });
+        if (res.status === 'pulled_to_cloud') {
+          useAppStore.getState().clearLocalMdConflict(nodeId);
+          useAppStore.getState().markSyncedNow();
+          useAppStore.getState().showTip(`检测到本地文件「${res.title}」在外部被修改，已自动同步到云端`);
+          void useAppStore.getState().loadTree();
+        } else if (res.status === 'saved_offline_draft') {
+          useAppStore.getState().clearLocalMdConflict(nodeId);
+          useAppStore.getState().showTip(`检测到本地文件「${res.title}」在外部被修改，已保存至待同步队列`);
+        } else if (res.status === 'conflict') {
+          useAppStore.getState().setLocalMdConflict(res.conflict);
+          useAppStore.getState().showTip(
+            `本地文件「${res.title}」在外部被修改且与云端存在冲突，请打开文档处理`,
+            'error'
+          );
+        }
+      } catch {
+        /* 忽略外部软件写入瞬间产生的瞬时读锁 */
+      }
+    };
+
     const onExternalMdChanged = (ev: Event) => {
       const changedPath = (ev as CustomEvent<{ path?: string }>).detail?.path;
       const wk = useAppStore.getState().workspaceKey;
       if (!changedPath || !wk) return;
       const link = findLocalMarkdownLinkByPath(wk, changedPath);
       if (!link) return;
+      // 当前激活的编辑文档交由 MarkdownEditor 实时刷新并同步；其余后台已关联文档直接自动同步上云
       if (useAppStore.getState().activeNodeId === link.nodeId) return;
-      const targetNode = useAppStore.getState().nodes.find((n) => n.id === link.nodeId);
-      if (targetNode) {
-        useAppStore.getState().showTip(`检测到本地文件「${targetNode.title}」在外部被修改，点击即可同步`);
-      }
+      void syncBackgroundLinkedFile(wk, link.nodeId);
     };
-    void syncWatchedLocalMarkdownFiles(useAppStore.getState().workspaceKey);
+
+    // 窗口重获焦点时兜底核对所有后台双向同步文件（覆盖网络盘/OneDrive 等偶发漏通知场景，未改动的零网络请求）
+    let lastFocusScanAt = 0;
+    const onWindowFocusCheck = () => {
+      if (!isTauriRuntime() || document.visibilityState === 'hidden') return;
+      if (!loadAppSettings().watchLocalFilesEnabled) return;
+      const now = Date.now();
+      if (now - lastFocusScanAt < 3000) return;
+      lastFocusScanAt = now;
+      const wk = useAppStore.getState().workspaceKey;
+      if (!wk) return;
+      const activeId = useAppStore.getState().activeNodeId;
+      const links = listLocalMarkdownLinks(wk);
+      void (async () => {
+        for (const link of links) {
+          if (link.nodeId === activeId) continue;
+          try {
+            const disk = await readLocalMarkdownDisk(link.localPath);
+            if (!disk.exists || disk.sha256 !== link.lastSyncedHash) {
+              await syncBackgroundLinkedFile(wk, link.nodeId);
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      })();
+    };
+
+    void syncWatchedLocalMarkdownFiles(workspaceKey, true);
     window.addEventListener('yunshu-native-file-drop', onNativeDrop);
     const onOpenSettings = () => setSettingsOpen(true);
     const onPendingOpenFiles = () => {
@@ -182,17 +249,19 @@ export const App: React.FC = () => {
       });
     };
     window.addEventListener('yunshu-local-md-changed', onExternalMdChanged);
+    window.addEventListener('focus', onWindowFocusCheck);
     window.addEventListener('yunshu-open-settings', onOpenSettings);
     window.addEventListener('yunshu-pending-open-files', onPendingOpenFiles);
     window.addEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
     return () => {
       window.removeEventListener('yunshu-native-file-drop', onNativeDrop);
       window.removeEventListener('yunshu-local-md-changed', onExternalMdChanged);
+      window.removeEventListener('focus', onWindowFocusCheck);
       window.removeEventListener('yunshu-open-settings', onOpenSettings);
       window.removeEventListener('yunshu-pending-open-files', onPendingOpenFiles);
       window.removeEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
     };
-  }, [user]);
+  }, [user, workspaceKey]);
 
   const hasActionablePending = durableOps.some((o) => o.status === 'pending' || o.status === 'sending');
 
