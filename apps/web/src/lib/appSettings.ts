@@ -124,6 +124,24 @@ export interface FileTypeGroupSetting {
 
 export interface YunShuAppSettings {
   defaultMarkdownViewMode: 'edit' | 'split' | 'preview';
+  /** 是否开启编辑后自动同步到云端（关闭后仅本地保存，手动点「同步」或 Ctrl+S 触发） */
+  autoSyncEnabled: boolean;
+  /** 云端自动同步节流间隔（秒）：10 / 30 / 60 / 120 / 300 */
+  autoSyncIntervalSec: number;
+  /** 离线重连与后台待同步队列巡检间隔（秒）：10 / 15 / 30 / 60 */
+  reconnectIntervalSec: number;
+  /** 桌面端是否启用本地绑定文件外部修改实时监听（notify） */
+  watchLocalFilesEnabled: boolean;
+  /** 代码/文本编辑器字号（px）：12 / 13 / 13.5 / 14 / 15 / 16 */
+  codeFontSize: number;
+  /** 代码编辑器默认自动换行 */
+  codeWordWrap: boolean;
+  /** 代码编辑器 Tab 缩进空格数：2 / 4 */
+  codeTabSize: 2 | 4;
+  /** 多文档 Tab 栏最大保留数量：10 / 20 / 30 / 50 */
+  maxOpenTabs: number;
+  /** PDF / Word 打开时是否自动恢复上次阅读进度（断点续读） */
+  resumeReadingProgress: boolean;
   groupRules: Record<string, FileTypeGroupSetting>;
   /** 按具体扩展名（不含点、小写）独立覆写是否打开后上传云端 */
   extUploadOverrides: Record<string, boolean>;
@@ -151,6 +169,15 @@ export function buildDefaultSettings(): YunShuAppSettings {
     savedMode === 'edit' || savedMode === 'split' || savedMode === 'preview' ? savedMode : 'split';
   return {
     defaultMarkdownViewMode,
+    autoSyncEnabled: true,
+    autoSyncIntervalSec: 30,
+    reconnectIntervalSec: 15,
+    watchLocalFilesEnabled: true,
+    codeFontSize: 13.5,
+    codeWordWrap: true,
+    codeTabSize: 2,
+    maxOpenTabs: 20,
+    resumeReadingProgress: true,
     groupRules,
     extUploadOverrides: {},
     extAssocOverrides: {},
@@ -187,6 +214,10 @@ export function loadAppSettings(): YunShuAppSettings {
         if (typeof v === 'boolean') extAssocOverrides[k.toLowerCase()] = v;
       }
     }
+    const validSyncSec = [10, 30, 60, 120, 300];
+    const validReconnSec = [10, 15, 30, 60];
+    const validFontSizes = [12, 13, 13.5, 14, 15, 16];
+    const validMaxTabs = [10, 20, 30, 50];
     return {
       defaultMarkdownViewMode:
         parsed.defaultMarkdownViewMode === 'edit' ||
@@ -194,6 +225,33 @@ export function loadAppSettings(): YunShuAppSettings {
         parsed.defaultMarkdownViewMode === 'preview'
           ? parsed.defaultMarkdownViewMode
           : defaults.defaultMarkdownViewMode,
+      autoSyncEnabled: typeof parsed.autoSyncEnabled === 'boolean' ? parsed.autoSyncEnabled : defaults.autoSyncEnabled,
+      autoSyncIntervalSec:
+        typeof parsed.autoSyncIntervalSec === 'number' && validSyncSec.includes(parsed.autoSyncIntervalSec)
+          ? parsed.autoSyncIntervalSec
+          : defaults.autoSyncIntervalSec,
+      reconnectIntervalSec:
+        typeof parsed.reconnectIntervalSec === 'number' && validReconnSec.includes(parsed.reconnectIntervalSec)
+          ? parsed.reconnectIntervalSec
+          : defaults.reconnectIntervalSec,
+      watchLocalFilesEnabled:
+        typeof parsed.watchLocalFilesEnabled === 'boolean'
+          ? parsed.watchLocalFilesEnabled
+          : defaults.watchLocalFilesEnabled,
+      codeFontSize:
+        typeof parsed.codeFontSize === 'number' && validFontSizes.includes(parsed.codeFontSize)
+          ? parsed.codeFontSize
+          : defaults.codeFontSize,
+      codeWordWrap: typeof parsed.codeWordWrap === 'boolean' ? parsed.codeWordWrap : defaults.codeWordWrap,
+      codeTabSize: parsed.codeTabSize === 4 ? 4 : 2,
+      maxOpenTabs:
+        typeof parsed.maxOpenTabs === 'number' && validMaxTabs.includes(parsed.maxOpenTabs)
+          ? parsed.maxOpenTabs
+          : defaults.maxOpenTabs,
+      resumeReadingProgress:
+        typeof parsed.resumeReadingProgress === 'boolean'
+          ? parsed.resumeReadingProgress
+          : defaults.resumeReadingProgress,
       groupRules: mergedRules,
       extUploadOverrides,
       extAssocOverrides,
