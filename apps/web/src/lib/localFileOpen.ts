@@ -67,6 +67,65 @@ function dispatchLocalOnlyFile(
 /**
  * 从左侧「本地电脑」列表直接重新读取并打开本机文件
  */
+interface LocalWorkspaceFilePayload {
+  fileName: string;
+  ext: string;
+  content: string;
+  fileSize: number;
+}
+
+/**
+ * 从本地目录（VS Code 资源管理器模式）或已打开标签读取任意文本/PDF 文件并打开编辑
+ */
+export async function openLocalWorkspaceFileFromDisk(
+  localPath: string,
+  opts?: { registerInRecent?: boolean }
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const lower = localPath.toLowerCase();
+  if (lower.endsWith('.pdf') || lower.endsWith('.docx') || lower.endsWith('.doc') || lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+    await openLocalFileEntryFromDisk(localPath);
+    return;
+  }
+  try {
+    const payload = await tauriInvoke<LocalWorkspaceFilePayload>('read_local_workspace_text_file', {
+      path: localPath,
+    });
+    const ext = (payload.ext || '').toLowerCase();
+    if (opts?.registerInRecent !== false) {
+      useAppStore.getState().registerLocalOpenedFile({
+        localPath,
+        fileName: payload.fileName,
+        ext,
+        kind: 'text',
+      });
+    }
+    window.dispatchEvent(
+      new CustomEvent('yunshu-open-local-only-file', {
+        detail: {
+          localPath,
+          fileName: payload.fileName,
+          ext,
+          kind: 'text',
+          content: payload.content,
+          fileSize: payload.fileSize,
+          mimeType: 'text/plain',
+        },
+      })
+    );
+  } catch (err) {
+    // 兼容旧版桌面端：回退到 read_local_open_file
+    if (err instanceof Error && /unknown command|not found/i.test(err.message)) {
+      await openLocalFileEntryFromDisk(localPath);
+      return;
+    }
+    useAppStore.getState().showTip(
+      err instanceof Error ? `打开本地文件失败：${err.message}` : '打开本地文件失败',
+      'error'
+    );
+  }
+}
+
 export async function openLocalFileEntryFromDisk(localPath: string): Promise<void> {
   if (!isTauriRuntime()) return;
   try {

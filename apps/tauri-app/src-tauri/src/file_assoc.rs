@@ -1061,3 +1061,371 @@ pub fn apply_windows_file_associations(extensions: Vec<String>) -> Result<usize,
         Ok(clean_exts.len())
     }
 }
+
+
+// ================== 本地目录工作区（VS Code 风格资源管理器） ==================
+
+const IGNORED_DIR_NAMES: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".vs",
+    ".idea",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "bin",
+    "obj",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+];
+
+const KNOWN_BINARY_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "icns", "tiff", "psd",
+    "mp3", "wav", "flac", "ogg", "mp4", "mkv", "avi", "mov", "webm",
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "jar", "war",
+    "exe", "dll", "so", "dylib", "pdb", "lib", "a", "o", "class", "pyc", "wasm",
+    "ttf", "otf", "woff", "woff2", "eot",
+    "db", "sqlite", "sqlite3", "bin", "dat",
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+];
+
+const MAX_WORKSPACE_TEXT_BYTES: u64 = 10 * 1024 * 1024; // 10 MB
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDirEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub ext: String,
+    pub is_text: bool,
+    pub size: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWorkspaceFilePayload {
+    pub file_name: String,
+    pub ext: String,
+    pub content: String,
+    pub file_size: u64,
+}
+
+fn sniff_is_text_file(path: &Path, ext: &str, size: u64) -> bool {
+    if TEXT_SYNC_EXTS.contains(&ext) || is_custom_format(ext) {
+        return true;
+    }
+    if KNOWN_BINARY_EXTS.contains(&ext) || size > MAX_WORKSPACE_TEXT_BYTES {
+        return false;
+    }
+    if size == 0 {
+        return true;
+    }
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 512];
+    let Ok(n) = f.read(&mut buf) else {
+        return false;
+    };
+    !buf[..n].contains(&0)
+}
+
+/// 唤起系统原生文件夹选择框（无需额外重型依赖，Windows/macOS/Linux 通用）
+#[tauri::command]
+pub fn pick_local_folder() -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        let ps_script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+$dlg.Description = '选择要在云树笔记中打开的本地目录'
+$dlg.UseDescriptionForTitle = $true
+$dlg.ShowNewFolderButton = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+  Write-Output $dlg.SelectedPath
+}
+"#;
+        let out = Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", ps_script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("无法打开文件夹选择框：{e}"))?;
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let pb = PathBuf::from(&raw);
+        if pb.is_dir() {
+            return Ok(Some(normalize_local_path(&pb)));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let out = Command::new("osascript")
+            .args(["-e", r#"POSIX path of (choose folder with prompt "选择要在云树笔记中打开的本地目录")"#])
+            .output()
+            .map_err(|e| format!("无法打开文件夹选择框：{e}"))?;
+        if !out.status.success() {
+            return Ok(None);
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let pb = PathBuf::from(&raw);
+        if pb.is_dir() {
+            return Ok(Some(normalize_local_path(&pb)));
+        }
+        return Ok(None);
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        use std::process::Command;
+        if let Ok(out) = Command::new("zenity")
+            .args(["--file-selection", "--directory", "--title=选择要在云树笔记中打开的本地目录"])
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !raw.is_empty() {
+                    let pb = PathBuf::from(&raw);
+                    if pb.is_dir() {
+                        return Ok(Some(normalize_local_path(&pb)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        Err("当前系统未检测到文件夹选择框工具（zenity）".to_string())
+    }
+}
+
+/// 懒加载读取本地目录的直接子项（目录在前、文件在后，自动跳过 .git/node_modules 等噪声目录）
+#[tauri::command]
+pub fn list_local_dir_entries(dir_path: String) -> Result<Vec<LocalDirEntry>, String> {
+    let pb = PathBuf::from(&dir_path);
+    if !pb.exists() || !pb.is_dir() {
+        return Err(format!("本地目录不存在：{dir_path}"));
+    }
+    let read_dir = std::fs::read_dir(&pb).map_err(|e| format!("读取目录失败：{e}"))?;
+    let mut entries: Vec<LocalDirEntry> = Vec::new();
+    for item in read_dir.flatten() {
+        let p = item.path();
+        let name = match p.file_name().and_then(|n| n.to_str()) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => continue,
+        };
+        let meta = match std::fs::metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let is_dir = meta.is_dir();
+        if is_dir && IGNORED_DIR_NAMES.contains(&name.as_str()) {
+            continue;
+        }
+        let size = if is_dir { 0 } else { meta.len() };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            extract_file_format_key(&p).unwrap_or_default()
+        };
+        let is_text = if is_dir {
+            false
+        } else {
+            sniff_is_text_file(&p, &ext, size)
+        };
+        entries.push(LocalDirEntry {
+            name,
+            path: normalize_local_path(&p),
+            is_dir,
+            ext,
+            is_text,
+            size,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    Ok(entries)
+}
+
+/// 读取本地目录中的任意纯文本/代码文件（不限于内置后缀列表，自动识别非二进制文本）
+#[tauri::command]
+pub fn read_local_workspace_text_file(path: String) -> Result<LocalWorkspaceFilePayload, String> {
+    let file_path = PathBuf::from(&path);
+    if !file_path.is_file() {
+        return Err(format!("本地文件不存在：{path}"));
+    }
+    let meta = std::fs::metadata(&file_path).map_err(|e| format!("读取文件信息失败：{e}"))?;
+    if meta.len() > MAX_WORKSPACE_TEXT_BYTES {
+        return Err("文件超过 10 MB，暂不支持直接以文本模式编辑".to_string());
+    }
+    let bytes = std::fs::read(&file_path).map_err(|e| format!("读取本地文件失败：{e}"))?;
+    let sample_len = bytes.len().min(8192);
+    if bytes[..sample_len].contains(&0) {
+        return Err("检测到二进制文件内容，暂不支持以文本编辑器打开".to_string());
+    }
+    let raw_text = String::from_utf8_lossy(&bytes).to_string();
+    let content = normalize_newlines(&raw_text);
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("未命名文件")
+        .to_string();
+    let ext = extract_file_format_key(&file_path).unwrap_or_default();
+    Ok(LocalWorkspaceFilePayload {
+        file_name,
+        ext,
+        content,
+        file_size: meta.len(),
+    })
+}
+
+/// 原子写回本地目录中的任意文本文件（先写临时文件再替换，防止中断损坏原文件）
+#[tauri::command]
+pub fn write_local_workspace_text_file(path: String, content: String) -> Result<LocalMarkdownWriteResult, String> {
+    let file_path = PathBuf::from(&path);
+    if let Some(parent) = file_path.parent() {
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+    }
+    let normalized = normalize_newlines(&content);
+    let sha256 = sha256_hex_str(&normalized);
+    let bytes = normalized.as_bytes();
+    if bytes.len() as u64 > MAX_LOCAL_MD_BYTES {
+        return Err("内容超过 20 MB，拒绝写入本地文件".to_string());
+    }
+    let file_name = file_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file.txt");
+    let tmp_path = file_path.with_file_name(format!(".{file_name}.yunshu-tmp"));
+    std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入本地临时文件失败：{e}"))?;
+    if let Err(rename_err) = std::fs::rename(&tmp_path, &file_path) {
+        std::fs::write(&file_path, bytes)
+            .map_err(|e| format!("覆盖写入本地文件失败：{e}（rename: {rename_err}）"))?;
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    Ok(LocalMarkdownWriteResult {
+        ok: true,
+        sha256,
+        size: bytes.len() as u64,
+    })
+}
+
+/// 在本地工作区目录中新建文件或子目录
+#[tauri::command]
+pub fn create_local_workspace_entry(
+    parent_dir: String,
+    name: String,
+    is_dir: bool,
+) -> Result<LocalDirEntry, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty()
+        || clean_name == "."
+        || clean_name == ".."
+        || clean_name.contains('/')
+        || clean_name.contains('\\')
+    {
+        return Err("名称不合法，不能包含路径分隔符".to_string());
+    }
+    let parent = PathBuf::from(&parent_dir);
+    if !parent.exists() || !parent.is_dir() {
+        return Err("父目录不存在".to_string());
+    }
+    let target = parent.join(clean_name);
+    if target.exists() {
+        return Err(format!("「{clean_name}」已存在"));
+    }
+    if is_dir {
+        std::fs::create_dir(&target).map_err(|e| format!("创建文件夹失败：{e}"))?;
+    } else {
+        std::fs::write(&target, b"").map_err(|e| format!("创建文件失败：{e}"))?;
+    }
+    let ext = if is_dir {
+        String::new()
+    } else {
+        extract_file_format_key(&target).unwrap_or_default()
+    };
+    Ok(LocalDirEntry {
+        name: clean_name.to_string(),
+        path: normalize_local_path(&target),
+        is_dir,
+        ext,
+        is_text: !is_dir,
+        size: 0,
+    })
+}
+
+/// 在系统文件管理器中打开任意本地文件或目录
+#[tauri::command]
+pub fn reveal_local_path_in_explorer(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("本地路径不存在：{path}"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+        if target.is_file() {
+            Command::new("explorer")
+                .arg(format!("/select,{}", target.to_string_lossy()))
+                .spawn()
+                .map_err(|e| format!("打开资源管理器失败：{e}"))?;
+        } else {
+            Command::new("explorer")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("打开目录失败：{e}"))?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        if target.is_file() {
+            Command::new("open")
+                .args(["-R", &target.to_string_lossy()])
+                .spawn()
+                .map_err(|e| format!("打开 Finder 失败：{e}"))?;
+        } else {
+            Command::new("open")
+                .arg(&target)
+                .spawn()
+                .map_err(|e| format!("打开目录失败：{e}"))?;
+        }
+        return Ok(());
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        use std::process::Command;
+        let open_target = if target.is_dir() {
+            target
+        } else {
+            target.parent().unwrap_or(&target).to_path_buf()
+        };
+        Command::new("xdg-open")
+            .arg(open_target)
+            .spawn()
+            .map_err(|e| format!("打开文件管理器失败：{e}"))?;
+        return Ok(());
+    }
+}

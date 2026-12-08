@@ -10,7 +10,7 @@ import {
   ListTree,
 } from 'lucide-react';
 import type { NodeType } from '@yunshu/shared';
-import { api } from '../lib/api';
+import { api, tauriInvoke } from '../lib/api';
 import { loadAppSettings } from '../lib/appSettings';
 import {
   revealLocalMarkdownInExplorer,
@@ -138,7 +138,14 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
     if (session.kind !== 'text') return;
     setSaving(true);
     try {
-      await writeLocalMarkdownDisk(session.localPath, content);
+      try {
+        await tauriInvoke('write_local_workspace_text_file', {
+          path: session.localPath,
+          content,
+        });
+      } catch {
+        await writeLocalMarkdownDisk(session.localPath, content);
+      }
       setDirty(false);
       showTip(`已保存到本地文件「${session.fileName}」`);
     } catch (err) {
