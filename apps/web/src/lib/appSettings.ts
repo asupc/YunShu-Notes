@@ -57,8 +57,6 @@ export const FILE_TYPE_GROUPS: FileTypeGroupDef[] = [
       'sql',
       'sh',
       'bash',
-      'bat',
-      'cmd',
       'ps1',
     ],
     defaultUploadToCloud: false,

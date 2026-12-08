@@ -44,7 +44,7 @@ const TEXT_SYNC_EXTS: &[&str] = &[
     "java", "cs", "cpp", "cc", "cxx", "c", "h", "hpp",
     "cshtml", "razor", "html", "htm", "css", "scss", "less",
     "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte",
-    "py", "rs", "go", "rb", "php", "sql", "sh", "bash", "bat", "cmd", "ps1",
+    "py", "rs", "go", "rb", "php", "sql", "sh", "bash", "ps1",
 ];
 const SUPPORTED_EXTS: &[&str] = &[
     "md", "markdown",
@@ -53,7 +53,7 @@ const SUPPORTED_EXTS: &[&str] = &[
     "java", "cs", "cpp", "cc", "cxx", "c", "h", "hpp",
     "cshtml", "razor", "html", "htm", "css", "scss", "less",
     "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue", "svelte",
-    "py", "rs", "go", "rb", "php", "sql", "sh", "bash", "bat", "cmd", "ps1",
+    "py", "rs", "go", "rb", "php", "sql", "sh", "bash", "ps1",
     "docx", "doc", "xlsx", "xls", "pdf",
 ];
 const MAX_LOCAL_OPEN_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
