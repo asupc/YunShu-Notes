@@ -129,7 +129,11 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
           .catch((err) => {
             if (cancelled) return;
             const msg = err instanceof Error ? err.message : 'Mermaid 语法解析失败';
-            body.innerHTML = `<div class="md-mermaid-error">Mermaid 渲染失败：${msg}</div>`;
+            body.textContent = '';
+            const errDiv = document.createElement('div');
+            errDiv.className = 'md-mermaid-error';
+            errDiv.textContent = `Mermaid 渲染失败：${msg}`;
+            body.appendChild(errDiv);
           });
         return;
       }

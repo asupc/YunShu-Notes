@@ -10,8 +10,10 @@ import { enqueuePreviewTask } from '../previewQueue';
 import {
   buildSignedDownloadUrl,
   buildSignedUploadUrl,
+  isValidFileStorageKey,
   readStorageFile,
   resolveStoragePath,
+  storageFileExists,
   verifyStorageToken,
   writeStorageFile,
 } from '../storage';
@@ -110,6 +112,10 @@ export async function registerFileRoutes(app: FastifyInstance): Promise<void> {
         svg: 'image/svg+xml',
       };
       reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+      reply.header('X-Content-Type-Options', 'nosniff');
+      if (ext === 'svg') {
+        reply.header('Content-Security-Policy', "sandbox; default-src 'none'; style-src 'unsafe-inline'");
+      }
       reply.type(mimeMap[ext ?? 'png'] ?? 'image/png');
       return reply.send(buf);
     } catch {
@@ -203,8 +209,14 @@ export async function registerFileRoutes(app: FastifyInstance): Promise<void> {
 
     const { fileName, sha256 } = parsed.data;
     const existing = db
-      .prepare('SELECT storage_key FROM node_files WHERE sha256 = ? LIMIT 1')
-      .get(sha256) as { storage_key: string } | undefined;
+      .prepare(
+        `SELECT nf.storage_key
+         FROM node_files nf
+         INNER JOIN nodes n ON n.id = nf.node_id
+         WHERE nf.sha256 = ? AND n.user_id = ?
+         LIMIT 1`
+      )
+      .get(sha256, auth.userId) as { storage_key: string } | undefined;
 
     if (existing) {
       return {
@@ -255,77 +267,104 @@ export async function registerFileRoutes(app: FastifyInstance): Promise<void> {
       forceConflictCopy = false,
     } = parsed.data;
 
-    const node = db
-      .prepare(
-        'SELECT id, parent_id, path, title, node_type, current_version, current_file_id FROM nodes WHERE id = ? AND user_id = ?'
-      )
-      .get(nodeId, auth.userId) as
-      | {
-          id: string;
-          parent_id: string | null;
-          path: string;
-          title: string;
-          node_type: string;
-          current_version: number;
-          current_file_id: string | null;
-        }
-      | undefined;
+    if (!isValidFileStorageKey(storageKey, sha256)) {
+      return reply.code(400).send({ error: '非法存储路径或文件哈希不匹配' });
+    }
+    if (!(await storageFileExists(storageKey))) {
+      return reply.code(400).send({ error: '目标文件内容尚未上传，请重新上传后再提交' });
+    }
 
-    if (!node) return reply.code(404).send({ error: '目标文件节点不存在' });
-
-    const isInitialUpload = !node.current_file_id && baseVersion === 0;
-    const hasConflict = !isInitialUpload && node.current_version !== baseVersion;
-
-    if (hasConflict && !forceConflictCopy) {
-      const latestFile = db
+    const commitTx = db.transaction(() => {
+      const node = db
         .prepare(
-          'SELECT version, sha256, file_size, source_device, created_at FROM node_files WHERE node_id = ? ORDER BY version DESC LIMIT 1'
+          'SELECT id, parent_id, path, title, node_type, current_version, current_file_id FROM nodes WHERE id = ? AND user_id = ?'
         )
-        .get(nodeId);
+        .get(nodeId, auth.userId) as
+        | {
+            id: string;
+            parent_id: string | null;
+            path: string;
+            title: string;
+            node_type: string;
+            current_version: number;
+            current_file_id: string | null;
+          }
+        | undefined;
+
+      if (!node) {
+        return { kind: 'not_found' as const };
+      }
+
+      const isInitialUpload = !node.current_file_id && baseVersion === 0;
+      const hasConflict = !isInitialUpload && node.current_version !== baseVersion;
+
+      if (hasConflict && !forceConflictCopy) {
+        const latestFile = db
+          .prepare(
+            'SELECT version, sha256, file_size, source_device, created_at FROM node_files WHERE node_id = ? ORDER BY version DESC LIMIT 1'
+          )
+          .get(nodeId);
+        return { kind: 'conflict' as const, latestFile: latestFile ?? null };
+      }
+
+      let targetNodeId = nodeId;
+      let nextVersion = isInitialUpload ? 1 : node.current_version + 1;
+
+      if (hasConflict && forceConflictCopy) {
+        const copyId = crypto.randomUUID();
+        const parentPath = node.path.replace(new RegExp(`${node.id}/$`), '');
+        const copyPath = `${parentPath}${copyId}/`;
+        const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
+        const copyTitle = `${node.title}（冲突副本 ${stamp}）`;
+
+        db.prepare(
+          `INSERT INTO nodes (id, user_id, parent_id, path, rank, title, node_type, current_version)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
+        ).run(copyId, auth.userId, node.parent_id, copyPath, rankBetween(null, null), copyTitle, node.node_type);
+        targetNodeId = copyId;
+        nextVersion = 1;
+      }
+
+      const fileId = crypto.randomUUID();
+      db.prepare(
+        `INSERT INTO node_files (id, node_id, version, file_name, mime_type, file_size, sha256, storage_key, source_device)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).run(fileId, targetNodeId, nextVersion, fileName, mimeType, fileSize, sha256, storageKey, deviceName);
+
+      db.prepare(
+        "UPDATE nodes SET current_file_id = ?, current_version = ?, updated_at = datetime('now') WHERE id = ?"
+      ).run(fileId, nextVersion, targetNodeId);
+
+      return {
+        kind: 'ok' as const,
+        targetNodeId,
+        fileId,
+        nextVersion,
+        createdConflictCopy: hasConflict && forceConflictCopy,
+      };
+    });
+
+    const outcome = commitTx();
+    if (outcome.kind === 'not_found') {
+      return reply.code(404).send({ error: '目标文件节点不存在' });
+    }
+    if (outcome.kind === 'conflict') {
       return reply.code(409).send({
         error: '检测到云端已有更新版本，请确认是否另存为冲突副本',
         conflict: true,
-        remoteVersion: latestFile ?? null,
+        remoteVersion: outcome.latestFile,
       });
     }
 
-    let targetNodeId = nodeId;
-    let nextVersion = isInitialUpload ? 1 : node.current_version + 1;
-
-    if (hasConflict && forceConflictCopy) {
-      const copyId = crypto.randomUUID();
-      const parentPath = node.path.replace(new RegExp(`${node.id}/$`), '');
-      const copyPath = `${parentPath}${copyId}/`;
-      const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
-      const copyTitle = `${node.title}（冲突副本 ${stamp}）`;
-
-      db.prepare(
-        `INSERT INTO nodes (id, user_id, parent_id, path, rank, title, node_type, current_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1)`
-      ).run(copyId, auth.userId, node.parent_id, copyPath, rankBetween(null, null), copyTitle, node.node_type);
-      targetNodeId = copyId;
-      nextVersion = 1;
-    }
-
-    const fileId = crypto.randomUUID();
-    db.prepare(
-      `INSERT INTO node_files (id, node_id, version, file_name, mime_type, file_size, sha256, storage_key, source_device)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(fileId, targetNodeId, nextVersion, fileName, mimeType, fileSize, sha256, storageKey, deviceName);
-
-    db.prepare(
-      "UPDATE nodes SET current_file_id = ?, current_version = ?, updated_at = datetime('now') WHERE id = ?"
-    ).run(fileId, nextVersion, targetNodeId);
-
     // 投递进程内异步预览与纯文本抽取队列（零 Redis 依赖）
-    enqueuePreviewTask({ fileId, nodeId: targetNodeId, storageKey, fileName });
+    enqueuePreviewTask({ fileId: outcome.fileId, nodeId: outcome.targetNodeId, storageKey, fileName });
 
     return {
       ok: true,
-      nodeId: targetNodeId,
-      fileId,
-      version: nextVersion,
-      createdConflictCopy: hasConflict && forceConflictCopy,
+      nodeId: outcome.targetNodeId,
+      fileId: outcome.fileId,
+      version: outcome.nextVersion,
+      createdConflictCopy: outcome.createdConflictCopy,
     };
   });
 

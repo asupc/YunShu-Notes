@@ -1,3 +1,4 @@
+import { sanitizeHtml } from '../lib/sanitizeHtml';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Clock, History, RotateCcw, X } from 'lucide-react';
 import type { NoteVersionDetail, NoteVersionSummary } from '@yunshu/shared';
@@ -342,7 +343,7 @@ export const NoteHistoryDrawer: React.FC<NoteHistoryDrawerProps> = ({
                       <div
                         className="ProseMirror text-sm text-slate-800 dark:text-slate-200"
                         dangerouslySetInnerHTML={{
-                          __html: blk.html || '<p style="color:#94a3b8">（空文本区域）</p>',
+                          __html: blk.html ? sanitizeHtml(blk.html) : '<p style="color:#94a3b8">（空文本区域）</p>',
                         }}
                       />
                     </div>

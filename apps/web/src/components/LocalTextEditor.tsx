@@ -89,6 +89,15 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
 
   const previewScrollRef = useRef<HTMLDivElement>(null);
   const previewBodyRef = useRef<HTMLDivElement>(null);
+  const dirtyRef = useRef(false);
+  const latestContentRef = useRef(session.content);
+  const latestPathRef = useRef(session.localPath);
+  const latestKindRef = useRef(session.kind);
+
+  dirtyRef.current = dirty;
+  latestContentRef.current = content;
+  latestPathRef.current = session.localPath;
+  latestKindRef.current = session.kind;
 
   const theme = useAppStore((s) => s.theme);
   const showTip = useAppStore((s) => s.showTip);
@@ -116,6 +125,30 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
     walk(tree, 1);
     return out;
   }, [session.kind, notesTree, docsTree]);
+
+  // 注册到全局编辑态刷新器：切换文档标签或打开另一本地文件前自动落盘保存，防止静默丢弃未保存修改
+  useEffect(() => {
+    const flusher = async () => {
+      if (latestKindRef.current !== 'text' || !dirtyRef.current) return true;
+      const targetPath = latestPathRef.current;
+      const snapshot = latestContentRef.current;
+      try {
+        try {
+          await tauriInvoke('write_local_workspace_text_file', { path: targetPath, content: snapshot });
+        } catch {
+          await writeLocalMarkdownDisk(targetPath, snapshot);
+        }
+        dirtyRef.current = false;
+        setDirty(false);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const registerFlusher = useAppStore.getState().registerEditorFlusher;
+    registerFlusher(flusher);
+    return () => registerFlusher(null);
+  }, []);
 
   useEffect(() => {
     setContent(session.content);

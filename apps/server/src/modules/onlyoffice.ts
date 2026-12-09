@@ -79,19 +79,34 @@ function requestBase(req: FastifyRequest): string {
 
 // 保存回调中的文件地址由 ONLYOFFICE 生成，可能带公网 Host（如 note.678120.cn:8888/onlyoffice/cache/...）。
 // 服务端容器内统一改走 ONLYOFFICE 容器内网地址，避免 NAT 回环失败，或被前端 SPA 的 index.html 兜底成 200。
-function resolveCallbackFileUrl(raw: string): string {
+function resolveCallbackFileUrl(raw: string): string | null {
   try {
     const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      return null;
+    }
+    const allowedOrigins = new Set<string>();
+    for (const candidate of [config.onlyofficeInternalUrl, config.onlyofficeUrl]) {
+      if (!candidate) continue;
+      try {
+        allowedOrigins.add(new URL(candidate).origin);
+      } catch {
+        // ignore invalid configured URL
+      }
+    }
+    if (allowedOrigins.size === 0 || !allowedOrigins.has(url.origin)) {
+      return null;
+    }
     const pathname = url.pathname.startsWith('/onlyoffice/')
       ? url.pathname.slice('/onlyoffice'.length)
       : url.pathname;
     if (config.onlyofficeInternalUrl && pathname.startsWith('/cache/')) {
       return `${config.onlyofficeInternalUrl}${pathname}${url.search}`;
     }
+    return url.toString();
   } catch {
-    // 非绝对 URL 或解析失败时保持原样
+    return null;
   }
-  return raw;
 }
 
 function resolveOnlyOfficeDocType(fileName: string): { fileType: string; documentType: 'word' | 'cell' | 'slide' } | null {
@@ -286,7 +301,11 @@ export async function registerOnlyOfficeRoutes(app: FastifyInstance): Promise<vo
     if ((status === 2 || status === 6) && fileUrl) {
       try {
         const fetchUrl = resolveCallbackFileUrl(fileUrl);
-        const res = await fetch(fetchUrl);
+        if (!fetchUrl) {
+          app.log.warn(`[ONLYOFFICE] 拒绝非白名单保存地址: ${fileUrl}`);
+          return reply.code(403).send({ error: 1 });
+        }
+        const res = await fetch(fetchUrl, { redirect: 'error' });
         if (!res.ok) {
           app.log.error(`[ONLYOFFICE] 下载保存文件失败 HTTP ${res.status}: ${fetchUrl}`);
           return reply.code(200).send({ error: 1 });

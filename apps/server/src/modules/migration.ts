@@ -9,7 +9,10 @@ function sanitizeOneNoteHtml(rawHtml: string): { cleanHtml: string; plainText: s
   const bodyMatch = rawHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
   let html = bodyMatch ? bodyMatch[1] : rawHtml;
   html = html.replace(/style="[^"]*position\s*:\s*absolute[^"]*"/gi, '');
-  html = html.replace(/<script[\s\S]*?<\/script>/gi, '');
+  html = html.replace(/<(script|iframe|object|embed|svg|style|link|meta|base)\b[\s\S]*?<\/\1>/gi, '');
+  html = html.replace(/<(script|iframe|object|embed|svg|link|meta|base)\b[^>]*\/?>/gi, '');
+  html = html.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+  html = html.replace(/\b(href|src)\s*=\s*(["'])\s*(?:javascript|vbscript|data:text\/html):[^"']*\2/gi, '$1=$2#$2');
   const plainText = html
     .replace(/<[^>]+>/g, ' ')
     .replace(/\s+/g, ' ')
@@ -167,6 +170,14 @@ export async function registerMigrationRoutes(app: FastifyInstance): Promise<voi
        VALUES (?, ?, 'graph_api', ?, 'running')`
     ).run(jobId, auth.userId, targetNodeId);
 
+    let graphBasePath = '/root/';
+    if (targetNodeId) {
+      const parentRow = db
+        .prepare('SELECT path FROM nodes WHERE id = ? AND user_id = ?')
+        .get(targetNodeId, auth.userId) as { path: string } | undefined;
+      if (parentRow?.path) graphBasePath = parentRow.path;
+    }
+
     void (async () => {
       const errors: Array<{ pageTitle: string; reason: string; retryable: boolean }> = [];
       let imported = 0;
@@ -210,7 +221,7 @@ export async function registerMigrationRoutes(app: FastifyInstance): Promise<voi
                 const rawHtml = contentRes.ok ? await contentRes.text() : '';
                 const { cleanHtml, plainText } = sanitizeOneNoteHtml(rawHtml);
                 const nid = crypto.randomUUID();
-                const npath = `/root/${nid}/`;
+                const npath = `${graphBasePath}${nid}/`;
                 db.prepare(
                   `INSERT INTO nodes (id, user_id, parent_id, path, rank, title, node_type, content_html, plain_text)
                    VALUES (?, ?, ?, ?, ?, ?, 'note', ?, ?)`

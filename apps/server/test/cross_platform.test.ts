@@ -609,3 +609,133 @@ test('VS Code 风格高级搜索（Aa/全词/正则/包含排除/按行匹配）
   assert.ok(plainAfter.includes('line2: fetchUserList'));
   assert.ok(plainAfter.includes('line3: FetchUser'));
 });
+
+test('对抗式安全回归：禁止 files/commit 篡改 storageKey 读取 yunshu.db 或穿越路径', async () => {
+  const createRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: { nodeType: 'pdf', section: 'docs', title: '安全测试文档.pdf' },
+  });
+  assert.equal(createRes.statusCode, 200, createRes.body);
+  const nodeId = (createRes.json() as { node: { id: string } }).node.id;
+
+  const badKeys = [
+    'yunshu.db',
+    '../yunshu.db',
+    'files/' + 'a'.repeat(64) + '/../../yunshu.db',
+    'files/' + 'b'.repeat(64) + '/mismatch.pdf',
+  ];
+  for (const storageKey of badKeys) {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/files/commit',
+      headers: authHeaders(),
+      payload: {
+        nodeId,
+        baseVersion: 0,
+        storageKey,
+        fileName: 'evil.pdf',
+        mimeType: 'application/pdf',
+        fileSize: 128,
+        sha256: 'a'.repeat(64),
+      },
+    });
+    assert.equal(res.statusCode, 400, `Expected 400 for storageKey=${storageKey}, got ${res.statusCode}: ${res.body}`);
+  }
+
+  const { resolveStoragePath } = await import('../src/storage');
+  assert.throws(() => resolveStoragePath('yunshu.db'));
+  assert.throws(() => resolveStoragePath('../yunshu-other/secret.txt'));
+  assert.throws(() => resolveStoragePath('files/../../etc/passwd'));
+});
+
+test('对抗式安全回归：SVG 资产强制 sandbox CSP、ReDoS 正则拦截、富文本替换转义与 OneNote XSS 净化', async () => {
+  // 1. SVG 上传与 CSP sandbox 防护
+  const svgPayload = '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(1)</script></svg>';
+  const upSvg = await app.inject({
+    method: 'POST',
+    url: '/api/v1/assets/image',
+    headers: authHeaders({ 'content-type': 'image/svg+xml' }),
+    payload: Buffer.from(svgPayload, 'utf8'),
+  });
+  assert.equal(upSvg.statusCode, 200, upSvg.body);
+  const svgFile = (upSvg.json() as { fileName: string }).fileName;
+  const getSvg = await app.inject({ method: 'GET', url: `/api/v1/assets/${svgFile}` });
+  assert.equal(getSvg.statusCode, 200);
+  assert.match(String(getSvg.headers['content-security-policy'] ?? ''), /sandbox/i);
+  assert.equal(getSvg.headers['x-content-type-options'], 'nosniff');
+
+  // 2. ReDoS 嵌套量词正则拦截
+  const redosRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/search?q=${encodeURIComponent('(a+)+$')}&regex=1`,
+    headers: authHeaders(),
+  });
+  assert.equal(redosRes.statusCode, 200);
+  const redosJson = redosRes.json() as { hits: unknown[]; regexError?: string };
+  assert.equal(redosJson.hits.length, 0);
+  assert.ok(redosJson.regexError && redosJson.regexError.includes('嵌套量词'));
+
+  // 3. 跨文档替换对 note 节点的 HTML 实体转义
+  const noteRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/nodes',
+    headers: authHeaders(),
+    payload: {
+      nodeType: 'note',
+      section: 'notes',
+      title: '替换转义测试',
+      contentHtml: '<p>Hello TARGET_TOKEN world</p>',
+      plainText: 'Hello TARGET_TOKEN world',
+    },
+  });
+  assert.equal(noteRes.statusCode, 200);
+  const noteId = (noteRes.json() as { node: { id: string } }).node.id;
+
+  const repRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/search/replace',
+    headers: authHeaders(),
+    payload: {
+      query: 'TARGET_TOKEN',
+      replaceWith: '<img src=x onerror=alert(1)>',
+      nodeIds: [noteId],
+    },
+  });
+  assert.equal(repRes.statusCode, 200, repRes.body);
+  const detailRes = await app.inject({
+    method: 'GET',
+    url: `/api/v1/nodes/${noteId}`,
+    headers: authHeaders(),
+  });
+  const detailHtml = (detailRes.json() as { contentHtml: string }).contentHtml;
+  assert.ok(!detailHtml.includes('<img src=x onerror=alert(1)>'), `Unescaped HTML injected: ${detailHtml}`);
+  assert.ok(detailHtml.includes('&lt;img src=x onerror=alert(1)&gt;'));
+
+  // 4. OneNote 导入 XSS 净化
+  const impRes = await app.inject({
+    method: 'POST',
+    url: '/api/v1/migrations/onepkg-batch',
+    headers: authHeaders(),
+    payload: {
+      rootTitle: '安全导入测试',
+      pages: [
+        {
+          title: '恶意页面',
+          folderPath: [],
+          level: 0,
+          htmlContent: '<p onclick="alert(1)">正文</p><iframe src="https://evil.test"></iframe><a href="javascript:alert(2)">点我</a>',
+        },
+      ],
+    },
+  });
+  assert.equal(impRes.statusCode, 200, impRes.body);
+  const treeRes = await app.inject({ method: 'GET', url: '/api/v1/nodes/tree', headers: authHeaders() });
+  const nodes = (treeRes.json() as { nodes: Array<{ id: string; title: string }> }).nodes;
+  const evilNode = nodes.find((n) => n.title === '恶意页面');
+  assert.ok(evilNode);
+  const evilDetail = await app.inject({ method: 'GET', url: `/api/v1/nodes/${evilNode.id}`, headers: authHeaders() });
+  const sanitized = (evilDetail.json() as { contentHtml: string }).contentHtml;
+  assert.ok(!/onclick|javascript:|<iframe/i.test(sanitized), `Sanitization failed: ${sanitized}`);
+});

@@ -74,6 +74,7 @@ pub fn run() {
                     if p.is_file() {
                         normalized_paths.push(file_assoc::normalize_local_path(p));
                     } else if p.is_dir() {
+                        file_assoc::authorize_workspace_root(p);
                         normalized_dirs.push(file_assoc::normalize_local_path(p));
                     }
                 }

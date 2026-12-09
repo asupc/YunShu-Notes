@@ -256,7 +256,13 @@ export const App: React.FC = () => {
       const detail = (ev as CustomEvent<LocalOnlyFileSession>).detail;
       if (!detail?.localPath) return;
       const tabId = `local:${detail.localPath}`;
-      setLocalSessionMap((prev) => ({ ...prev, [tabId]: detail }));
+      setLocalSessionMap((prev) => {
+        const old = prev[tabId];
+        if (old?.blobUrl && old.blobUrl !== detail.blobUrl) {
+          URL.revokeObjectURL(old.blobUrl);
+        }
+        return { ...prev, [tabId]: detail };
+      });
       void useAppStore.getState().flushCurrentEditor().then((ok) => {
         if (ok) useAppStore.getState().selectNode(tabId, { recordRecent: false });
       });

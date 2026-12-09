@@ -1,7 +1,34 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const dataDir = path.resolve(process.env.DATA_DIR ?? path.join(process.cwd(), 'data'));
+
+function resolveJwtSecret(): string {
+  const fromEnv = process.env.JWT_SECRET?.trim();
+  if (fromEnv && fromEnv !== 'yunshu-dev-jwt-secret-change-me') {
+    return fromEnv;
+  }
+  const secretFile = path.join(dataDir, '.jwt_secret');
+  try {
+    if (fs.existsSync(secretFile)) {
+      const saved = fs.readFileSync(secretFile, 'utf8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    fs.mkdirSync(dataDir, { recursive: true });
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const corsOrigins = (process.env.CORS_ORIGINS ?? '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
 
 export const config = {
   port: Number(process.env.PORT ?? 3001),
@@ -11,7 +38,8 @@ export const config = {
   sqlitePath: path.resolve(process.env.SQLITE_PATH ?? path.join(dataDir, 'yunshu.db')),
   filesDir: path.join(dataDir, 'files'),
   previewsDir: path.join(dataDir, 'previews'),
-  jwtSecret: process.env.JWT_SECRET ?? 'yunshu-dev-jwt-secret-change-me',
+  jwtSecret: resolveJwtSecret(),
+  corsOrigins,
   // 注册入口默认关闭；需要新增账号时临时设为 true 并重启容器
   allowRegistration: process.env.ALLOW_REGISTRATION === 'true',
   // ONLYOFFICE Docs 社区版配置（留空则关闭在线编辑，保留零依赖预览与本机 Office 唤起）

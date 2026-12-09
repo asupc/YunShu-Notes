@@ -1,3 +1,4 @@
+import { sanitizeHtml } from '../lib/sanitizeHtml';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { BookmarkCheck, ChevronLeft, ChevronRight, Clock, Download, Edit3, ExternalLink, Quote, RefreshCw, RotateCcw, Upload, X } from 'lucide-react';
@@ -946,7 +947,7 @@ export const OfficePreview: React.FC<Props> = ({ node, headerMetaSlot, headerAct
                   <div
                     ref={docxBodyRef}
                     className="ProseMirror max-w-4xl mx-auto p-6 sm:p-10 rounded-xl bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-sm text-slate-800 dark:text-slate-200"
-                    dangerouslySetInnerHTML={{ __html: inlinePreview.html }}
+                    dangerouslySetInnerHTML={{ __html: sanitizeHtml(inlinePreview.html) }}
                   />
                 </div>
                 {selectionPopover && (

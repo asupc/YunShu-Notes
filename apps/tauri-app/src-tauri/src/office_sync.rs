@@ -1,20 +1,20 @@
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(target_os = "android"))]
 use tauri_plugin_opener::OpenerExt;
 
-static ACTIVE_WATCHERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ACTIVE_WATCHERS: OnceLock<Mutex<HashMap<String, Sender<()>>>> = OnceLock::new();
 
-fn active_watchers() -> &'static Mutex<HashSet<String>> {
-    ACTIVE_WATCHERS.get_or_init(|| Mutex::new(HashSet::new()))
+fn active_watchers() -> &'static Mutex<HashMap<String, Sender<()>>> {
+    ACTIVE_WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -33,13 +33,22 @@ struct PresignResponse {
     upload_url: Option<String>,
 }
 
-fn compute_sha256_with_retry(path: &Path) -> Result<String, String> {
+fn is_valid_node_id(node_id: &str) -> bool {
+    !node_id.is_empty()
+        && node_id.len() <= 64
+        && node_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn read_bytes_and_sha256_with_retry(path: &Path) -> Result<(Vec<u8>, String), String> {
     for attempt in 0..5 {
         match fs::read(path) {
             Ok(bytes) => {
                 let mut hasher = Sha256::new();
                 hasher.update(&bytes);
-                return Ok(hex::encode(hasher.finalize()));
+                let hash = hex::encode(hasher.finalize());
+                return Ok((bytes, hash));
             }
             Err(_) if attempt < 4 => {
                 std::thread::sleep(Duration::from_millis(500));
@@ -68,6 +77,10 @@ pub async fn open_office_node(
     api_base: String,
     auth_token: String,
 ) -> Result<String, String> {
+    if !is_valid_node_id(&node_id) {
+        return Err("非法的文档节点 ID".to_string());
+    }
+
     let cache_root = app
         .path()
         .app_cache_dir()
@@ -75,14 +88,15 @@ pub async fn open_office_node(
     let node_dir: PathBuf = cache_root.join("office_workspace").join(&node_id);
     fs::create_dir_all(&node_dir).map_err(|e| format!("创建节点缓存目录失败: {}", e))?;
 
-    let safe_file_name = file_name
-        .replace('/', "_")
-        .replace('\\', "_")
-        .replace(':', "_");
+    let safe_file_name = Path::new(&file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("document.docx")
+        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
     let local_path = node_dir.join(&safe_file_name);
 
-    let need_download = match compute_sha256_with_retry(&local_path) {
-        Ok(local_hash) => local_hash != sha256,
+    let need_download = match read_bytes_and_sha256_with_retry(&local_path) {
+        Ok((_, local_hash)) => local_hash != sha256,
         Err(_) => true,
     };
 
@@ -119,13 +133,16 @@ pub async fn open_office_node(
         },
     );
 
-    // 防止同一节点重复打开时创建多个重复监听线程（避免内存泄漏与重复上传）
+    // 替换旧监听线程（确保刷新后的 auth_token 与最新 base_version 生效，避免线程泄漏与 401/409）
+    let (stop_tx, stop_rx) = channel::<()>();
     {
-        let mut guard = active_watchers().lock().map_err(|e| e.to_string())?;
-        if guard.contains(&node_id) {
-            return Ok(path_str);
+        let mut guard = match active_watchers().lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(old_stop) = guard.insert(node_id.clone(), stop_tx) {
+            let _ = old_stop.send(());
         }
-        guard.insert(node_id.clone());
     }
 
     let watch_dir = node_dir.clone();
@@ -137,54 +154,60 @@ pub async fn open_office_node(
     std::thread::spawn(move || {
         let (tx, rx) = channel();
         let Ok(mut watcher) = notify::recommended_watcher(tx) else {
-            if let Ok(mut g) = active_watchers().lock() {
-                g.remove(&watched_node_id);
-            }
             return;
         };
         if watcher
             .watch(&watch_dir, RecursiveMode::NonRecursive)
             .is_err()
         {
-            if let Ok(mut g) = active_watchers().lock() {
-                g.remove(&watched_node_id);
-            }
             return;
         }
 
-        // 复用单一 HTTP Client，避免每次保存重建连接池与 Tokio Runtime
         let http_client = reqwest::Client::new();
         let mut last_synced_hash = sha256;
         let mut current_version = base_version;
-        let mut last_event = Instant::now() - Duration::from_secs(10);
+        let debounce = Duration::from_millis(900);
+        let tick = Duration::from_millis(200);
+        let mut pending_since: Option<Instant> = None;
 
-        while let Ok(res) = rx.recv() {
-            let Ok(event) = res else { continue };
-            let relevant = matches!(
-                event.kind,
-                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Any
-            );
-            if !relevant {
-                continue;
+        loop {
+            match stop_rx.try_recv() {
+                Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
 
-            let matched = event.paths.iter().any(|p| {
-                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
-                    return false;
-                };
-                !is_office_temp_file(fname) && fname == target_name
-            });
-            if !matched {
-                continue;
+            match rx.recv_timeout(tick) {
+                Ok(Ok(event)) => {
+                    let relevant = matches!(
+                        event.kind,
+                        EventKind::Modify(_) | EventKind::Create(_) | EventKind::Any
+                    );
+                    if relevant {
+                        let matched = event.paths.iter().any(|p| {
+                            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                                return false;
+                            };
+                            !is_office_temp_file(fname) && fname == target_name
+                        });
+                        if matched {
+                            pending_since = Some(Instant::now());
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
 
-            if last_event.elapsed() < Duration::from_millis(1200) {
+            let Some(since) = pending_since else {
+                continue;
+            };
+            if since.elapsed() < debounce {
                 continue;
             }
-            last_event = Instant::now();
-            std::thread::sleep(Duration::from_millis(1200));
+            pending_since = None;
 
-            let Ok(new_hash) = compute_sha256_with_retry(&target_file) else {
+            // 单次读取并计算 SHA-256，消除哈希与上传字节不一致的 TOCTOU 竞态
+            let Ok((bytes, new_hash)) = read_bytes_and_sha256_with_retry(&target_file) else {
                 continue;
             };
             if new_hash == last_synced_hash {
@@ -201,7 +224,6 @@ pub async fn open_office_node(
             );
 
             let upload_result: Result<i32, String> = tauri::async_runtime::block_on(async {
-                let bytes = fs::read(&target_file).map_err(|e| e.to_string())?;
                 let lower_name = target_name.to_lowercase();
                 let mime = if lower_name.ends_with(".xlsx") {
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -228,6 +250,8 @@ pub async fn open_office_node(
                     .send()
                     .await
                     .map_err(|e| e.to_string())?
+                    .error_for_status()
+                    .map_err(|e| format!("申请上传签名失败: {}", e))?
                     .json()
                     .await
                     .map_err(|e| e.to_string())?;
@@ -240,7 +264,9 @@ pub async fn open_office_node(
                             .body(bytes.clone())
                             .send()
                             .await
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| e.to_string())?
+                            .error_for_status()
+                            .map_err(|e| format!("上传文件内容失败: {}", e))?;
                     }
                 }
 
@@ -281,6 +307,10 @@ pub async fn open_office_node(
                     return Err("conflict".to_string());
                 }
 
+                commit_resp
+                    .error_for_status()
+                    .map_err(|e| format!("提交文件版本失败: {}", e))?;
+
                 Ok(current_version + 1)
             });
 
@@ -318,10 +348,6 @@ pub async fn open_office_node(
                     );
                 }
             }
-        }
-
-        if let Ok(mut g) = active_watchers().lock() {
-            g.remove(&watched_node_id);
         }
     });
 

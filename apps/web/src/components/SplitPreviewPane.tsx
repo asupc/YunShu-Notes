@@ -1,3 +1,4 @@
+import { sanitizeHtml } from '../lib/sanitizeHtml';
 import React, { useEffect, useState } from 'react';
 import { ArrowLeftRight, FileCode2, FileText, X } from 'lucide-react';
 import type { NodeMeta } from '@yunshu/shared';
@@ -128,7 +129,7 @@ export const SplitPreviewPane: React.FC<Props> = ({ node, onClose, onPromoteToMa
         ) : (
           <div
             className="md-preview ProseMirror w-full max-w-none px-5 py-4 text-sm text-slate-800 dark:text-slate-200"
-            dangerouslySetInnerHTML={{ __html: html }}
+            dangerouslySetInnerHTML={{ __html: sanitizeHtml(html) }}
           />
         )}
       </div>

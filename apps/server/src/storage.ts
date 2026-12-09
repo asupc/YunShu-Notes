@@ -6,13 +6,40 @@ import { config } from './config';
 /**
  * 校验并解析本地安全文件路径，防止路径穿越
  */
+const ALLOWED_STORAGE_PREFIXES = ['files/', 'previews/', 'assets/'];
+
 export function resolveStoragePath(storageKey: string): string {
-  const safeRel = storageKey.replace(/^\/+/, '');
-  const full = path.resolve(config.dataDir, safeRel);
-  if (!full.startsWith(config.dataDir)) {
+  const normalized = storageKey.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!normalized || normalized.includes('\0') || normalized.split('/').includes('..')) {
+    throw new Error('非法存储路径');
+  }
+  if (!ALLOWED_STORAGE_PREFIXES.some((prefix) => normalized.startsWith(prefix))) {
+    throw new Error('非法存储路径：禁止访问受限目录');
+  }
+  const baseWithSep = config.dataDir.endsWith(path.sep) ? config.dataDir : `${config.dataDir}${path.sep}`;
+  const full = path.resolve(config.dataDir, normalized);
+  if (!full.startsWith(baseWithSep)) {
     throw new Error('非法存储路径');
   }
   return full;
+}
+
+export function isValidFileStorageKey(storageKey: string, expectedSha256: string): boolean {
+  if (!/^[a-f0-9]{64}$/i.test(expectedSha256)) return false;
+  const normalized = storageKey.replace(/\\/g, '/');
+  if (!normalized.startsWith(`files/${expectedSha256.toLowerCase()}/`)) return false;
+  const rest = normalized.slice(`files/${expectedSha256.toLowerCase()}/`.length);
+  return rest.length > 0 && !rest.includes('/') && !rest.includes('..') && !rest.includes('\0');
+}
+
+export async function storageFileExists(storageKey: string): Promise<boolean> {
+  try {
+    const full = resolveStoragePath(storageKey);
+    const stat = await fs.stat(full);
+    return stat.isFile();
+  } catch {
+    return false;
+  }
 }
 
 export async function writeStorageFile(storageKey: string, data: Buffer): Promise<void> {

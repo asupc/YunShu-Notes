@@ -847,6 +847,15 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
       source = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
     }
     const flags = opts.caseSensitive ? 'gu' : 'giu';
+    if (opts.regex) {
+      if (source.length > 200) {
+        return { re: null, error: '正则表达式过长（最多 200 字符）' };
+      }
+      // 拦截常见嵌套量词回溯（如 (a+)+、(a*)*、(a+){2,}），防止 ReDoS 阻塞事件循环
+      if (/\([^()]*([+*?]|\{\d+,\d*\})[^()]*\)\s*([+*?]|\{\d+,\d*\})/.test(source)) {
+        return { re: null, error: '正则表达式包含嵌套量词，存在回溯性能风险，请简化表达式' };
+      }
+    }
     try {
       return { re: new RegExp(source, flags) };
     } catch (err) {
@@ -1052,8 +1061,8 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     if (ancestorIds.size > 0) {
       const ids = Array.from(ancestorIds);
       const ancRows = db
-        .prepare(`SELECT id, title FROM nodes WHERE id IN (${ids.map(() => '?').join(',')})`)
-        .all(...ids) as Array<{ id: string; title: string }>;
+        .prepare(`SELECT id, title FROM nodes WHERE user_id = ? AND id IN (${ids.map(() => '?').join(',')})`)
+        .all(auth.userId, ...ids) as Array<{ id: string; title: string }>;
       for (const a of ancRows) titleMap.set(a.id, a.title);
     }
 
@@ -1072,8 +1081,10 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     }> = [];
 
     let totalMatches = 0;
+    const scanDeadline = Date.now() + 1500;
 
     for (const r of candidateRows) {
+      if (Date.now() > scanDeadline) break;
       const breadcrumb = r.path
         .split('/')
         .filter((seg) => seg && seg !== 'root' && seg !== r.id)
@@ -1171,11 +1182,20 @@ export async function registerNodeRoutes(app: FastifyInstance): Promise<void> {
     const updatedNodeIds: string[] = [];
     let replacedCount = 0;
 
+    const escapeHtmlText = (raw: string): string =>
+      raw
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+
     const replaceHtmlTextNodes = (html: string, pattern: RegExp, rep: string): string => {
-      // 仅替换 HTML 标签外部的纯文本片段，避免破坏标签属性
+      // 仅替换 HTML 标签外部的纯文本片段，并对替换文本进行 HTML 转义，防止破坏结构或注入标签
+      const safeRep = escapeHtmlText(rep);
       return html.replace(/(^|>)([^<]+)(?=<|$)/g, (_full, gt: string, segment: string) => {
         pattern.lastIndex = 0;
-        const nextSeg = body.regex ? segment.replace(pattern, rep) : segment.replace(pattern, () => rep);
+        const nextSeg = body.regex ? segment.replace(pattern, safeRep) : segment.replace(pattern, () => safeRep);
         return `${gt}${nextSeg}`;
       });
     };

@@ -71,6 +71,90 @@ const MAX_LOCAL_OPEN_FILE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB
 const MAX_LOCAL_MD_BYTES: u64 = 20 * 1024 * 1024; // 20 MB
 
 static CUSTOM_FORMATS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+static WORKSPACE_ROOTS: OnceLock<RwLock<Vec<PathBuf>>> = OnceLock::new();
+
+fn workspace_roots_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return Some(PathBuf::from(appdata).join("YunShuNotes").join("workspace_roots.json"));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(xdg).join("YunShuNotes").join("workspace_roots.json"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return Some(PathBuf::from(home).join(".config").join("YunShuNotes").join("workspace_roots.json"));
+    }
+    None
+}
+
+fn load_persisted_workspace_roots() -> Vec<PathBuf> {
+    let Some(cfg_path) = workspace_roots_config_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(cfg_path) else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    parsed
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .collect()
+}
+
+fn workspace_roots_store() -> &'static RwLock<Vec<PathBuf>> {
+    WORKSPACE_ROOTS.get_or_init(|| RwLock::new(load_persisted_workspace_roots()))
+}
+
+/// 登记由用户主动选择、拖拽或命令行右键打开的本地目录到工作区白名单（防御 XSS 任意磁盘读写）
+pub fn authorize_workspace_root(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut guard = match workspace_roots_store().write() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if !guard.iter().any(|p| p == &canon) {
+        guard.push(canon);
+        if let Some(cfg_path) = workspace_roots_config_path() {
+            if let Some(parent) = cfg_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let list: Vec<String> = guard.iter().map(|p| normalize_local_path(p)).collect();
+            if let Ok(json) = serde_json::to_string_pretty(&list) {
+                let _ = std::fs::write(cfg_path, json);
+            }
+        }
+    }
+}
+
+fn ensure_path_in_workspace(target: &Path, allow_missing_leaf: bool) -> Result<(), String> {
+    let canon = if allow_missing_leaf && !target.exists() {
+        let parent = target.parent().ok_or_else(|| "无法解析目标父目录".to_string())?;
+        let canon_parent = std::fs::canonicalize(parent).map_err(|_| "目标父目录不存在".to_string())?;
+        let leaf = target.file_name().ok_or_else(|| "非法文件名".to_string())?;
+        canon_parent.join(leaf)
+    } else {
+        std::fs::canonicalize(target).map_err(|_| format!("本地路径不存在：{}", target.display()))?
+    };
+
+    let guard = match workspace_roots_store().read() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let in_root = guard.iter().any(|root| canon.starts_with(root));
+    if !in_root {
+        return Err("安全限制：目标路径不在已授权的本地工作区目录内，请先通过「打开目录」选择该目录".to_string());
+    }
+    Ok(())
+}
 
 fn custom_formats_config_path() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -266,6 +350,7 @@ pub fn collect_folder_args_from_strs(args: &[String]) -> Vec<String> {
         }
         let candidate = PathBuf::from(raw);
         if candidate.is_dir() {
+            authorize_workspace_root(&candidate);
             let text = normalize_local_path(&candidate);
             if !out.contains(&text) {
                 out.push(text);
@@ -1203,6 +1288,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }
         let pb = PathBuf::from(&raw);
         if pb.is_dir() {
+            authorize_workspace_root(&pb);
             return Ok(Some(normalize_local_path(&pb)));
         }
         return Ok(None);
@@ -1224,6 +1310,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         }
         let pb = PathBuf::from(&raw);
         if pb.is_dir() {
+            authorize_workspace_root(&pb);
             return Ok(Some(normalize_local_path(&pb)));
         }
         return Ok(None);
@@ -1241,6 +1328,7 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
                 if !raw.is_empty() {
                     let pb = PathBuf::from(&raw);
                     if pb.is_dir() {
+                        authorize_workspace_root(&pb);
                         return Ok(Some(normalize_local_path(&pb)));
                     }
                 }
@@ -1258,6 +1346,7 @@ pub fn list_local_dir_entries(dir_path: String) -> Result<Vec<LocalDirEntry>, St
     if !pb.exists() || !pb.is_dir() {
         return Err(format!("本地目录不存在：{dir_path}"));
     }
+    ensure_path_in_workspace(&pb, false)?;
     let read_dir = std::fs::read_dir(&pb).map_err(|e| format!("读取目录失败：{e}"))?;
     let mut entries: Vec<LocalDirEntry> = Vec::new();
     for item in read_dir.flatten() {
@@ -1309,6 +1398,7 @@ pub fn read_local_workspace_text_file(path: String) -> Result<LocalWorkspaceFile
     if !file_path.is_file() {
         return Err(format!("本地文件不存在：{path}"));
     }
+    ensure_path_in_workspace(&file_path, false)?;
     let meta = std::fs::metadata(&file_path).map_err(|e| format!("读取文件信息失败：{e}"))?;
     if meta.len() > MAX_WORKSPACE_TEXT_BYTES {
         return Err("文件超过 10 MB，暂不支持直接以文本模式编辑".to_string());
@@ -1338,6 +1428,7 @@ pub fn read_local_workspace_text_file(path: String) -> Result<LocalWorkspaceFile
 #[tauri::command]
 pub fn write_local_workspace_text_file(path: String, content: String) -> Result<LocalMarkdownWriteResult, String> {
     let file_path = PathBuf::from(&path);
+    ensure_path_in_workspace(&file_path, true)?;
     if let Some(parent) = file_path.parent() {
         if !parent.exists() {
             std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
@@ -1387,6 +1478,7 @@ pub fn create_local_workspace_entry(
     if !parent.exists() || !parent.is_dir() {
         return Err("父目录不存在".to_string());
     }
+    ensure_path_in_workspace(&parent, false)?;
     let target = parent.join(clean_name);
     if target.exists() {
         return Err(format!("「{clean_name}」已存在"));
@@ -1419,6 +1511,7 @@ pub fn open_local_file_with_system_default(app: AppHandle, path: String) -> Resu
     if !target.exists() || !target.is_file() {
         return Err(format!("本地文件不存在：{path}"));
     }
+    ensure_path_in_workspace(&target, false)?;
     app.opener()
         .open_path(target.to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| format!("使用本地软件打开失败：{e}"))?;
