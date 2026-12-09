@@ -1411,6 +1411,20 @@ pub fn create_local_workspace_entry(
     })
 }
 
+/// 使用操作系统默认关联软件打开本地文件（用于 YunShu-Notes 暂不支持编辑/预览的二进制或办公格式）
+#[tauri::command]
+pub fn open_local_file_with_system_default(app: AppHandle, path: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let target = PathBuf::from(&path);
+    if !target.exists() || !target.is_file() {
+        return Err(format!("本地文件不存在：{path}"));
+    }
+    app.opener()
+        .open_path(target.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("使用本地软件打开失败：{e}"))?;
+    Ok(())
+}
+
 /// 在系统文件管理器中打开任意本地文件或目录
 #[tauri::command]
 pub fn reveal_local_path_in_explorer(path: String) -> Result<(), String> {

@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   CloudUpload,
+  ExternalLink,
   FileCode2,
   FilePlus2,
   FileText,
@@ -64,6 +65,7 @@ export const LocalFolderExplorer: React.FC = () => {
   const [childrenMap, setChildrenMap] = useState<Record<string, LocalDirEntry[]>>({});
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
   const [creating, setCreating] = useState<{ parentDir: string; isDir: boolean } | null>(null);
   const [createName, setCreateName] = useState('');
@@ -203,6 +205,19 @@ export const LocalFolderExplorer: React.FC = () => {
     }
   };
 
+  const openWithSystemApp = async (entry: LocalDirEntry) => {
+    if (!isTauriRuntime()) {
+      showTip('使用本地软件打开仅支持云树笔记桌面端', 'error');
+      return;
+    }
+    try {
+      await tauriInvoke<void>('open_local_file_with_system_default', { path: entry.path });
+      showTip(`已调用本地默认软件打开「${entry.name}」`);
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '使用本地软件打开失败', 'error');
+    }
+  };
+
   const lowerFilter = filterText.trim().toLowerCase();
 
   const renderEntries = (dirPath: string, depth: number): React.ReactNode => {
@@ -324,25 +339,32 @@ export const LocalFolderExplorer: React.FC = () => {
           const isActive = !homeVisible && activeNodeId === tabId;
           const canOpen = entry.isText || entry.ext === 'pdf';
           const isMd = entry.ext === 'md' || entry.ext === 'markdown';
+          const isSelectedExternal = !canOpen && selectedFilePath === entry.path;
 
           return (
             <div
               key={entry.path}
               onClick={() => {
-                if (!canOpen) {
-                  showTip(`「${entry.name}」为二进制文件，暂不支持以文本模式编辑`, 'error');
-                  return;
-                }
+                setSelectedFilePath(entry.path);
+                setSelectedDir(null);
+                if (!canOpen) return;
                 void openLocalWorkspaceFileFromDisk(entry.path, { registerInRecent: false });
               }}
+              onDoubleClick={() => {
+                if (!canOpen) {
+                  void openWithSystemApp(entry);
+                }
+              }}
               style={{ paddingLeft: `${depth * 12 + 20}px` }}
-              title={canOpen ? entry.path : `${entry.path}（二进制文件，暂不支持文本编辑）`}
-              className={`group flex items-center justify-between gap-1 pr-1.5 py-1 rounded text-xs transition-colors ${
+              title={canOpen ? entry.path : `${entry.path}\n双击使用本地默认软件打开`}
+              className={`group flex items-center justify-between gap-1 pr-1.5 py-1 rounded text-xs transition-colors cursor-pointer ${
                 !canOpen
-                  ? 'text-slate-400 dark:text-neutral-600 cursor-not-allowed'
+                  ? isSelectedExternal
+                    ? 'bg-slate-200/80 dark:bg-neutral-800/80 text-slate-800 dark:text-slate-100 font-medium'
+                    : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
                   : isActive
-                  ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-semibold ring-1 ring-amber-200/80 dark:ring-amber-900/80 cursor-pointer'
-                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-neutral-900 cursor-pointer'
+                  ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-semibold ring-1 ring-amber-200/80 dark:ring-amber-900/80'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
               }`}
             >
               <div className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -357,6 +379,19 @@ export const LocalFolderExplorer: React.FC = () => {
                 )}
                 <span className="truncate">{entry.name}</span>
               </div>
+              {!canOpen && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void openWithSystemApp(entry);
+                  }}
+                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500 dark:text-slate-300 shrink-0 transition-opacity"
+                  title="使用本地软件打开"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              )}
               {isActive && canOpen && (
                 <button
                   type="button"
