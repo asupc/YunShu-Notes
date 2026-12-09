@@ -206,6 +206,11 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
         }
 
         const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        if (!shouldUploadExtToCloud(ext)) {
+          dispatchLocalOnlyFile(filePath, payload, u8, 'text');
+          useAppStore.getState().showTip(`已在「本地电脑」中打开「${payload.fileName}」（未上传云端）`);
+          continue;
+        }
 
         const isMd = ext === 'md' || ext === 'markdown';
         const html = isMd
@@ -527,11 +532,6 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
         }
 
         const text = new TextDecoder('utf-8').decode(u8).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-        if (!shouldUploadExtToCloud(ext)) {
-          dispatchLocalOnlyFile(filePath, payload, u8, 'text');
-          useAppStore.getState().showTip(`已在「本地电脑」中打开「${payload.fileName}」（未上传云端）`);
-          continue;
-        }
 
         const isMd = ext === 'md' || ext === 'markdown';
         const html = isMd
