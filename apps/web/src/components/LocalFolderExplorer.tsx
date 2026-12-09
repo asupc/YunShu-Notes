@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
   CloudUpload,
   ExternalLink,
   FileCode2,
@@ -28,6 +29,7 @@ export interface LocalDirEntry {
 }
 
 const LOCAL_FOLDERS_KEY = 'yunshu_local_folders_v1';
+const LOCAL_EXPANDED_DIRS_KEY = 'yunshu_local_expanded_dirs_v1';
 
 export function loadSavedLocalFolders(): string[] {
   try {
@@ -50,6 +52,26 @@ function saveLocalFolders(folders: string[]): void {
   }
 }
 
+function loadSavedExpandedDirs(): Set<string> {
+  try {
+    const raw = localStorage.getItem(LOCAL_EXPANDED_DIRS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveExpandedDirs(dirs: Set<string>): void {
+  try {
+    localStorage.setItem(LOCAL_EXPANDED_DIRS_KEY, JSON.stringify(Array.from(dirs)));
+  } catch {
+    /* ignore */
+  }
+}
+
 function getFolderDisplayName(folderPath: string): string {
   const cleaned = folderPath.replace(/[\\/]+$/, '');
   return cleaned.split(/[\\/]/).pop() || cleaned;
@@ -61,7 +83,8 @@ export const LocalFolderExplorer: React.FC = () => {
   const showTip = useAppStore((s) => s.showTip);
 
   const [folders, setFolders] = useState<string[]>(loadSavedLocalFolders);
-  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(() => new Set(loadSavedLocalFolders()));
+  const [expandedDirs, setExpandedDirs] = useState<Set<string>>(loadSavedExpandedDirs);
+  const autoLoadedDirsRef = useRef<Set<string>>(new Set());
   const [childrenMap, setChildrenMap] = useState<Record<string, LocalDirEntry[]>>({});
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
@@ -91,15 +114,21 @@ export const LocalFolderExplorer: React.FC = () => {
     [showTip]
   );
 
-  // 初始化自动加载已展开的根目录
+  // 持久化记住本地目录的展开/折叠状态
+  useEffect(() => {
+    saveExpandedDirs(expandedDirs);
+  }, [expandedDirs]);
+
+  // 仅自动加载用户上次保持展开状态的目录（默认全部折叠不展开）
   useEffect(() => {
     if (!isTauriRuntime()) return;
-    for (const dir of folders) {
-      if (expandedDirs.has(dir) && !childrenMap[dir]) {
+    for (const dir of expandedDirs) {
+      if (!childrenMap[dir] && !autoLoadedDirsRef.current.has(dir)) {
+        autoLoadedDirsRef.current.add(dir);
         void loadDir(dir);
       }
     }
-  }, [folders, expandedDirs, childrenMap, loadDir]);
+  }, [expandedDirs, childrenMap, loadDir]);
 
   // 支持从外部事件（如拖入文件夹）挂载本地目录
   useEffect(() => {
@@ -112,8 +141,7 @@ export const LocalFolderExplorer: React.FC = () => {
         saveLocalFolders(next);
         return next;
       });
-      setExpandedDirs((prev) => new Set(prev).add(dirPath));
-      void loadDir(dirPath);
+      /* 新挂载的本地目录默认保持折叠，由用户按需展开 */
     };
     window.addEventListener('yunshu-open-local-folder', onMountFolder);
     return () => window.removeEventListener('yunshu-open-local-folder', onMountFolder);
@@ -151,7 +179,25 @@ export const LocalFolderExplorer: React.FC = () => {
       saveLocalFolders(next);
       return next;
     });
+    const normPrefix = dirPath.replace(/[\\/]+$/, '').toLowerCase();
+    setExpandedDirs((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const d of prev) {
+        const dl = d.replace(/[\\/]+$/, '').toLowerCase();
+        if (dl === normPrefix || dl.startsWith(normPrefix + '/') || dl.startsWith(normPrefix + '\\')) {
+          changed = true;
+          continue;
+        }
+        next.add(d);
+      }
+      return changed ? next : prev;
+    });
     if (selectedDir === dirPath) setSelectedDir(null);
+  };
+
+  const handleCollapseAll = () => {
+    setExpandedDirs(new Set());
   };
 
   const toggleDir = (dirPath: string) => {
@@ -425,17 +471,30 @@ export const LocalFolderExplorer: React.FC = () => {
   return (
     <div className="mb-3 pb-2 border-b border-slate-200/80 dark:border-neutral-800 space-y-1.5">
       <div className="px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-slate-400">
-        <span className="font-semibold text-slate-600 dark:text-slate-300">本地目录（资源管理器）</span>
-        <button
-          type="button"
-          disabled={picking}
-          onClick={() => void handlePickFolder()}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium disabled:opacity-50"
-          title="选择一个本机文件夹，像 VS Code 一样浏览和编辑目录内所有文本文件"
-        >
-          <FolderOpen className="w-3 h-3" />
-          <span>{picking ? '选择中...' : '打开目录'}</span>
-        </button>
+        <span className="font-semibold text-slate-600 dark:text-slate-300 truncate">本地目录（资源管理器）</span>
+        <div className="flex items-center gap-1 shrink-0">
+          {folders.length > 0 && (
+            <button
+              type="button"
+              disabled={expandedDirs.size === 0}
+              onClick={handleCollapseAll}
+              className="p-1 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-500 dark:text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed"
+              title="一键折叠所有本地目录"
+            >
+              <ChevronsDownUp className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={picking}
+            onClick={() => void handlePickFolder()}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-medium disabled:opacity-50"
+            title="选择一个本机文件夹，像 VS Code 一样浏览和编辑目录内所有文本文件"
+          >
+            <FolderOpen className="w-3 h-3" />
+            <span>{picking ? '选择中...' : '打开目录'}</span>
+          </button>
+        </div>
       </div>
 
       {folders.length > 0 && (
