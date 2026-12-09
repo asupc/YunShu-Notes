@@ -5,6 +5,7 @@ import {
   FolderOpen,
   HardDrive,
   Keyboard,
+  LogOut,
   Moon,
   Palette,
   RefreshCw,
@@ -34,6 +35,7 @@ import {
   revealLocalMarkdownInExplorer,
   type LocalMarkdownLink,
 } from '../lib/localMdSync';
+import { ConfirmDialog } from './AppDialog';
 import { useAppStore } from '../store/useAppStore';
 
 interface Props {
@@ -61,7 +63,9 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const isOffline = useAppStore((s) => s.isOffline);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
   const nodes = useAppStore((s) => s.nodes);
+  const logout = useAppStore((s) => s.logout);
   const showTip = useAppStore((s) => s.showTip);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
   const [tab, setTab] = useState<SettingsTab>('file_assoc');
   const [settings, setSettings] = useState<YunShuAppSettings>(() => loadAppSettings());
@@ -225,29 +229,47 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
         {/* 主体：左侧分类导航 + 右侧配置项 */}
         <div className="flex-1 min-h-0 flex flex-col sm:flex-row overflow-hidden">
-          <nav className="sm:w-52 shrink-0 border-b sm:border-b-0 sm:border-r border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-neutral-950 p-2 flex sm:flex-col gap-1 overflow-x-auto no-scrollbar">
-            {(
-              [
-                ['file_assoc', '文件关联与云同步', FileCode2],
-                ['appearance', '外观与编辑器', Palette],
-                ['sync_trash', '同步与回收站', RefreshCw],
-                ['shortcuts', '快捷键速查', Keyboard],
-              ] as const
-            ).map(([key, label, Icon]) => (
+          <nav className="sm:w-52 shrink-0 border-b sm:border-b-0 sm:border-r border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-neutral-950 p-2 flex sm:flex-col justify-between gap-2 overflow-x-auto no-scrollbar">
+            <div className="flex sm:flex-col gap-1">
+              {(
+                [
+                  ['file_assoc', '文件关联与云同步', FileCode2],
+                  ['appearance', '外观与编辑器', Palette],
+                  ['sync_trash', '同步与回收站', RefreshCw],
+                  ['shortcuts', '快捷键速查', Keyboard],
+                ] as const
+              ).map(([key, label, Icon]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setTab(key)}
+                  className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                    tab === key
+                      ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300'
+                      : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span>{label}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="sm:pt-2 sm:border-t border-slate-200/80 dark:border-neutral-800 flex sm:flex-col gap-1.5 shrink-0">
+              {user && (
+                <div className="hidden sm:block px-3 py-1 text-[11px] text-slate-400 truncate" title={user.email}>
+                  当前账号：{user.displayName || user.email}
+                </div>
+              )}
               <button
-                key={key}
                 type="button"
-                onClick={() => setTab(key)}
-                className={`flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
-                  tab === key
-                    ? 'bg-blue-50 dark:bg-blue-950/70 text-blue-700 dark:text-blue-300'
-                    : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
-                }`}
+                onClick={() => setLogoutConfirmOpen(true)}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{label}</span>
+                <LogOut className="w-4 h-4 shrink-0" />
+                <span>退出登录</span>
               </button>
-            ))}
+            </div>
           </nav>
 
           <div className={`flex-1 min-w-0 p-4 sm:p-6 ${tab === 'sync_trash' || tab === 'file_assoc' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-5'}`}>
@@ -872,6 +894,20 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={logoutConfirmOpen}
+        title="退出登录"
+        description="确定要退出当前账号吗？未同步的本地编辑内容可能会丢失。"
+        confirmText="确认退出"
+        danger
+        onConfirm={() => {
+          setLogoutConfirmOpen(false);
+          onClose();
+          logout();
+        }}
+        onCancel={() => setLogoutConfirmOpen(false)}
+      />
     </div>
   );
 };

@@ -16,14 +16,11 @@ import {
   FolderPlus,
   Link2,
   Inbox,
-  LogOut,
-  Moon,
   Pin,
   Plus,
   HardDrive,
   Search,
   Settings,
-  Sun,
   X,
   Trash2,
   Upload,
@@ -84,7 +81,6 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const activeNodeId = useAppStore((s) => s.activeNodeId);
   const expandedIds = useAppStore((s) => s.expandedIds);
-  const theme = useAppStore((s) => s.theme);
   const selectNode = useAppStore((s) => s.selectNode);
   const toggleExpand = useAppStore((s) => s.toggleExpand);
   const setAllExpanded = useAppStore((s) => s.setAllExpanded);
@@ -99,10 +95,8 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
     [nodes]
   );
   const loadTree = useAppStore((s) => s.loadTree);
-  const setTheme = useAppStore((s) => s.setTheme);
   const setSearchOpen = useAppStore((s) => s.setSearchOpen);
   const setTrashOpen = useAppStore((s) => s.setTrashOpen);
-  const logout = useAppStore((s) => s.logout);
   const showTip = useAppStore((s) => s.showTip);
   const flushCurrentEditor = useAppStore((s) => s.flushCurrentEditor);
   const createNodeDurable = useAppStore((s) => s.createNodeDurable);
@@ -199,7 +193,6 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
   const [moveTarget, setMoveTarget] = useState<NodeMeta | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
-  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const uploadParentRef = useRef<string | null>(null);
@@ -1170,25 +1163,9 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
             type="button"
             onClick={() => window.dispatchEvent(new Event('yunshu-open-settings'))}
             className="p-1.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-900"
-            title="系统设置（文件关联、云同步策略、外观与回收站）"
+            title="系统设置（外观主题、文件关联、云同步与退出登录）"
           >
             <Settings className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
-            className="p-1.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-900"
-            title="切换浅色/深色主题"
-          >
-            {theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => setLogoutConfirmOpen(true)}
-            className="p-1.5 rounded hover:bg-red-50 hover:text-red-600 dark:hover:bg-neutral-900"
-            title="退出登录"
-          >
-            <LogOut className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
@@ -1443,18 +1420,6 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         onCancel={() => setDeleteTarget(null)}
       />
 
-      <ConfirmDialog
-        open={logoutConfirmOpen}
-        title="退出登录"
-        description="确定要退出当前账号吗？未同步的本地编辑内容可能会丢失。"
-        confirmText="确认退出"
-        danger
-        onConfirm={() => {
-          setLogoutConfirmOpen(false);
-          logout();
-        }}
-        onCancel={() => setLogoutConfirmOpen(false)}
-      />
     </aside>
   );
 };
