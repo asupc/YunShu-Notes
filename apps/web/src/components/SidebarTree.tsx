@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   BookOpen,
   ChevronDown,
   Files,
@@ -25,13 +28,15 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { NodeMeta, NodeTreeItem, NodeType, TagSummary, WorkspaceSection } from '@yunshu/shared';
+import type { NodeMeta, NodeSortBy, NodeTreeItem, NodeType, TagSummary, WorkspaceSection } from '@yunshu/shared';
 import { api, sha256File } from '../lib/api';
 import { LOCAL_MD_LINKS_CHANGED_EVENT, listLocalMarkdownLinks, revealLocalMarkdownInExplorer, type LocalMarkdownLink } from '../lib/localMdSync';
 import { openLocalFileEntryFromDisk } from '../lib/localFileOpen';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
-import { ConfirmDialog, MoveNodeDialog, RenameDialog, type MoveFolderOption } from './AppDialog';
+import { useUploadProgressStore } from '../store/useUploadProgressStore';
+import { putFileWithProgress } from '../lib/uploadProgress';
+import { ConfirmDialog, MoveNodeDialog, type MoveFolderOption } from './AppDialog';
 import { LocalFolderExplorer } from './LocalFolderExplorer';
 import { TAGS_CHANGED_EVENT } from './KnowledgeFooterBar';
 
@@ -79,6 +84,9 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const docsTree = useAppStore((s) => s.docsTree);
   const activeTab = useAppStore((s) => s.activeTab);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
+  const nodeSortBy = useAppStore((s) => s.nodeSortBy);
+  const nodeSortOrder = useAppStore((s) => s.nodeSortOrder);
+  const setNodeSort = useAppStore((s) => s.setNodeSort);
   const activeNodeId = useAppStore((s) => s.activeNodeId);
   const expandedIds = useAppStore((s) => s.expandedIds);
   const selectNode = useAppStore((s) => s.selectNode);
@@ -190,7 +198,10 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   // 美化弹窗状态：重命名、移动到目录、删除确认、退出登录确认
-  const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState<string>('');
+  const inlineInputRef = useRef<HTMLInputElement>(null);
+  const inlineRenameDoneRef = useRef(false);
   const [moveTarget, setMoveTarget] = useState<NodeMeta | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; title: string } | null>(null);
 
@@ -233,7 +244,45 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
     };
   }, []);
 
-  // F2 快捷键重命名当前选中的目录或笔记
+  const startInlineRename = useCallback(
+    (node: { id: string; title: string; section?: WorkspaceSection }) => {
+      const state = useAppStore.getState();
+      if (state.localNavActive) {
+        state.setLocalNavActive(false);
+      }
+      if (node.section && state.activeTab !== node.section) {
+        state.setActiveTab(node.section);
+      }
+      // 确保祖先目录已展开，使节点在目录树中可见
+      const byId = new Map(state.nodes.map((n) => [n.id, n]));
+      let cur = byId.get(node.id);
+      while (cur && cur.parentId) {
+        if (!state.expandedIds[cur.parentId]) {
+          state.toggleExpand(cur.parentId);
+        }
+        cur = byId.get(cur.parentId);
+      }
+      inlineRenameDoneRef.current = false;
+      setEditingNodeId(node.id);
+      setEditingTitle(node.title);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!editingNodeId) return;
+    const frame = requestAnimationFrame(() => {
+      const input = inlineInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+        input.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [editingNodeId]);
+
+  // F2 快捷键直接行内重命名当前选中的目录或笔记
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'F2') return;
@@ -246,14 +295,16 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           Boolean(el.closest('.ProseMirror')));
       if (inInput) return;
 
-      const active = useAppStore.getState().nodes.find((n) => n.id === useAppStore.getState().activeNodeId);
+      const state = useAppStore.getState();
+      if (state.localNavActive) return;
+      const active = state.nodes.find((n) => n.id === state.activeNodeId);
       if (!active) return;
       e.preventDefault();
-      setRenameTarget({ id: active.id, title: active.title });
+      startInlineRename(active);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
+  }, [startInlineRename]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -539,79 +590,112 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
   const uploadFilesToParent = async (files: FileList | File[], parentId: string | null) => {
     const list = Array.from(files);
     if (list.length === 0) return;
+    const uploadStore = useUploadProgressStore.getState();
+    const taskItems = list.map((file, idx) => ({
+      id: `sidebar-${Date.now()}-${idx}`,
+      fileName: file.name,
+      fileSize: file.size,
+      file,
+    }));
+    const batchId = uploadStore.startBatch(
+      list.length === 1 ? '正在上传文件' : `正在上传 ${list.length} 个文件`,
+      taskItems.map(({ id, fileName, fileSize }) => ({ id, fileName, fileSize }))
+    );
+    let successCount = 0;
+    let lastCreatedId: string | null = null;
     try {
-      for (const file of list) {
+      for (const task of taskItems) {
+        const { id, file } = task;
         const lower = file.name.toLowerCase();
+        try {
+          if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+            uploadStore.updateItem(id, { status: 'uploading', stage: '读取内容', progress: 25 });
+            const text = await file.text();
+            const html = markdownToHtml(text);
+            const targetParent = activeTab === 'notes' ? parentId : null;
+            uploadStore.updateItem(id, { stage: '保存到云端', progress: 65 });
+            const created = await api.createNode({
+              parentId: targetParent,
+              title: file.name.replace(/\.(md|markdown)$/i, ''),
+              nodeType: 'markdown',
+              section: 'notes',
+              contentHtml: html,
+              plainText: text,
+            });
+            lastCreatedId = created.node.id;
+            successCount += 1;
+            uploadStore.updateItem(id, { status: 'done', stage: '已完成', progress: 100 });
+            continue;
+          }
 
-        if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
-          const text = await file.text();
-          const html = markdownToHtml(text);
-          const targetParent = activeTab === 'notes' ? parentId : null;
+          const nodeType: NodeType =
+            lower.endsWith('.xlsx') || lower.endsWith('.xls')
+              ? 'xlsx'
+              : lower.endsWith('.pdf')
+              ? 'pdf'
+              : 'docx';
+
+          const targetParent = activeTab === 'docs' ? parentId : null;
+          uploadStore.updateItem(id, { status: 'uploading', stage: '创建文档', progress: 10 });
           const created = await api.createNode({
             parentId: targetParent,
-            title: file.name.replace(/\.(md|markdown)$/i, ''),
-            nodeType: 'markdown',
-            section: 'notes',
-            contentHtml: html,
-            plainText: text,
+            title: file.name,
+            nodeType,
+            section: 'docs',
           });
-          await loadTree();
-          if (parentId && !expandedIds[parentId]) toggleExpand(parentId);
-          selectNode(created.node.id);
-          continue;
-        }
 
-        const nodeType: NodeType =
-          lower.endsWith('.xlsx') || lower.endsWith('.xls')
-            ? 'xlsx'
-            : lower.endsWith('.pdf')
-            ? 'pdf'
-            : 'docx';
+          uploadStore.updateItem(id, { stage: '校验文件', progress: 22 });
+          const hash = await sha256File(file);
+          const mimeType = file.type || 'application/octet-stream';
+          const presign = await api.presignFile({
+            nodeId: created.node.id,
+            fileName: file.name,
+            fileSize: file.size,
+            sha256: hash,
+            mimeType,
+          });
 
-        const targetParent = activeTab === 'docs' ? parentId : null;
-        const created = await api.createNode({
-          parentId: targetParent,
-          title: file.name,
-          nodeType,
-          section: 'docs',
-        });
+          if (!presign.alreadyExists && presign.uploadUrl) {
+            uploadStore.updateItem(id, { stage: '上传中', progress: 30 });
+            await putFileWithProgress(presign.uploadUrl, file, mimeType, (loaded, total) => {
+              const pct = 30 + (loaded / Math.max(1, total)) * 60;
+              uploadStore.updateItem(id, { stage: '上传中', progress: pct });
+            });
+          } else {
+            uploadStore.updateItem(id, { stage: '秒传校验通过', progress: 90 });
+          }
 
-        const hash = await sha256File(file);
-        const mimeType = file.type || 'application/octet-stream';
-        const presign = await api.presignFile({
-          nodeId: created.node.id,
-          fileName: file.name,
-          fileSize: file.size,
-          sha256: hash,
-          mimeType,
-        });
+          uploadStore.updateItem(id, { stage: '提交版本', progress: 95 });
+          await api.commitFile({
+            nodeId: created.node.id,
+            baseVersion: 0,
+            storageKey: presign.storageKey,
+            fileName: file.name,
+            mimeType,
+            fileSize: file.size,
+            sha256: hash,
+            deviceName: '桌面/Web 端',
+          });
 
-        if (!presign.alreadyExists && presign.uploadUrl) {
-          await fetch(presign.uploadUrl, {
-            method: 'PUT',
-            headers: { 'Content-Type': mimeType },
-            body: file,
+          lastCreatedId = created.node.id;
+          successCount += 1;
+          uploadStore.updateItem(id, { status: 'done', stage: '已完成', progress: 100 });
+        } catch (err) {
+          uploadStore.updateItem(id, {
+            status: 'error',
+            stage: '失败',
+            error: err instanceof Error ? err.message : '上传文件失败',
           });
         }
-
-        await api.commitFile({
-          nodeId: created.node.id,
-          baseVersion: 0,
-          storageKey: presign.storageKey,
-          fileName: file.name,
-          mimeType,
-          fileSize: file.size,
-          sha256: hash,
-          deviceName: '桌面/Web 端',
-        });
-
+      }
+      if (successCount > 0) {
         await loadTree();
         if (parentId && !expandedIds[parentId]) toggleExpand(parentId);
-        selectNode(created.node.id);
+        if (lastCreatedId) selectNode(lastCreatedId);
+        showTip(`已成功上传 ${successCount} 个文件`);
       }
-      showTip(`已成功上传 ${list.length} 个文件`);
-    } catch (err) {
-      showTip(err instanceof Error ? err.message : '上传文件失败', 'error');
+    } finally {
+      uploadStore.finishBatch(batchId);
     }
   };
 
@@ -627,16 +711,24 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
     e.target.value = '';
   };
 
-  const handleConfirmRename = async (nextTitle: string) => {
-    if (!renameTarget) return;
-    if (nextTitle !== renameTarget.title) {
-      try {
-        await updateNodeMetaDurable(renameTarget.id, { title: nextTitle });
-      } catch (err) {
-        showTip(err instanceof Error ? err.message : '重命名失败', 'error');
-      }
+  const cancelInlineRename = () => {
+    inlineRenameDoneRef.current = true;
+    setEditingNodeId(null);
+  };
+
+  const commitInlineRename = async () => {
+    if (inlineRenameDoneRef.current || !editingNodeId) return;
+    inlineRenameDoneRef.current = true;
+    const targetId = editingNodeId;
+    const nextTitle = editingTitle.trim();
+    const targetNode = nodes.find((n) => n.id === targetId);
+    setEditingNodeId(null);
+    if (!targetNode || !nextTitle || nextTitle === targetNode.title) return;
+    try {
+      await updateNodeMetaDurable(targetId, { title: nextTitle });
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '重命名失败', 'error');
     }
-    setRenameTarget(null);
   };
 
   const handleConfirmDelete = async () => {
@@ -715,7 +807,10 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
         <div
           data-drop-node-id={item.id}
           data-drop-folder-id={item.nodeType === 'folder' ? item.id : (item.parentId ?? '')}
-          onPointerDown={(e) => startNodePointerDrag(e, item)}
+          onPointerDown={(e) => {
+            if (editingNodeId === item.id) return;
+            startNodePointerDrag(e, item);
+          }}
           onDragOver={(e) => {
             if (!isExternalFileDrag(e)) return;
             e.preventDefault();
@@ -733,6 +828,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           onDrop={(e) => void handleFileDropOnNode(e, item)}
           onContextMenu={(e) => openContextMenu(e, item)}
           onClick={() => {
+            if (editingNodeId === item.id) return;
             if (justDraggedRef.current) return;
             if (item.id === activeNodeId) return;
             void flushCurrentEditor().then((ok) => {
@@ -779,7 +875,35 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
           </button>
 
           <NodeIcon type={item.nodeType} />
-          <span className="truncate flex-1 min-w-0">{item.title}</span>
+          {editingNodeId === item.id ? (
+            <input
+              ref={inlineInputRef}
+              type="text"
+              value={editingTitle}
+              onChange={(e) => setEditingTitle(e.target.value)}
+              onPointerDown={(e) => e.stopPropagation()}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void commitInlineRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelInlineRename();
+                }
+              }}
+              onBlur={() => {
+                void commitInlineRename();
+              }}
+              className="flex-1 min-w-0 px-1.5 py-0.5 text-[13px] leading-tight rounded bg-white dark:bg-neutral-950 text-slate-900 dark:text-slate-100 border border-blue-500 outline-none ring-2 ring-blue-500/25"
+            />
+          ) : (
+            <span className="truncate flex-1 min-w-0">{item.title}</span>
+          )}
           {(() => {
             const localLink = item.nodeType === 'markdown' ? localLinkMap.get(item.id) : undefined;
             if (!localLink) return null;
@@ -906,6 +1030,50 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
             <span className="text-[10px] opacity-70">{localOpenedFiles.length}</span>
           </button>
         </div>
+
+        {!localTabActive && (
+          <div className="flex items-center justify-between gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+            <div className="flex items-center gap-1 min-w-0 flex-1">
+              <ArrowUpDown className="w-3 h-3 shrink-0 text-slate-400" />
+              <select
+                value={nodeSortBy}
+                onChange={(e) => {
+                  const nextBy = e.target.value as NodeSortBy;
+                  const nextOrder =
+                    nextBy === 'title' && nodeSortBy === 'manual' ? 'asc' : nodeSortOrder;
+                  setNodeSort(nextBy, nextOrder);
+                }}
+                aria-label="目录排序方式"
+                className="flex-1 min-w-0 bg-transparent text-[11px] text-slate-600 dark:text-slate-300 outline-none cursor-pointer hover:text-slate-900 dark:hover:text-slate-100"
+              >
+                <option value="manual" className="bg-white dark:bg-neutral-900">默认排序（手动）</option>
+                <option value="updatedAt" className="bg-white dark:bg-neutral-900">按更新时间</option>
+                <option value="createdAt" className="bg-white dark:bg-neutral-900">按创建时间</option>
+                <option value="title" className="bg-white dark:bg-neutral-900">按文件名</option>
+              </select>
+            </div>
+            {nodeSortBy !== 'manual' && (
+              <button
+                type="button"
+                onClick={() => setNodeSort(nodeSortBy, nodeSortOrder === 'desc' ? 'asc' : 'desc')}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded hover:bg-slate-200/70 dark:hover:bg-neutral-800 text-slate-600 dark:text-slate-300 shrink-0"
+                title={nodeSortOrder === 'desc' ? '当前：倒序（点击切换正序）' : '当前：正序（点击切换倒序）'}
+              >
+                {nodeSortOrder === 'desc' ? (
+                  <>
+                    <ArrowDown className="w-3 h-3" />
+                    <span>倒序</span>
+                  </>
+                ) : (
+                  <>
+                    <ArrowUp className="w-3 h-3" />
+                    <span>正序</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        )}
 
         {selectedTag && (
           <div className="flex items-center justify-end">
@@ -1261,7 +1429,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
                 onClick={() => {
                   const n = contextMenu.node!;
                   setContextMenu(null);
-                  setRenameTarget({ id: n.id, title: n.title });
+                  startInlineRename(n);
                 }}
                 className="w-full px-3 py-1.5 flex items-center justify-between hover:bg-slate-100 dark:hover:bg-neutral-900"
               >
@@ -1388,14 +1556,6 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
       )}
 
       {/* 美化版自定义弹窗 */}
-      <RenameDialog
-        open={Boolean(renameTarget)}
-        initialValue={renameTarget?.title ?? ''}
-        title="重命名节点"
-        onConfirm={handleConfirmRename}
-        onCancel={() => setRenameTarget(null)}
-      />
-
       <MoveNodeDialog
         open={Boolean(moveTarget)}
         nodeTitle={moveTarget?.title ?? ''}

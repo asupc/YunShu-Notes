@@ -13,7 +13,9 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { NodeMeta, NodeType } from '@yunshu/shared';
+import { compareNodes, type NodeMeta, type NodeType } from '@yunshu/shared';
+import { useUploadProgressStore } from '../store/useUploadProgressStore';
+import { putFileWithProgress } from '../lib/uploadProgress';
 import { api, sha256File } from '../lib/api';
 import { markdownToHtml } from '../lib/markdown';
 import { useAppStore } from '../store/useAppStore';
@@ -97,6 +99,8 @@ export const FolderGridView: React.FC<{ folder: NodeMeta }> = ({ folder }) => {
   const createNodeDurable = useAppStore((s) => s.createNodeDurable);
   const updateNodeMetaDurable = useAppStore((s) => s.updateNodeMetaDurable);
   const deleteNodeDurable = useAppStore((s) => s.deleteNodeDurable);
+  const nodeSortBy = useAppStore((s) => s.nodeSortBy);
+  const nodeSortOrder = useAppStore((s) => s.nodeSortOrder);
 
   const [uploading, setUploading] = useState(false);
   const [dragOver, setDragOver] = useState(false);
@@ -109,17 +113,14 @@ export const FolderGridView: React.FC<{ folder: NodeMeta }> = ({ folder }) => {
 
   const isDocsFolder = folder.section === 'docs';
 
-  // 当前目录的直接子节点（仅同分区）：目录优先，置顶优先，其次按 rank 排序
+  // 当前目录的直接子节点（仅同分区）：目录优先，置顶优先，其次按全局排序设置排序
   const children = useMemo(() => {
     return nodes
       .filter((n) => n.parentId === folder.id && n.section === folder.section)
-      .sort((a, b) => {
-        if (a.nodeType === 'folder' && b.nodeType !== 'folder') return -1;
-        if (a.nodeType !== 'folder' && b.nodeType === 'folder') return 1;
-        if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
-        return a.rank.localeCompare(b.rank);
-      });
-  }, [nodes, folder.id]);
+      .sort((a, b) =>
+        compareNodes(a, b, { sortBy: nodeSortBy, sortOrder: nodeSortOrder }, true)
+      );
+  }, [nodes, folder.id, folder.section, nodeSortBy, nodeSortOrder]);
 
   // 统计每个子目录包含的直接子项数
   const childCountMap = useMemo(() => {
@@ -158,72 +159,105 @@ export const FolderGridView: React.FC<{ folder: NodeMeta }> = ({ folder }) => {
     const list = Array.from(files);
     if (list.length === 0) return;
     setUploading(true);
+    const uploadStore = useUploadProgressStore.getState();
+    const taskItems = list.map((file, idx) => ({
+      id: `grid-${Date.now()}-${idx}`,
+      fileName: file.name,
+      fileSize: file.size,
+      file,
+    }));
+    const batchId = uploadStore.startBatch(
+      list.length === 1 ? '正在上传文件' : `正在上传 ${list.length} 个文件`,
+      taskItems.map(({ id, fileName, fileSize }) => ({ id, fileName, fileSize }))
+    );
+    let successCount = 0;
     try {
-      for (const file of list) {
+      for (const task of taskItems) {
+        const { id, file } = task;
         const lower = file.name.toLowerCase();
-        if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
-          const text = await file.text();
-          const html = markdownToHtml(text);
-          await api.createNode({
-            parentId: isDocsFolder ? null : targetFolderId,
-            title: file.name.replace(/\.(md|markdown)$/i, ''),
-            nodeType: 'markdown',
-            section: 'notes',
-            contentHtml: html,
-            plainText: text,
+        try {
+          if (lower.endsWith('.md') || lower.endsWith('.markdown')) {
+            uploadStore.updateItem(id, { status: 'uploading', stage: '读取内容', progress: 25 });
+            const text = await file.text();
+            const html = markdownToHtml(text);
+            uploadStore.updateItem(id, { stage: '保存到云端', progress: 65 });
+            await api.createNode({
+              parentId: isDocsFolder ? null : targetFolderId,
+              title: file.name.replace(/\.(md|markdown)$/i, ''),
+              nodeType: 'markdown',
+              section: 'notes',
+              contentHtml: html,
+              plainText: text,
+            });
+            uploadStore.updateItem(id, { status: 'done', stage: '已完成', progress: 100 });
+            successCount += 1;
+            continue;
+          }
+
+          const nodeType: NodeType =
+            lower.endsWith('.xlsx') || lower.endsWith('.xls')
+              ? 'xlsx'
+              : lower.endsWith('.pdf')
+              ? 'pdf'
+              : 'docx';
+
+          uploadStore.updateItem(id, { status: 'uploading', stage: '创建文档', progress: 10 });
+          const created = await api.createNode({
+            parentId: isDocsFolder ? targetFolderId : null,
+            title: file.name,
+            nodeType,
+            section: 'docs',
           });
-          continue;
-        }
 
-        const nodeType: NodeType =
-          lower.endsWith('.xlsx') || lower.endsWith('.xls')
-            ? 'xlsx'
-            : lower.endsWith('.pdf')
-            ? 'pdf'
-            : 'docx';
+          uploadStore.updateItem(id, { stage: '校验文件', progress: 22 });
+          const hash = await sha256File(file);
+          const mimeType = file.type || 'application/octet-stream';
+          const presign = await api.presignFile({
+            nodeId: created.node.id,
+            fileName: file.name,
+            fileSize: file.size,
+            sha256: hash,
+            mimeType,
+          });
 
-        const created = await api.createNode({
-          parentId: isDocsFolder ? targetFolderId : null,
-          title: file.name,
-          nodeType,
-          section: 'docs',
-        });
+          if (!presign.alreadyExists && presign.uploadUrl) {
+            uploadStore.updateItem(id, { stage: '上传中', progress: 30 });
+            await putFileWithProgress(presign.uploadUrl, file, mimeType, (loaded, total) => {
+              const pct = 30 + (loaded / Math.max(1, total)) * 60;
+              uploadStore.updateItem(id, { stage: '上传中', progress: pct });
+            });
+          } else {
+            uploadStore.updateItem(id, { stage: '秒传校验通过', progress: 90 });
+          }
 
-        const hash = await sha256File(file);
-        const mimeType = file.type || 'application/octet-stream';
-        const presign = await api.presignFile({
-          nodeId: created.node.id,
-          fileName: file.name,
-          fileSize: file.size,
-          sha256: hash,
-          mimeType,
-        });
-
-        if (!presign.alreadyExists && presign.uploadUrl) {
-          await fetch(presign.uploadUrl, {
-            method: 'PUT',
-            headers: { 'Content-Type': mimeType },
-            body: file,
+          uploadStore.updateItem(id, { stage: '提交版本', progress: 95 });
+          await api.commitFile({
+            nodeId: created.node.id,
+            baseVersion: 0,
+            storageKey: presign.storageKey,
+            fileName: file.name,
+            mimeType,
+            fileSize: file.size,
+            sha256: hash,
+            deviceName: '桌面/Web 端',
+          });
+          uploadStore.updateItem(id, { status: 'done', stage: '已完成', progress: 100 });
+          successCount += 1;
+        } catch (err) {
+          uploadStore.updateItem(id, {
+            status: 'error',
+            stage: '失败',
+            error: err instanceof Error ? err.message : '上传文件失败',
           });
         }
-
-        await api.commitFile({
-          nodeId: created.node.id,
-          baseVersion: 0,
-          storageKey: presign.storageKey,
-          fileName: file.name,
-          mimeType,
-          fileSize: file.size,
-          sha256: hash,
-          deviceName: '桌面/Web 端',
-        });
       }
-      await loadTree();
-      if (!expandedIds[targetFolderId]) toggleExpand(targetFolderId);
-      showTip(`已成功上传 ${list.length} 个文件`);
-    } catch (err) {
-      showTip(err instanceof Error ? err.message : '上传文件失败', 'error');
+      if (successCount > 0) {
+        await loadTree();
+        if (!expandedIds[targetFolderId]) toggleExpand(targetFolderId);
+        showTip(`已成功上传 ${successCount} 个文件`);
+      }
     } finally {
+      uploadStore.finishBatch(batchId);
       setUploading(false);
     }
   };

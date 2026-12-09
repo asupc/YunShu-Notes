@@ -1,3 +1,4 @@
+import type { NodeSortBy, NodeSortOrder } from '@yunshu/shared';
 import { isTauriRuntime, tauriInvoke } from './api';
 
 export interface FileTypeGroupDef {
@@ -144,6 +145,8 @@ export interface YunShuAppSettings {
   maxOpenTabs: number;
   /** PDF / Word 打开时是否自动恢复上次阅读进度（断点续读） */
   resumeReadingProgress: boolean;
+  nodeSortBy: NodeSortBy;
+  nodeSortOrder: NodeSortOrder;
   groupRules: Record<string, FileTypeGroupSetting>;
   /** 按具体扩展名（不含点、小写）独立覆写是否打开后上传云端 */
   extUploadOverrides: Record<string, boolean>;
@@ -220,6 +223,8 @@ export function buildDefaultSettings(): YunShuAppSettings {
     codeTabSize: 2,
     maxOpenTabs: 20,
     resumeReadingProgress: true,
+    nodeSortBy: 'manual',
+    nodeSortOrder: 'desc',
     groupRules,
     extUploadOverrides: {},
     extAssocOverrides: {},
@@ -313,6 +318,17 @@ export function loadAppSettings(): YunShuAppSettings {
         typeof parsed.resumeReadingProgress === 'boolean'
           ? parsed.resumeReadingProgress
           : defaults.resumeReadingProgress,
+      nodeSortBy:
+        parsed.nodeSortBy === 'manual' ||
+        parsed.nodeSortBy === 'updatedAt' ||
+        parsed.nodeSortBy === 'createdAt' ||
+        parsed.nodeSortBy === 'title'
+          ? parsed.nodeSortBy
+          : defaults.nodeSortBy,
+      nodeSortOrder:
+        parsed.nodeSortOrder === 'asc' || parsed.nodeSortOrder === 'desc'
+          ? parsed.nodeSortOrder
+          : defaults.nodeSortOrder,
       groupRules: mergedRules,
       extUploadOverrides,
       extAssocOverrides,

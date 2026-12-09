@@ -1,9 +1,12 @@
-import { loadAppSettings } from '../lib/appSettings';
+import { loadAppSettings, saveAppSettings } from '../lib/appSettings';
 import { create } from 'zustand';
 import {
   buildNodeTree,
   rankBetween,
   type NodeMeta,
+  type NodeSortBy,
+  type NodeSortOptions,
+  type NodeSortOrder,
   type NodeTreeItem,
   type NodeType,
   type OfficeSyncState,
@@ -201,11 +204,17 @@ function expandAncestors(
   return changed ? next : base;
 }
 
-function rebuildTrees(nodes: NodeMeta[]) {
+function getCurrentSortOptions(): NodeSortOptions {
+  const s = loadAppSettings();
+  return { sortBy: s.nodeSortBy, sortOrder: s.nodeSortOrder };
+}
+
+function rebuildTrees(nodes: NodeMeta[], sort?: NodeSortOptions) {
+  const opt = sort ?? getCurrentSortOptions();
   return {
-    tree: buildNodeTree(nodes),
-    notesTree: buildNodeTree(nodes.filter((n) => n.section !== 'docs')),
-    docsTree: buildNodeTree(nodes.filter((n) => n.section === 'docs')),
+    tree: buildNodeTree(nodes, opt),
+    notesTree: buildNodeTree(nodes.filter((n) => n.section !== 'docs'), opt),
+    docsTree: buildNodeTree(nodes.filter((n) => n.section === 'docs'), opt),
   };
 }
 
@@ -365,6 +374,9 @@ interface AppState {
   moveNodeDurable: (nodeId: string, newParentId: string | null) => Promise<void>;
   deleteNodeDurable: (nodeId: string) => Promise<void>;
 
+  nodeSortBy: NodeSortBy;
+  nodeSortOrder: NodeSortOrder;
+  setNodeSort: (sortBy: NodeSortBy, sortOrder: NodeSortOrder) => void;
   setActiveTab: (tab: WorkspaceSection) => void;
   setLocalNavActive: (active: boolean) => void;
   selectNode: (id: string | null, opts?: { recordRecent?: boolean }) => void;
@@ -432,6 +444,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   tree: [],
   notesTree: [],
   docsTree: [],
+  nodeSortBy: loadAppSettings().nodeSortBy,
+  nodeSortOrder: loadAppSettings().nodeSortOrder,
   activeTab: loadSavedTab(),
   localNavActive: false,
   activeNodeId: null,
@@ -1449,6 +1463,16 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (synced > 0) void get().loadTree();
       });
     }
+  },
+
+  setNodeSort: (sortBy, sortOrder) => {
+    const current = loadAppSettings();
+    saveAppSettings({ ...current, nodeSortBy: sortBy, nodeSortOrder: sortOrder });
+    set({
+      nodeSortBy: sortBy,
+      nodeSortOrder: sortOrder,
+      ...rebuildTrees(get().nodes, { sortBy, sortOrder }),
+    });
   },
 
   setActiveTab: (tab) => {

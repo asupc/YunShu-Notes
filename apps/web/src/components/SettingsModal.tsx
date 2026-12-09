@@ -52,6 +52,7 @@ const SHORTCUTS = [
   { keys: 'Ctrl + S', desc: '立即保存并同步当前笔记/本地文件' },
   { keys: 'Ctrl + Tab / Ctrl + Shift + Tab', desc: '在已打开的多文档标签间快速切换' },
   { keys: 'Ctrl + \\', desc: '折叠或展开左侧目录树' },
+  { keys: 'F2', desc: '行内重命名当前选中的笔记/文档/目录（回车保存）' },
   { keys: '[[文档名]]', desc: '在 Markdown 源码中输入 [[ 唤起双链联想补全' },
   { keys: '#标签名', desc: '正文自动识别标签，或在底栏手动增删标签' },
 ];
@@ -59,6 +60,9 @@ const SHORTCUTS = [
 export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const theme = useAppStore((s) => s.theme);
   const setTheme = useAppStore((s) => s.setTheme);
+  const nodeSortBy = useAppStore((s) => s.nodeSortBy);
+  const nodeSortOrder = useAppStore((s) => s.nodeSortOrder);
+  const setNodeSort = useAppStore((s) => s.setNodeSort);
   const user = useAppStore((s) => s.user);
   const isOffline = useAppStore((s) => s.isOffline);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
@@ -580,6 +584,76 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                       <Moon className="w-3.5 h-3.5" />
                       深色
                     </button>
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-4 flex-wrap">
+                    <div>
+                      <div className="text-xs font-bold text-slate-900 dark:text-slate-100">目录排序方式</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        按更新时间、创建时间或文件名排序（置顶项始终优先；默认手动排序支持拖拽调整顺序）
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 p-1 rounded-lg bg-slate-100 dark:bg-neutral-900 text-xs">
+                      {(
+                        [
+                          ['desc', '倒序'],
+                          ['asc', '正序'],
+                        ] as const
+                      ).map(([order, label]) => (
+                        <button
+                          key={order}
+                          type="button"
+                          disabled={nodeSortBy === 'manual'}
+                          onClick={() => {
+                            setNodeSort(nodeSortBy, order);
+                            setSettings((prev) => ({ ...prev, nodeSortOrder: order }));
+                          }}
+                          className={`px-3 py-1 rounded-md font-medium transition-colors ${
+                            nodeSortBy === 'manual'
+                              ? 'text-slate-400 cursor-not-allowed opacity-60'
+                              : nodeSortOrder === order
+                              ? 'bg-white dark:bg-black text-blue-600 dark:text-blue-400 shadow-sm'
+                              : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs">
+                    {(
+                      [
+                        ['manual', '默认（手动）'],
+                        ['updatedAt', '更新时间'],
+                        ['createdAt', '创建时间'],
+                        ['title', '文件名'],
+                      ] as const
+                    ).map(([field, label]) => (
+                      <button
+                        key={field}
+                        type="button"
+                        onClick={() => {
+                          const nextOrder =
+                            field === 'title' && nodeSortBy === 'manual' ? 'asc' : nodeSortOrder;
+                          setNodeSort(field, nextOrder);
+                          setSettings((prev) => ({
+                            ...prev,
+                            nodeSortBy: field,
+                            nodeSortOrder: nextOrder,
+                          }));
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg border text-center font-medium transition-colors ${
+                          nodeSortBy === field
+                            ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400'
+                            : 'border-slate-200 dark:border-neutral-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-neutral-900'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
                 </div>
 

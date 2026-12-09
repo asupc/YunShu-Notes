@@ -188,10 +188,46 @@ export function rankBetween(prev: string | null | undefined, next: string | null
   }
 }
 
+export type NodeSortBy = 'manual' | 'updatedAt' | 'createdAt' | 'title';
+export type NodeSortOrder = 'asc' | 'desc';
+
+export interface NodeSortOptions {
+  sortBy: NodeSortBy;
+  sortOrder: NodeSortOrder;
+}
+
+export function compareNodes(
+  x: NodeMeta,
+  y: NodeMeta,
+  sort?: NodeSortOptions,
+  foldersFirst = false
+): number {
+  if (foldersFirst) {
+    const xFolder = x.nodeType === 'folder';
+    const yFolder = y.nodeType === 'folder';
+    if (xFolder !== yFolder) return xFolder ? -1 : 1;
+  }
+  if (x.isPinned !== y.isPinned) return x.isPinned ? -1 : 1;
+  if (!sort || sort.sortBy === 'manual') {
+    return x.rank < y.rank ? -1 : x.rank > y.rank ? 1 : 0;
+  }
+  const dir = sort.sortOrder === 'asc' ? 1 : -1;
+  let cmp = 0;
+  if (sort.sortBy === 'title') {
+    cmp = x.title.localeCompare(y.title, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
+  } else if (sort.sortBy === 'updatedAt') {
+    cmp = (Date.parse(x.updatedAt) || 0) - (Date.parse(y.updatedAt) || 0);
+  } else if (sort.sortBy === 'createdAt') {
+    cmp = (Date.parse(x.createdAt) || 0) - (Date.parse(y.createdAt) || 0);
+  }
+  if (cmp !== 0) return cmp * dir;
+  return x.rank < y.rank ? -1 : x.rank > y.rank ? 1 : 0;
+}
+
 /**
  * 将扁平 NodeMeta 列表构建为有序无限层级树
  */
-export function buildNodeTree(items: NodeMeta[]): NodeTreeItem[] {
+export function buildNodeTree(items: NodeMeta[], sort?: NodeSortOptions): NodeTreeItem[] {
   const map = new Map<string, NodeTreeItem>();
   const roots: NodeTreeItem[] = [];
 
@@ -209,11 +245,9 @@ export function buildNodeTree(items: NodeMeta[]): NodeTreeItem[] {
     }
   }
 
+  const foldersFirst = Boolean(sort && sort.sortBy !== 'manual');
   const sortRec = (list: NodeTreeItem[]) => {
-    list.sort((x, y) => {
-      if (x.isPinned !== y.isPinned) return x.isPinned ? -1 : 1;
-      return x.rank < y.rank ? -1 : x.rank > y.rank ? 1 : 0;
-    });
+    list.sort((x, y) => compareNodes(x, y, sort, foldersFirst));
     for (const n of list) {
       if (n.children.length > 0) sortRec(n.children);
     }

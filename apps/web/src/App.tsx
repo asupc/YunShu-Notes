@@ -8,6 +8,7 @@ import { OfficePreview } from './components/OfficePreview';
 import { LocalTextEditor, type LocalOnlyFileSession } from './components/LocalTextEditor';
 import { SearchModal } from './components/SearchModal';
 import { SettingsModal } from './components/SettingsModal';
+import { UploadProgressModal } from './components/UploadProgressModal';
 import { SplitPreviewPane } from './components/SplitPreviewPane';
 import { InboxDrawer } from './components/InboxDrawer';
 import { SyncCenterDrawer } from './components/SyncCenterDrawer';
@@ -887,6 +888,7 @@ export const App: React.FC = () => {
 
       <SearchModal />
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      <UploadProgressModal />
 
       {tabMenu && (() => {
         const idx = openTabIds.indexOf(tabMenu.tabId);
