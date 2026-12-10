@@ -731,9 +731,27 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
                 <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 space-y-3">
                   <div className="text-xs font-bold text-slate-900 dark:text-slate-100">代码与文本编辑器参数</div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3 text-xs">
+                    <div className="sm:col-span-2 flex items-center justify-between gap-3">
+                      <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">代码高亮配色方案</span>
+                      <select
+                        value={settings.codeHighlightTheme}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({
+                            ...prev,
+                            codeHighlightTheme:
+                              e.target.value === 'hc' || e.target.value === 'legacy' ? e.target.value : 'enhanced',
+                          }))
+                        }
+                        className="min-w-0 max-w-full px-2.5 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100"
+                      >
+                        <option value="enhanced">优化配色（GitHub Light / One Dark Pro）</option>
+                        <option value="hc">高对比度（High Contrast）</option>
+                        <option value="legacy">经典默认</option>
+                      </select>
+                    </div>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600 dark:text-slate-300">代码字号</span>
+                      <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">代码字号</span>
                       <select
                         value={settings.codeFontSize}
                         onChange={(e) =>
@@ -749,7 +767,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                       </select>
                     </div>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600 dark:text-slate-300">Tab 缩进宽度</span>
+                      <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">Tab 缩进宽度</span>
                       <select
                         value={settings.codeTabSize}
                         onChange={(e) =>
@@ -761,48 +779,30 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                         <option value={4}>4 空格</option>
                       </select>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600 dark:text-slate-300">代码高亮配色方案</span>
-                      <select
-                        value={settings.codeHighlightTheme}
-                        onChange={(e) =>
-                          updateSettings((prev) => ({
-                            ...prev,
-                            codeHighlightTheme:
-                              e.target.value === 'hc' || e.target.value === 'legacy' ? e.target.value : 'enhanced',
-                          }))
-                        }
-                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100"
-                      >
-                        <option value="enhanced">优化配色（GitHub Light / One Dark Pro）</option>
-                        <option value="hc">高对比度（High Contrast）</option>
-                        <option value="legacy">经典默认</option>
-                      </select>
-                    </div>
                     <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
-                      <span className="text-slate-600 dark:text-slate-300">代码编辑器默认自动换行</span>
+                      <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">代码编辑器默认自动换行</span>
                       <input
                         type="checkbox"
                         checked={settings.codeWordWrap}
                         onChange={(e) =>
                           updateSettings((prev) => ({ ...prev, codeWordWrap: e.target.checked }))
                         }
-                        className="rounded accent-blue-600"
+                        className="rounded accent-blue-600 shrink-0"
                       />
                     </label>
                     <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
-                      <span className="text-slate-600 dark:text-slate-300">PDF / Word 自动断点续读</span>
+                      <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">PDF / Word 自动断点续读</span>
                       <input
                         type="checkbox"
                         checked={settings.resumeReadingProgress}
                         onChange={(e) =>
                           updateSettings((prev) => ({ ...prev, resumeReadingProgress: e.target.checked }))
                         }
-                        className="rounded accent-blue-600"
+                        className="rounded accent-blue-600 shrink-0"
                       />
                     </label>
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-slate-600 dark:text-slate-300">多文档 Tab 最大数量</span>
+                      <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">多文档 Tab 最大数量</span>
                       <select
                         value={settings.maxOpenTabs}
                         onChange={(e) =>
