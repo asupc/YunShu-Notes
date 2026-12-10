@@ -6,12 +6,16 @@ import {
   FileSpreadsheet,
   FileText,
   Folder,
+  FolderOpen,
   FolderSearch,
+  HardDrive,
   Inbox,
+  LogIn,
   Pin,
   Sparkles,
 } from 'lucide-react';
 import type { NodeMeta, NodeType } from '@yunshu/shared';
+import { openLocalFileEntryFromDisk } from '../lib/localFileOpen';
 import { useAppStore } from '../store/useAppStore';
 
 function SmallNodeIcon({ type }: { type: NodeType }) {
@@ -55,12 +59,17 @@ function formatOpenedAt(iso: string): string {
 }
 
 export const WorkspaceHome: React.FC = () => {
+  const user = useAppStore((s) => s.user);
+  const localOnlyMode = useAppStore((s) => s.localOnlyMode);
+  const exitLocalOnlyMode = useAppStore((s) => s.exitLocalOnlyMode);
+  const localOpenedFiles = useAppStore((s) => s.localOpenedFiles);
   const nodes = useAppStore((s) => s.nodes);
   const recents = useAppStore((s) => s.recents);
   const inboxPendingCount = useAppStore((s) => s.inboxPendingCount);
   const selectNode = useAppStore((s) => s.selectNode);
   const locateNodeInTree = useAppStore((s) => s.locateNodeInTree);
   const setInboxOpen = useAppStore((s) => s.setInboxOpen);
+  const isPureLocal = localOnlyMode && !user;
 
   const [showAllRecents, setShowAllRecents] = useState(false);
 
@@ -90,6 +99,77 @@ export const WorkspaceHome: React.FC = () => {
         .map((n) => ({ node: n, breadcrumb: buildBreadcrumb(n, byId) })),
     };
   }, [nodes, byId]);
+
+  if (isPureLocal) {
+    return (
+      <div className="flex-1 min-w-0 h-full overflow-y-auto bg-white dark:bg-black px-4 sm:px-8 py-6">
+        <div className="max-w-3xl mx-auto space-y-6">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div>
+              <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <HardDrive className="w-5 h-5 text-amber-500" />
+                纯本地工作区
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                免登录离线使用：所有文件均直接读写本机磁盘，不连接、不上传任何云端服务器
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => exitLocalOnlyMode()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-xs font-medium text-blue-700 dark:text-blue-300 transition-colors"
+            >
+              <LogIn className="w-4 h-4" />
+              <span>登录云端账号</span>
+            </button>
+          </div>
+
+          <div className="p-4 rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50/70 dark:bg-neutral-950 space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <div className="font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+              <FolderOpen className="w-4 h-4 text-blue-500" />
+              开始使用
+            </div>
+            <p>1. 点击左侧「打开目录」挂载本机文件夹，支持直接编辑 Markdown、代码与文本文件（含 Shiki 高亮与实时分屏预览）。</p>
+            <p>2. 也可直接将本机文件或文件夹拖入窗口打开；随时可通过右上角「登录云端」切换到云同步模式。</p>
+          </div>
+
+          {localOpenedFiles.length > 0 && (
+            <section className="space-y-2">
+              <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5" />
+                最近打开的本地文件
+              </h2>
+              <div className="divide-y divide-slate-100 dark:divide-neutral-900 rounded-xl border border-slate-200 dark:border-neutral-800 overflow-hidden bg-white dark:bg-neutral-950">
+                {localOpenedFiles.slice(0, 12).map((lf) => (
+                  <button
+                    key={lf.id}
+                    type="button"
+                    onClick={() => void openLocalFileEntryFromDisk(lf.localPath)}
+                    className="w-full px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-neutral-900 text-left transition-colors"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {lf.kind === 'text' ? (
+                        <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />
+                      ) : lf.ext === 'xlsx' || lf.ext === 'xls' ? (
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-500 shrink-0" />
+                      ) : (
+                        <FileText className="w-4 h-4 text-red-500 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">{lf.fileName}</div>
+                        <div className="text-[11px] text-slate-400 font-mono truncate">{lf.localPath}</div>
+                      </div>
+                    </div>
+                    <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex-1 min-w-0 h-full overflow-y-auto bg-white dark:bg-black px-4 sm:px-8 py-6">

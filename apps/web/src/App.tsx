@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Columns2, FileCode, FileSpreadsheet, FileText, Home, Menu, PanelLeft, Pin, RefreshCw, X } from 'lucide-react';
+import { Columns2, FileCode, FileSpreadsheet, FileText, HardDrive, Home, LogIn, Menu, PanelLeft, Pin, RefreshCw, X } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { MarkdownEditor } from './components/MarkdownEditor';
 import { NoteEditor } from './components/NoteEditor';
@@ -87,8 +87,11 @@ class EditorErrorBoundary extends React.Component<
 
 export const App: React.FC = () => {
   const user = useAppStore((s) => s.user);
+  const localOnlyMode = useAppStore((s) => s.localOnlyMode);
+  const exitLocalOnlyMode = useAppStore((s) => s.exitLocalOnlyMode);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
   const authChecked = useAppStore((s) => s.authChecked);
+  const isPureLocal = localOnlyMode && !user;
   const nodes = useAppStore((s) => s.nodes);
   const activeNodeId = useAppStore((s) => s.activeNodeId);
   const openTabIds = useAppStore((s) => s.openTabIds);
@@ -154,9 +157,9 @@ export const App: React.FC = () => {
     void initAuth();
   }, [initAuth]);
 
-  // 桌面端通过系统「打开方式」或原生拖拽 md / word / excel / pdf 时自动接管并建立本地双向关联
+  // 桌面端通过系统「打开方式」或原生拖拽 md / word / excel / pdf 时自动接管并建立本地双向关联（纯本地模式同样支持）
   useEffect(() => {
-    if (!user) return;
+    if (!user && !localOnlyMode) return;
     void consumePendingLocalOpenFiles();
     const onNativeDrop = (ev: Event) => {
       const detail = (ev as CustomEvent<NativeFileDropDetail>).detail;
@@ -220,7 +223,7 @@ export const App: React.FC = () => {
     // 窗口重获焦点时兜底核对所有后台双向同步文件（覆盖网络盘/OneDrive 等偶发漏通知场景，未改动的零网络请求）
     let lastFocusScanAt = 0;
     const onWindowFocusCheck = () => {
-      if (!isTauriRuntime() || document.visibilityState === 'hidden') return;
+      if (!user || !isTauriRuntime() || document.visibilityState === 'hidden') return;
       if (!loadAppSettings().watchLocalFilesEnabled) return;
       const now = Date.now();
       if (now - lastFocusScanAt < 3000) return;
@@ -247,7 +250,9 @@ export const App: React.FC = () => {
     };
 
     void syncCustomFormatsToDesktop();
-    void syncWatchedLocalMarkdownFiles(workspaceKey, true);
+    if (user && workspaceKey) {
+      void syncWatchedLocalMarkdownFiles(workspaceKey, true);
+    }
     window.addEventListener('yunshu-native-file-drop', onNativeDrop);
     const onOpenSettings = () => setSettingsOpen(true);
     const onPendingOpenFiles = () => {
@@ -281,7 +286,7 @@ export const App: React.FC = () => {
       window.removeEventListener('yunshu-pending-open-files', onPendingOpenFiles);
       window.removeEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
     };
-  }, [user, workspaceKey]);
+  }, [user, localOnlyMode, workspaceKey]);
 
   const hasActionablePending = durableOps.some((o) => o.status === 'pending' || o.status === 'sending');
 
@@ -289,7 +294,10 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onSettingsChanged = () => {
       setSyncSettingsTick((t) => t + 1);
-      void syncWatchedLocalMarkdownFiles(useAppStore.getState().workspaceKey);
+      const st = useAppStore.getState();
+      if (st.user && st.workspaceKey) {
+        void syncWatchedLocalMarkdownFiles(st.workspaceKey);
+      }
     };
     window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
     return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettingsChanged);
@@ -358,16 +366,19 @@ export const App: React.FC = () => {
         return s && !s.includes('\n') && s.length <= 120 ? s : '';
       })();
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        if (!useAppStore.getState().user) return;
         e.preventDefault();
         window.dispatchEvent(
           new CustomEvent('yunshu-open-search-with-options', { detail: { query: selectedStr, replace: false } })
         );
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
+        if (!useAppStore.getState().user) return;
         e.preventDefault();
         window.dispatchEvent(
           new CustomEvent('yunshu-open-search-with-options', { detail: { query: selectedStr, replace: true } })
         );
       } else if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key.toLowerCase() === 'k' || e.key.toLowerCase() === 'p')) {
+        if (!useAppStore.getState().user) return;
         e.preventDefault();
         setSearchOpen(true);
       } else if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
@@ -471,7 +482,7 @@ export const App: React.FC = () => {
     );
   }
 
-  if (!user) {
+  if (!user && !localOnlyMode) {
     return <AuthScreen />;
   }
 
@@ -529,17 +540,55 @@ export const App: React.FC = () => {
             <Home className="w-3.5 h-3.5" />
             <span className="hidden md:inline">首页</span>
           </button>
-          {activeNode && <span className="text-slate-300 dark:text-neutral-700 shrink-0">/</span>}
-          {activeNode ? (
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-200 truncate">{activeNode.title}</span>
-          ) : (
-            <span className="text-xs text-slate-400 truncate">工作区首页</span>
-          )}
+          {(() => {
+            const activeLocalTitle =
+              !homeVisible && activeNodeId?.startsWith('local:')
+                ? localSessionMap[activeNodeId]?.fileName ||
+                  localOpenedFiles.find((f) => f.id === activeNodeId)?.fileName ||
+                  activeNodeId.slice('local:'.length).split(/[\/]/).pop() ||
+                  '本地文件'
+                : null;
+            const currentTitle = activeNode ? activeNode.title : activeLocalTitle;
+            return (
+              <>
+                {currentTitle && <span className="text-slate-300 dark:text-neutral-700 shrink-0">/</span>}
+                {currentTitle ? (
+                  <span className="text-xs font-medium text-slate-700 dark:text-slate-200 truncate">{currentTitle}</span>
+                ) : (
+                  <span className="text-xs text-slate-400 truncate">
+                    {isPureLocal ? '纯本地工作区' : '工作区首页'}
+                  </span>
+                )}
+              </>
+            );
+          })()}
           <div ref={setHeaderMetaSlot} className="flex items-center gap-1.5 shrink-0" />
         </div>
 
         <div className="flex items-center gap-2 shrink-0 text-xs">
           <div ref={setHeaderActionsSlot} className="flex items-center gap-1.5 shrink-0" />
+          {isPureLocal ? (
+            <>
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 whitespace-nowrap">
+                <HardDrive className="w-3.5 h-3.5" />
+                <span>纯本地模式</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  void flushCurrentEditor().then((ok) => {
+                    if (ok) exitLocalOnlyMode();
+                  });
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/50 hover:bg-blue-100 dark:hover:bg-blue-900/60 text-blue-700 dark:text-blue-300 font-medium whitespace-nowrap"
+                title="登录云端账号以开启云同步与在线知识库"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>登录云端</span>
+              </button>
+            </>
+          ) : (
+            <>
           {(() => {
             const hasConflict = durableOps.some((o) => o.status === 'conflict');
             const hasFailed = durableOps.some((o) => o.status === 'failed' || o.status === 'blocked');
@@ -590,7 +639,9 @@ export const App: React.FC = () => {
             <span className="hidden sm:inline">手动同步</span>
           </button>
 
-          <span className="text-slate-500 hidden md:inline">{user.displayName}</span>
+          <span className="text-slate-500 hidden md:inline">{user?.displayName}</span>
+            </>
+          )}
         </div>
       </header>
 
@@ -886,9 +937,9 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      <SearchModal />
+      {!isPureLocal && <SearchModal />}
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
-      <UploadProgressModal />
+      {!isPureLocal && <UploadProgressModal />}
 
       {tabMenu && (() => {
         const idx = openTabIds.indexOf(tabMenu.tabId);
@@ -982,9 +1033,9 @@ export const App: React.FC = () => {
           </div>
         );
       })()}
-      <TrashDrawer />
-      <SyncCenterDrawer />
-      <InboxDrawer />
+      {!isPureLocal && <TrashDrawer />}
+      {!isPureLocal && <SyncCenterDrawer />}
+      {!isPureLocal && <InboxDrawer />}
 
       {/* 全局底部统一 Tips 提示条 */}
       {statusTip && (

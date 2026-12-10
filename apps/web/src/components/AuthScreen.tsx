@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { HardDrive } from 'lucide-react';
 import {
   api,
   getApiBase,
@@ -21,6 +22,7 @@ export const AuthScreen: React.FC = () => {
 
   const setUser = useAppStore((s) => s.setUser);
   const loadTree = useAppStore((s) => s.loadTree);
+  const enterLocalOnlyMode = useAppStore((s) => s.enterLocalOnlyMode);
 
   const handleTestServer = async () => {
     setError('');
@@ -165,7 +167,25 @@ export const AuthScreen: React.FC = () => {
           </button>
         </form>
 
-        <div className="mt-5 text-center text-xs text-slate-400">账号由管理员统一开通</div>
+        <div className="my-5 flex items-center gap-3">
+          <div className="flex-1 h-px bg-slate-200 dark:bg-neutral-800" />
+          <span className="text-[11px] text-slate-400">或免登录离线使用</span>
+          <div className="flex-1 h-px bg-slate-200 dark:bg-neutral-800" />
+        </div>
+
+        <button
+          type="button"
+          onClick={() => enterLocalOnlyMode()}
+          className="w-full py-2.5 px-3 text-sm font-medium rounded-md border border-slate-300 dark:border-neutral-700 bg-slate-50 dark:bg-neutral-900 hover:bg-slate-100 dark:hover:bg-neutral-800 text-slate-800 dark:text-slate-100 inline-flex items-center justify-center gap-2 transition-colors"
+        >
+          <HardDrive className="w-4 h-4 text-amber-500" />
+          <span>纯本地模式进入（免登录）</span>
+        </button>
+        <p className="mt-2 text-center text-[11px] text-slate-400 leading-relaxed">
+          无需连接服务器，直接打开、编辑与预览本机目录、Markdown、代码与 PDF 文件
+        </p>
+
+        <div className="mt-4 text-center text-xs text-slate-400">云端账号由管理员统一开通</div>
       </div>
     </div>
   );

@@ -78,6 +78,9 @@ function getFolderDisplayName(folderPath: string): string {
 export const LocalFolderExplorer: React.FC = () => {
   const activeNodeId = useAppStore((s) => s.activeNodeId);
   const homeVisible = useAppStore((s) => s.homeVisible);
+  const user = useAppStore((s) => s.user);
+  const localOnlyMode = useAppStore((s) => s.localOnlyMode);
+  const isPureLocal = localOnlyMode && !user;
   const showTip = useAppStore((s) => s.showTip);
 
   const [folders, setFolders] = useState<string[]>(loadSavedLocalFolders);
@@ -565,7 +568,7 @@ export const LocalFolderExplorer: React.FC = () => {
           onContextMenu={(e) => e.preventDefault()}
           className="fixed z-50 min-w-[190px] py-1 rounded-lg bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-xl text-xs text-slate-700 dark:text-slate-200"
         >
-          {!dirContextMenu.isDir && dirContextMenu.canOpen && (
+          {!isPureLocal && !dirContextMenu.isDir && dirContextMenu.canOpen && (
             <button
               type="button"
               onClick={() => {

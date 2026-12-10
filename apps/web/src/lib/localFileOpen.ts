@@ -168,7 +168,8 @@ function mountLocalFolderToExplorer(dirPath: string): void {
 export async function consumePendingLocalOpenFiles(): Promise<void> {
   if (!isTauriRuntime()) return;
   const store = useAppStore.getState();
-  if (!store.user) return;
+  if (!store.user && !store.localOnlyMode) return;
+  const isPureLocal = store.localOnlyMode && !store.user;
 
   try {
     const folders = await tauriInvoke<string[]>('take_pending_open_folders');
@@ -197,6 +198,14 @@ export async function consumePendingLocalOpenFiles(): Promise<void> {
       const payload = await tauriInvoke<LocalOpenFilePayload>('read_local_open_file', { path: filePath });
       const u8 = new Uint8Array(payload.bytes);
       const ext = payload.ext.toLowerCase();
+
+      if (isPureLocal) {
+        const kind: 'text' | 'pdf' | 'office' =
+          ext === 'pdf' ? 'pdf' : isTextSyncExtension(ext) ? 'text' : 'office';
+        dispatchLocalOnlyFile(filePath, payload, u8, kind);
+        useAppStore.getState().showTip(`已在纯本地模式中打开「${payload.fileName}」`);
+        continue;
+      }
 
       if (isTextSyncExtension(ext)) {
         const wk = useAppStore.getState().workspaceKey;
@@ -486,7 +495,8 @@ async function importDroppedLocalFolder(dirPath: string, baseParentId: string | 
 export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promise<void> {
   if (!isTauriRuntime()) return;
   const store = useAppStore.getState();
-  if (!store.user) return;
+  if (!store.user && !store.localOnlyMode) return;
+  const isPureLocal = store.localOnlyMode && !store.user;
   const hasFiles = Array.isArray(detail.paths) && detail.paths.length > 0;
   const hasDirs = Array.isArray(detail.dirPaths) && detail.dirPaths.length > 0;
   if (!hasFiles && !hasDirs) return;
@@ -496,7 +506,9 @@ export async function handleNativeFileDrop(detail: NativeFileDropDetail): Promis
   const cssY = detail.y / dpr;
   const hitEl = document.elementFromPoint(cssX, cssY) as HTMLElement | null;
   const isLocalNavMode =
-    useAppStore.getState().localNavActive || Boolean(hitEl?.closest('[data-local-drop-zone="true"]'));
+    isPureLocal ||
+    useAppStore.getState().localNavActive ||
+    Boolean(hitEl?.closest('[data-local-drop-zone="true"]'));
 
   // 在「本地」导航下拖拽文件夹或文件：一律仅在本地打开，永不自动上传服务器
   if (isLocalNavMode) {

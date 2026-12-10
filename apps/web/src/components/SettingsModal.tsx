@@ -5,6 +5,7 @@ import {
   FolderOpen,
   HardDrive,
   Keyboard,
+  LogIn,
   LogOut,
   Moon,
   Palette,
@@ -64,6 +65,9 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const nodeSortOrder = useAppStore((s) => s.nodeSortOrder);
   const setNodeSort = useAppStore((s) => s.setNodeSort);
   const user = useAppStore((s) => s.user);
+  const localOnlyMode = useAppStore((s) => s.localOnlyMode);
+  const exitLocalOnlyMode = useAppStore((s) => s.exitLocalOnlyMode);
+  const isPureLocal = localOnlyMode && !user;
   const isOffline = useAppStore((s) => s.isOffline);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
   const nodes = useAppStore((s) => s.nodes);
@@ -71,7 +75,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const showTip = useAppStore((s) => s.showTip);
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
-  const [tab, setTab] = useState<SettingsTab>('file_assoc');
+  const [tab, setTab] = useState<SettingsTab>(() => (isPureLocal ? 'appearance' : 'file_assoc'));
+  useEffect(() => {
+    if (open && isPureLocal && tab === 'sync_trash') {
+      setTab('appearance');
+    }
+  }, [open, isPureLocal, tab]);
   const [settings, setSettings] = useState<YunShuAppSettings>(() => loadAppSettings());
   const [extKeyword, setExtKeyword] = useState('');
   const [customFormatInput, setCustomFormatInput] = useState('');
@@ -236,12 +245,18 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
           <nav className="sm:w-52 shrink-0 border-b sm:border-b-0 sm:border-r border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-neutral-950 p-2 flex sm:flex-col justify-between gap-2 overflow-x-auto no-scrollbar">
             <div className="flex sm:flex-col gap-1">
               {(
-                [
-                  ['file_assoc', '文件关联与云同步', FileCode2],
-                  ['appearance', '外观与编辑器', Palette],
-                  ['sync_trash', '同步与回收站', RefreshCw],
-                  ['shortcuts', '快捷键速查', Keyboard],
-                ] as const
+                isPureLocal
+                  ? ([
+                      ['appearance', '外观与编辑器', Palette],
+                      ['file_assoc', '文件关联设置', FileCode2],
+                      ['shortcuts', '快捷键速查', Keyboard],
+                    ] as const)
+                  : ([
+                      ['file_assoc', '文件关联与云同步', FileCode2],
+                      ['appearance', '外观与编辑器', Palette],
+                      ['sync_trash', '同步与回收站', RefreshCw],
+                      ['shortcuts', '快捷键速查', Keyboard],
+                    ] as const)
               ).map(([key, label, Icon]) => (
                 <button
                   key={key}
@@ -260,19 +275,40 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             </div>
 
             <div className="sm:pt-2 sm:border-t border-slate-200/80 dark:border-neutral-800 flex sm:flex-col gap-1.5 shrink-0">
-              {user && (
-                <div className="hidden sm:block px-3 py-1 text-[11px] text-slate-400 truncate" title={user.email}>
-                  当前账号：{user.displayName || user.email}
-                </div>
+              {isPureLocal ? (
+                <>
+                  <div className="hidden sm:block px-3 py-1 text-[11px] text-amber-600 dark:text-amber-400 truncate">
+                    当前：纯本地模式
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      exitLocalOnlyMode();
+                    }}
+                    className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors"
+                  >
+                    <LogIn className="w-4 h-4 shrink-0" />
+                    <span>登录云端账号</span>
+                  </button>
+                </>
+              ) : (
+                <>
+                  {user && (
+                    <div className="hidden sm:block px-3 py-1 text-[11px] text-slate-400 truncate" title={user.email}>
+                      当前账号：{user.displayName || user.email}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setLogoutConfirmOpen(true)}
+                    className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
+                  >
+                    <LogOut className="w-4 h-4 shrink-0" />
+                    <span>退出登录</span>
+                  </button>
+                </>
               )}
-              <button
-                type="button"
-                onClick={() => setLogoutConfirmOpen(true)}
-                className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
-              >
-                <LogOut className="w-4 h-4 shrink-0" />
-                <span>退出登录</span>
-              </button>
             </div>
           </nav>
 
@@ -801,7 +837,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
               </div>
             )}
 
-            {tab === 'sync_trash' && (
+            {tab === 'sync_trash' && !isPureLocal && (
               <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-hidden">
                 <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-3.5 space-y-3 text-xs shrink-0">
                   <div className="flex items-center justify-between gap-2 flex-wrap">

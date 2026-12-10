@@ -50,6 +50,25 @@ const LAST_ACTIVE_PREFIX = 'yunshu_last_active_';
 const OPEN_TABS_PREFIX = 'yunshu_open_tabs_';
 const PINNED_TABS_PREFIX = 'yunshu_pinned_tabs_';
 const LOCAL_OPENED_FILES_KEY = 'yunshu_local_opened_files_v1';
+const LOCAL_ONLY_MODE_KEY = 'yunshu_local_only_mode_v1';
+const LOCAL_ONLY_WORKSPACE_KEY = 'local_only';
+
+function loadSavedLocalOnlyMode(): boolean {
+  try {
+    return localStorage.getItem(LOCAL_ONLY_MODE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function saveLocalOnlyMode(enabled: boolean): void {
+  try {
+    if (enabled) localStorage.setItem(LOCAL_ONLY_MODE_KEY, '1');
+    else localStorage.removeItem(LOCAL_ONLY_MODE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
 
 export interface LocalOpenedFileEntry {
   id: string;
@@ -298,6 +317,7 @@ interface AppState {
   notesTree: NodeTreeItem[];
   docsTree: NodeTreeItem[];
   activeTab: WorkspaceSection;
+  localOnlyMode: boolean;
   localNavActive: boolean;
   activeNodeId: string | null;
   openTabIds: string[];
@@ -335,6 +355,8 @@ interface AppState {
   showTip: (text: string, tone?: 'info' | 'error') => void;
   setUser: (user: UserProfile | null, token?: string | null) => void;
   logout: () => void;
+  enterLocalOnlyMode: () => void;
+  exitLocalOnlyMode: () => void;
   registerEditorFlusher: (flusher: EditorFlusher | null) => void;
   flushCurrentEditor: () => Promise<boolean>;
 
@@ -447,7 +469,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   nodeSortBy: loadAppSettings().nodeSortBy,
   nodeSortOrder: loadAppSettings().nodeSortOrder,
   activeTab: loadSavedTab(),
-  localNavActive: false,
+  localOnlyMode: loadSavedLocalOnlyMode(),
+  localNavActive: loadSavedLocalOnlyMode(),
   activeNodeId: null,
   openTabIds: [],
   pinnedTabIds: [],
@@ -542,7 +565,40 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ sessionGeneration: myGen, legacySnapshot: inspectLegacyLocalStorageOfflineData() });
 
     if (!token) {
-      set({ user: null, authChecked: true, isOffline: false, authExpired: false, workspaceKey: null });
+      if (loadSavedLocalOnlyMode()) {
+        const localFiles = loadLocalOpenedFiles();
+        const localIdSet = new Set(localFiles.map((f) => f.id));
+        const savedTabs = getScopedOpenTabs(LOCAL_ONLY_WORKSPACE_KEY).filter(
+          (id) => id.startsWith('local:') && (localIdSet.has(id) || isLocalPathInOpenedFolders(id))
+        );
+        const savedActive = getScopedLastActive(LOCAL_ONLY_WORKSPACE_KEY);
+        const nextActiveId =
+          savedActive && savedActive.startsWith('local:') && savedTabs.includes(savedActive)
+            ? savedActive
+            : savedTabs[0] ?? null;
+        set({
+          user: null,
+          localOnlyMode: true,
+          localNavActive: true,
+          authChecked: true,
+          isOffline: false,
+          authExpired: false,
+          workspaceKey: LOCAL_ONLY_WORKSPACE_KEY,
+          localOpenedFiles: localFiles,
+          openTabIds: savedTabs,
+          activeNodeId: nextActiveId,
+          homeVisible: !nextActiveId,
+        });
+        return;
+      }
+      set({
+        user: null,
+        localOnlyMode: false,
+        authChecked: true,
+        isOffline: false,
+        authExpired: false,
+        workspaceKey: null,
+      });
       return;
     }
 
@@ -671,17 +727,76 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().logout();
       return;
     }
-    set({ user, authChecked: true, authExpired: false, isOffline: false });
+    saveLocalOnlyMode(false);
+    set({ user, localOnlyMode: false, localNavActive: false, authChecked: true, authExpired: false, isOffline: false });
     void get().initAuth();
+  },
+
+  enterLocalOnlyMode: () => {
+    cancelActiveRequests();
+    saveLocalOnlyMode(true);
+    const localFiles = loadLocalOpenedFiles();
+    const localIdSet = new Set(localFiles.map((f) => f.id));
+    const savedTabs = getScopedOpenTabs(LOCAL_ONLY_WORKSPACE_KEY).filter(
+      (id) => id.startsWith('local:') && (localIdSet.has(id) || isLocalPathInOpenedFolders(id))
+    );
+    const savedActive = getScopedLastActive(LOCAL_ONLY_WORKSPACE_KEY);
+    const nextActiveId =
+      savedActive && savedActive.startsWith('local:') && savedTabs.includes(savedActive)
+        ? savedActive
+        : savedTabs[0] ?? null;
+    set((st) => ({
+      sessionGeneration: st.sessionGeneration + 1,
+      user: null,
+      localOnlyMode: true,
+      localNavActive: true,
+      authChecked: true,
+      workspaceKey: LOCAL_ONLY_WORKSPACE_KEY,
+      authExpired: false,
+      needsServerUpgrade: false,
+      isOffline: false,
+      nodes: [],
+      tree: [],
+      notesTree: [],
+      docsTree: [],
+      localOpenedFiles: localFiles,
+      openTabIds: savedTabs,
+      activeNodeId: nextActiveId,
+      homeVisible: !nextActiveId,
+      syncDrawerOpen: false,
+      inboxOpen: false,
+      trashOpen: false,
+      searchOpen: false,
+    }));
+  },
+
+  exitLocalOnlyMode: () => {
+    saveLocalOnlyMode(false);
+    set((st) => ({
+      sessionGeneration: st.sessionGeneration + 1,
+      localOnlyMode: false,
+      localNavActive: false,
+      workspaceKey: null,
+      activeNodeId: null,
+      openTabIds: [],
+      homeVisible: false,
+      syncDrawerOpen: false,
+      inboxOpen: false,
+      trashOpen: false,
+      searchOpen: false,
+    }));
   },
 
   logout: () => {
     cancelActiveRequests();
     // 显式退出必须清掉旧令牌，从 UI 隐藏当前账号缓存，但保留 IndexedDB 中按 workspaceKey 隔离的草稿供原账号重登
     setToken(null);
+    saveLocalOnlyMode(false);
     set((s) => ({
       sessionGeneration: s.sessionGeneration + 1,
       user: null,
+      localOnlyMode: false,
+      localNavActive: false,
       authChecked: true,
       workspaceKey: null,
       serverInstanceId: null,

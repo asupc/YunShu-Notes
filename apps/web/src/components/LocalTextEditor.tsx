@@ -100,6 +100,10 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
   latestKindRef.current = session.kind;
 
   const theme = useAppStore((s) => s.theme);
+  const user = useAppStore((s) => s.user);
+  const localOnlyMode = useAppStore((s) => s.localOnlyMode);
+  const exitLocalOnlyMode = useAppStore((s) => s.exitLocalOnlyMode);
+  const isPureLocal = localOnlyMode && !user;
   const showTip = useAppStore((s) => s.showTip);
   const isOffline = useAppStore((s) => s.isOffline);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
@@ -160,6 +164,10 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
     const onTriggerUpload = (ev: Event) => {
       const targetPath = (ev as CustomEvent<{ localPath?: string }>).detail?.localPath;
       if (targetPath && targetPath.toLowerCase() === session.localPath.toLowerCase()) {
+        if (!useAppStore.getState().user) {
+          useAppStore.getState().showTip('当前为纯本地模式，请先登录云端账号后再上传', 'error');
+          return;
+        }
         setFolderPickerOpen(true);
       }
     };
@@ -571,15 +579,26 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
                 <FolderOpen className="w-3.5 h-3.5" />
                 打开所在目录
               </button>
-              <button
-                type="button"
-                disabled={promoting}
-                onClick={() => setFolderPickerOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
-              >
-                <CloudUpload className="w-3.5 h-3.5" />
-                {promoting ? '上传中...' : '上传到云端预览'}
-              </button>
+              {isPureLocal ? (
+                <button
+                  type="button"
+                  onClick={() => exitLocalOnlyMode()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  登录云端以在线预览
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={promoting}
+                  onClick={() => setFolderPickerOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-40"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  {promoting ? '上传中...' : '上传到云端预览'}
+                </button>
+              )}
             </div>
           </div>
         </div>
