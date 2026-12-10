@@ -222,7 +222,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
       onClick={onClose}
     >
       <div
-        className="w-full max-w-4xl h-[84vh] bg-white dark:bg-neutral-950 rounded-xl shadow-2xl border border-slate-200 dark:border-neutral-800 flex flex-col overflow-hidden"
+        className="w-full max-w-[920px] h-[min(640px,82vh)] bg-white dark:bg-neutral-950 rounded-xl shadow-2xl border border-slate-200 dark:border-neutral-800 flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶栏 */}
@@ -242,7 +242,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
         {/* 主体：左侧分类导航 + 右侧配置项 */}
         <div className="flex-1 min-h-0 flex flex-col sm:flex-row overflow-hidden">
-          <nav className="sm:w-52 shrink-0 border-b sm:border-b-0 sm:border-r border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-neutral-950 p-2 flex sm:flex-col justify-between gap-2 overflow-x-auto no-scrollbar">
+          <nav className="sm:w-48 shrink-0 border-b sm:border-b-0 sm:border-r border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-neutral-950 p-2.5 flex sm:flex-col justify-between gap-2 overflow-x-auto no-scrollbar">
             <div className="flex sm:flex-col gap-1">
               {(
                 isPureLocal
@@ -312,7 +312,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             </div>
           </nav>
 
-          <div className={`flex-1 min-w-0 p-4 sm:p-6 ${tab === 'sync_trash' || tab === 'file_assoc' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-5'}`}>
+          <div className={`flex-1 min-w-0 p-4 sm:p-5 ${tab === 'sync_trash' || tab === 'file_assoc' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-4'}`}>
             {tab === 'file_assoc' && (() => {
               const allExts = getAllSupportedExtensions(settings);
               const customSet = new Set(settings.customExtensions);
