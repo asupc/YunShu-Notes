@@ -6,11 +6,9 @@ import {
   CloudUpload,
   ExternalLink,
   FileCode2,
-  FilePlus2,
   FileText,
   Folder,
   FolderOpen,
-  FolderPlus,
   RefreshCw,
   Search,
   X,
@@ -90,8 +88,7 @@ export const LocalFolderExplorer: React.FC = () => {
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
-  const [creating, setCreating] = useState<{ parentDir: string; isDir: boolean } | null>(null);
-  const [createName, setCreateName] = useState('');
+  const [dirContextMenu, setDirContextMenu] = useState<{ x: number; y: number; path: string; name: string } | null>(null);
   const [picking, setPicking] = useState(false);
 
   const loadDir = useCallback(
@@ -216,31 +213,27 @@ export const LocalFolderExplorer: React.FC = () => {
     });
   };
 
-  const handleSubmitCreate = async () => {
-    if (!creating) return;
-    const name = createName.trim();
-    if (!name) {
-      setCreating(null);
-      return;
-    }
-    try {
-      const created = await tauriInvoke<LocalDirEntry>('create_local_workspace_entry', {
-        parentDir: creating.parentDir,
-        name,
-        isDir: creating.isDir,
-      });
-      setCreating(null);
-      setCreateName('');
-      await loadDir(creating.parentDir);
-      if (created.isDir) {
-        setExpandedDirs((prev) => new Set(prev).add(created.path));
-        await loadDir(created.path);
-      } else {
-        await openLocalWorkspaceFileFromDisk(created.path, { registerInRecent: false });
-      }
-    } catch (err) {
-      showTip(err instanceof Error ? err.message : '新建失败', 'error');
-    }
+  useEffect(() => {
+    if (!dirContextMenu) return;
+    const close = () => setDirContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDirContextMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [dirContextMenu]);
+
+  const openDirContextMenu = (e: React.MouseEvent, targetPath: string, name: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedDir(targetPath);
+    setDirContextMenu({ x: e.clientX, y: e.clientY, path: targetPath, name });
   };
 
   const revealPath = async (targetPath: string) => {
@@ -283,39 +276,6 @@ export const LocalFolderExplorer: React.FC = () => {
 
     return (
       <>
-        {creating && creating.parentDir === dirPath && (
-          <div
-            style={{ paddingLeft: `${depth * 12 + 8}px` }}
-            className="pr-1 py-1 flex items-center gap-1"
-          >
-            {creating.isDir ? (
-              <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-            ) : (
-              <FileCode2 className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-            )}
-            <input
-              autoFocus
-              type="text"
-              value={createName}
-              onChange={(e) => setCreateName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void handleSubmitCreate();
-                } else if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setCreating(null);
-                  setCreateName('');
-                }
-              }}
-              onBlur={() => {
-                if (!createName.trim()) setCreating(null);
-              }}
-              placeholder={creating.isDir ? '新文件夹名...' : '新文件名（如 note.md）...'}
-              className="flex-1 min-w-0 px-1.5 py-0.5 text-xs rounded border border-blue-500 bg-white dark:bg-black text-slate-800 dark:text-slate-100 outline-none"
-            />
-          </div>
-        )}
         {items.map((entry) => {
           if (entry.isDir) {
             const isOpen = expandedDirs.has(entry.path);
@@ -324,6 +284,7 @@ export const LocalFolderExplorer: React.FC = () => {
               <div key={entry.path}>
                 <div
                   onClick={() => toggleDir(entry.path)}
+                  onContextMenu={(e) => openDirContextMenu(e, entry.path, entry.name)}
                   style={{ paddingLeft: `${depth * 12 + 4}px` }}
                   title={entry.path}
                   className={`group flex items-center justify-between gap-1 pr-1.5 py-1 rounded text-xs cursor-pointer transition-colors ${
@@ -344,36 +305,6 @@ export const LocalFolderExplorer: React.FC = () => {
                       <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
                     )}
                     <span className="truncate">{entry.name}</span>
-                  </div>
-                  <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandedDirs((prev) => new Set(prev).add(entry.path));
-                        if (!childrenMap[entry.path]) void loadDir(entry.path);
-                        setCreating({ parentDir: entry.path, isDir: false });
-                        setCreateName('');
-                      }}
-                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500"
-                      title="在此目录新建文件"
-                    >
-                      <FilePlus2 className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandedDirs((prev) => new Set(prev).add(entry.path));
-                        if (!childrenMap[entry.path]) void loadDir(entry.path);
-                        setCreating({ parentDir: entry.path, isDir: true });
-                        setCreateName('');
-                      }}
-                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500"
-                      title="在此目录新建子文件夹"
-                    >
-                      <FolderPlus className="w-3 h-3" />
-                    </button>
                   </div>
                 </div>
                 {isOpen && renderEntries(entry.path, depth + 1)}
@@ -534,6 +465,7 @@ export const LocalFolderExplorer: React.FC = () => {
               <div key={dirPath} className="space-y-0.5">
                 <div
                   onClick={() => toggleDir(dirPath)}
+                  onContextMenu={(e) => openDirContextMenu(e, dirPath, rootName)}
                   title={dirPath}
                   className="group flex items-center justify-between gap-1 px-1.5 py-1 rounded-md bg-slate-100/80 dark:bg-neutral-900/90 hover:bg-slate-200/70 dark:hover:bg-neutral-800 cursor-pointer text-xs"
                 >
@@ -547,32 +479,6 @@ export const LocalFolderExplorer: React.FC = () => {
                     <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">{rootName}</span>
                   </div>
                   <div className="flex items-center gap-0.5 shrink-0 opacity-70 group-hover:opacity-100">
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandedDirs((prev) => new Set(prev).add(dirPath));
-                        setCreating({ parentDir: dirPath, isDir: false });
-                        setCreateName('');
-                      }}
-                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500"
-                      title="新建文件"
-                    >
-                      <FilePlus2 className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setExpandedDirs((prev) => new Set(prev).add(dirPath));
-                        setCreating({ parentDir: dirPath, isDir: true });
-                        setCreateName('');
-                      }}
-                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500"
-                      title="新建文件夹"
-                    >
-                      <FolderPlus className="w-3 h-3" />
-                    </button>
                     <button
                       type="button"
                       onClick={(e) => {
@@ -612,6 +518,31 @@ export const LocalFolderExplorer: React.FC = () => {
               </div>
             );
           })}
+        </div>
+      )}
+
+      {dirContextMenu && (
+        <div
+          style={{
+            left: `${Math.min(dirContextMenu.x, window.innerWidth - 200)}px`,
+            top: `${Math.min(dirContextMenu.y, window.innerHeight - 64)}px`,
+          }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-50 min-w-[180px] py-1 rounded-lg bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-xl text-xs text-slate-700 dark:text-slate-200"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const target = dirContextMenu.path;
+              setDirContextMenu(null);
+              void revealPath(target);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-neutral-900 text-left"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+            <span>在文件资源管理器中打开</span>
+          </button>
         </div>
       )}
     </div>
