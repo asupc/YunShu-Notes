@@ -174,6 +174,14 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
 
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [localFileContextMenu, setLocalFileContextMenu] = useState<{
+    x: number;
+    y: number;
+    localPath: string;
+    fileName: string;
+    kind: string;
+    isActive: boolean;
+  } | null>(null);
 
   // 美化弹窗状态：重命名、移动到目录、删除确认、退出登录确认
   const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
@@ -297,6 +305,26 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
       window.removeEventListener('keydown', onKey);
     };
   }, [contextMenu]);
+
+  useEffect(() => {
+    if (!localFileContextMenu) return;
+    const close = () => setLocalFileContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setLocalFileContextMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [localFileContextMenu]);
+
+  useEffect(() => {
+    if (localTabActive) setContextMenu(null);
+  }, [localTabActive]);
 
   useEffect(() => {
     if (!locateNodeId) return;
@@ -1088,7 +1116,13 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
               ? 'bg-blue-50/30 dark:bg-blue-950/20'
               : ''
           }`}
-          onContextMenu={(e) => openContextMenu(e, null)}
+          onContextMenu={(e) => {
+            if (localTabActive) {
+              e.preventDefault();
+              return;
+            }
+            openContextMenu(e, null);
+          }}
           onDragOver={(e) => {
             if (!isExternalFileDrag(e)) return;
             e.preventDefault();
@@ -1132,6 +1166,19 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
                   <div
                     key={lf.id}
                     onClick={() => void openLocalFileEntryFromDisk(lf.localPath)}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setContextMenu(null);
+                      setLocalFileContextMenu({
+                        x: Math.min(e.clientX, window.innerWidth - 210),
+                        y: Math.min(e.clientY, window.innerHeight - 130),
+                        localPath: lf.localPath,
+                        fileName: lf.fileName,
+                        kind: lf.kind,
+                        isActive: isLocalActive,
+                      });
+                    }}
                     title={lf.localPath}
                     className={`group flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-md text-xs cursor-pointer transition-colors ${
                       isLocalActive
@@ -1157,24 +1204,7 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
                         isLocalActive ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                       }`}
                     >
-                      {isLocalActive && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            window.dispatchEvent(
-                              new CustomEvent('yunshu-trigger-local-upload', {
-                                detail: { localPath: lf.localPath },
-                              })
-                            );
-                          }}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-medium"
-                          title={lf.kind === 'text' ? '上传到云端并开启双向同步' : '上传到云端文档库'}
-                        >
-                          <CloudUpload className="w-3 h-3" />
-                          <span>上传</span>
-                        </button>
-                      )}
+
                       <button
                         type="button"
                         onClick={(e) => {
@@ -1286,7 +1316,71 @@ export const SidebarTree: React.FC<{ touchFriendly?: boolean }> = ({ touchFriend
       )}
 
       {/* PC 端右键上下文菜单 */}
-      {contextMenu && (
+      {localFileContextMenu && (
+        <div
+          style={{ left: localFileContextMenu.x, top: localFileContextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          onContextMenu={(e) => e.preventDefault()}
+          className="fixed z-50 w-48 py-1 rounded-lg bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-xl text-xs text-slate-700 dark:text-slate-200"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              const target = localFileContextMenu;
+              setLocalFileContextMenu(null);
+              void (async () => {
+                if (!target.isActive) {
+                  await openLocalFileEntryFromDisk(target.localPath);
+                  window.setTimeout(() => {
+                    window.dispatchEvent(
+                      new CustomEvent('yunshu-trigger-local-upload', {
+                        detail: { localPath: target.localPath },
+                      })
+                    );
+                  }, 60);
+                } else {
+                  window.dispatchEvent(
+                    new CustomEvent('yunshu-trigger-local-upload', {
+                      detail: { localPath: target.localPath },
+                    })
+                  );
+                }
+              })();
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-neutral-900 text-left"
+          >
+            <CloudUpload className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            <span>{localFileContextMenu.kind === 'text' ? '上传到云端并同步' : '上传到云端文档库'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const targetPath = localFileContextMenu.localPath;
+              setLocalFileContextMenu(null);
+              void revealLocalMarkdownInExplorer(targetPath);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-neutral-900 text-left"
+          >
+            <FolderOpen className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+            <span>在文件资源管理器中打开</span>
+          </button>
+          <div className="my-1 border-t border-slate-100 dark:border-neutral-800" />
+          <button
+            type="button"
+            onClick={() => {
+              const targetPath = localFileContextMenu.localPath;
+              setLocalFileContextMenu(null);
+              removeLocalOpenedFile(targetPath);
+            }}
+            className="w-full px-3 py-1.5 flex items-center gap-2 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 text-left"
+          >
+            <X className="w-3.5 h-3.5 shrink-0" />
+            <span>从本地列表移除</span>
+          </button>
+        </div>
+      )}
+
+      {contextMenu && !localTabActive && (
         <div
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           onClick={(e) => e.stopPropagation()}

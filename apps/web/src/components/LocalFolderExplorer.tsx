@@ -88,7 +88,16 @@ export const LocalFolderExplorer: React.FC = () => {
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
-  const [dirContextMenu, setDirContextMenu] = useState<{ x: number; y: number; path: string; name: string } | null>(null);
+  const [dirContextMenu, setDirContextMenu] = useState<{
+    x: number;
+    y: number;
+    path: string;
+    name: string;
+    isDir: boolean;
+    canOpen?: boolean;
+    isActive?: boolean;
+    entry?: LocalDirEntry;
+  } | null>(null);
   const [picking, setPicking] = useState(false);
 
   const loadDir = useCallback(
@@ -233,7 +242,48 @@ export const LocalFolderExplorer: React.FC = () => {
     e.preventDefault();
     e.stopPropagation();
     setSelectedDir(targetPath);
-    setDirContextMenu({ x: e.clientX, y: e.clientY, path: targetPath, name });
+    setDirContextMenu({ x: e.clientX, y: e.clientY, path: targetPath, name, isDir: true });
+  };
+
+  const openFileContextMenu = (
+    e: React.MouseEvent,
+    entry: LocalDirEntry,
+    canOpen: boolean,
+    isActive: boolean
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedFilePath(entry.path);
+    setSelectedDir(null);
+    setDirContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      path: entry.path,
+      name: entry.name,
+      isDir: false,
+      canOpen,
+      isActive,
+      entry,
+    });
+  };
+
+  const triggerUploadForFile = async (filePath: string, isActive: boolean) => {
+    if (!isActive) {
+      await openLocalWorkspaceFileFromDisk(filePath, { registerInRecent: false });
+      window.setTimeout(() => {
+        window.dispatchEvent(
+          new CustomEvent('yunshu-trigger-local-upload', {
+            detail: { localPath: filePath },
+          })
+        );
+      }, 60);
+      return;
+    }
+    window.dispatchEvent(
+      new CustomEvent('yunshu-trigger-local-upload', {
+        detail: { localPath: filePath },
+      })
+    );
   };
 
   const revealPath = async (targetPath: string) => {
@@ -327,6 +377,7 @@ export const LocalFolderExplorer: React.FC = () => {
                 if (!canOpen) return;
                 void openLocalWorkspaceFileFromDisk(entry.path, { registerInRecent: false });
               }}
+              onContextMenu={(e) => openFileContextMenu(e, entry, canOpen, isActive)}
               onDoubleClick={() => {
                 if (!canOpen) {
                   void openWithSystemApp(entry);
@@ -369,24 +420,7 @@ export const LocalFolderExplorer: React.FC = () => {
                   <ExternalLink className="w-3 h-3" />
                 </button>
               )}
-              {isActive && canOpen && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    window.dispatchEvent(
-                      new CustomEvent('yunshu-trigger-local-upload', {
-                        detail: { localPath: entry.path },
-                      })
-                    );
-                  }}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-medium shrink-0"
-                  title="上传到云端并开启双向同步"
-                >
-                  <CloudUpload className="w-3 h-3" />
-                  <span>上传</span>
-                </button>
-              )}
+
             </div>
           );
         })}
@@ -524,13 +558,42 @@ export const LocalFolderExplorer: React.FC = () => {
       {dirContextMenu && (
         <div
           style={{
-            left: `${Math.min(dirContextMenu.x, window.innerWidth - 200)}px`,
-            top: `${Math.min(dirContextMenu.y, window.innerHeight - 64)}px`,
+            left: `${Math.min(dirContextMenu.x, window.innerWidth - 210)}px`,
+            top: `${Math.min(dirContextMenu.y, window.innerHeight - 110)}px`,
           }}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
-          className="fixed z-50 min-w-[180px] py-1 rounded-lg bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-xl text-xs text-slate-700 dark:text-slate-200"
+          className="fixed z-50 min-w-[190px] py-1 rounded-lg bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-xl text-xs text-slate-700 dark:text-slate-200"
         >
+          {!dirContextMenu.isDir && dirContextMenu.canOpen && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = dirContextMenu.path;
+                const active = Boolean(dirContextMenu.isActive);
+                setDirContextMenu(null);
+                void triggerUploadForFile(target, active);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-neutral-900 text-left"
+            >
+              <CloudUpload className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span>上传到云端</span>
+            </button>
+          )}
+          {!dirContextMenu.isDir && !dirContextMenu.canOpen && dirContextMenu.entry && (
+            <button
+              type="button"
+              onClick={() => {
+                const targetEntry = dirContextMenu.entry!;
+                setDirContextMenu(null);
+                void openWithSystemApp(targetEntry);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-neutral-900 text-left"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-blue-500 shrink-0" />
+              <span>使用本地软件打开</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
