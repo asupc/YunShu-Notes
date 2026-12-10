@@ -725,6 +725,24 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                         <option value={4}>4 空格</option>
                       </select>
                     </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-300">代码高亮配色方案</span>
+                      <select
+                        value={settings.codeHighlightTheme}
+                        onChange={(e) =>
+                          updateSettings((prev) => ({
+                            ...prev,
+                            codeHighlightTheme:
+                              e.target.value === 'hc' || e.target.value === 'legacy' ? e.target.value : 'enhanced',
+                          }))
+                        }
+                        className="px-2 py-1 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100"
+                      >
+                        <option value="enhanced">优化配色（GitHub Light / One Dark Pro）</option>
+                        <option value="hc">高对比度（High Contrast）</option>
+                        <option value="legacy">经典默认</option>
+                      </select>
+                    </div>
                     <label className="flex items-center justify-between gap-2 cursor-pointer select-none">
                       <span className="text-slate-600 dark:text-slate-300">代码编辑器默认自动换行</span>
                       <input

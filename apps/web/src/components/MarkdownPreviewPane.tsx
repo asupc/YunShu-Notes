@@ -1,8 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ListTree, X } from 'lucide-react';
 import { readLocalRelativeImage } from '../lib/localMdSync';
-import { markdownToHtml, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
-import { renderMermaidSvg } from '../lib/mermaidRender';
+import { markdownToPreviewHtml, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
+import { getCachedMermaidSvg, renderMermaidSvg } from '../lib/mermaidRender';
+import {
+  getCachedShikiCodeLines,
+  highlightCodeBlockWithShiki,
+  parseHighlightLinesSpec,
+} from '../lib/shikiHighlight';
 
 export type MarkdownLightboxPayload =
   | { kind: 'mermaid'; svgHtml: string; title?: string }
@@ -21,6 +26,8 @@ interface MarkdownPreviewPaneProps {
   onOpenLightbox?: (payload: MarkdownLightboxPayload) => void;
   /** 可选：自定义链接点击处理（返回 true 表示已拦截，例如云端双链 yunshu://） */
   onCustomClick?: (e: React.MouseEvent<HTMLDivElement>) => boolean | void;
+  /** 可选：预览区直接点击任务列表复选框时回写对应源码行 */
+  onToggleTaskLine?: (lineIndex: number, checked: boolean) => void;
   className?: string;
 }
 
@@ -38,6 +45,7 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
   onScroll,
   onOpenLightbox,
   onCustomClick,
+  onToggleTaskLine,
   className,
 }) => {
   const internalScrollRef = useRef<HTMLDivElement>(null);
@@ -45,7 +53,7 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
   const actualScrollRef = externalScrollRef ?? internalScrollRef;
   const actualBodyRef = externalBodyRef ?? internalBodyRef;
 
-  const renderedHtml = useMemo(() => markdownToHtml(markdown), [markdown]);
+  const renderedHtml = useMemo(() => markdownToPreviewHtml(markdown), [markdown]);
 
   useEffect(() => {
     const container = actualBodyRef.current;
@@ -107,24 +115,34 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
 
         const body = document.createElement('div');
         body.className = 'md-mermaid-body';
-        body.innerHTML = '<div class="md-mermaid-loading">正在渲染 Mermaid 图表...</div>';
 
         card.appendChild(bar);
         card.appendChild(body);
         pre.replaceWith(card);
 
+        const mountMermaidSvg = (svg: string) => {
+          body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="双击放大查看">${svg}</div>`;
+          const host = body.querySelector('.mermaid-svg-host') as HTMLElement | null;
+          const openZoom = () => {
+            onOpenLightbox?.({ kind: 'mermaid', svgHtml: svg, title: 'Mermaid 架构图预览' });
+          };
+          if (host) host.ondblclick = openZoom;
+          zoomBtn.disabled = false;
+          zoomBtn.onclick = openZoom;
+        };
+
+        const cachedSvg = getCachedMermaidSvg(rawCode.trim(), theme);
+        if (cachedSvg) {
+          mountMermaidSvg(cachedSvg);
+          return;
+        }
+
+        body.innerHTML = '<div class="md-mermaid-loading">正在渲染 Mermaid 图表...</div>';
         const diagramId = `yunshu-md-mermaid-${idx}-${Date.now().toString(36)}`;
         void renderMermaidSvg(rawCode.trim(), diagramId, theme)
           .then((svg) => {
             if (cancelled) return;
-            body.innerHTML = `<div class="mermaid-svg-host flex justify-center cursor-zoom-in" title="双击放大查看">${svg}</div>`;
-            const host = body.querySelector('.mermaid-svg-host') as HTMLElement | null;
-            const openZoom = () => {
-              onOpenLightbox?.({ kind: 'mermaid', svgHtml: svg, title: 'Mermaid 架构图预览' });
-            };
-            if (host) host.ondblclick = openZoom;
-            zoomBtn.disabled = false;
-            zoomBtn.onclick = openZoom;
+            mountMermaidSvg(svg);
           })
           .catch((err) => {
             if (cancelled) return;
@@ -139,14 +157,84 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
       }
 
       if (pre.parentElement?.classList.contains('md-code-wrap')) return;
+      const codeInfo = pre.getAttribute('data-code-info') || lang || '';
+      const focusLines = parseHighlightLinesSpec(codeInfo);
+      const totalLines = rawCode.split('\n').length;
+      const isLongBlock = totalLines > 28;
+      let isCollapsed = isLongBlock;
+
       const wrap = document.createElement('div');
-      wrap.className = 'md-code-wrap';
+      wrap.className = 'md-code-wrap md-code-shiki';
 
       const bar = document.createElement('div');
       bar.className = 'md-code-bar';
+      const leftInfo = document.createElement('div');
+      leftInfo.className = 'flex items-center gap-2';
       const langSpan = document.createElement('span');
       langSpan.className = 'md-code-lang';
       langSpan.textContent = lang || 'text';
+      leftInfo.appendChild(langSpan);
+      if (focusLines.size > 0) {
+        const hlBadge = document.createElement('span');
+        hlBadge.className = 'px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px]';
+        hlBadge.textContent = `高亮 ${focusLines.size} 行`;
+        leftInfo.appendChild(hlBadge);
+      }
+
+      const actions = document.createElement('div');
+      actions.className = 'md-code-actions';
+
+      const lnBtn = document.createElement('button');
+      lnBtn.type = 'button';
+      lnBtn.className = 'md-code-btn';
+      lnBtn.textContent = '行号';
+      lnBtn.onclick = () => {
+        wrap.classList.toggle('hide-line-numbers');
+      };
+
+      const wrapBtn = document.createElement('button');
+      wrapBtn.type = 'button';
+      wrapBtn.className = 'md-code-btn';
+      wrapBtn.textContent = '换行';
+
+      const shikiBody = document.createElement('div');
+      shikiBody.className = 'md-code-shiki-body';
+      wrapBtn.onclick = () => {
+        shikiBody.classList.toggle('is-wrapped');
+      };
+
+      let foldBtn: HTMLButtonElement | null = null;
+      const applyFoldView = () => {
+        const lineNodes = Array.from(shikiBody.querySelectorAll('.md-code-line')) as HTMLElement[];
+        lineNodes.forEach((node, i) => {
+          node.style.display = isCollapsed && i >= 20 ? 'none' : '';
+        });
+        const oldExpand = shikiBody.querySelector('.md-code-expand-bar');
+        if (oldExpand) oldExpand.remove();
+        if (isCollapsed && lineNodes.length > 20) {
+          const expandBar = document.createElement('div');
+          expandBar.className = 'md-code-expand-bar';
+          expandBar.textContent = `⋯ 展开剩余 ${lineNodes.length - 20} 行（共 ${lineNodes.length} 行）`;
+          expandBar.onclick = () => {
+            isCollapsed = false;
+            if (foldBtn) foldBtn.textContent = '折叠';
+            applyFoldView();
+          };
+          shikiBody.appendChild(expandBar);
+        }
+      };
+
+      if (isLongBlock) {
+        foldBtn = document.createElement('button');
+        foldBtn.type = 'button';
+        foldBtn.className = 'md-code-btn';
+        foldBtn.textContent = '展开';
+        foldBtn.onclick = () => {
+          isCollapsed = !isCollapsed;
+          if (foldBtn) foldBtn.textContent = isCollapsed ? '展开' : '折叠';
+          applyFoldView();
+        };
+      }
 
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
@@ -161,11 +249,41 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
         });
       };
 
-      bar.appendChild(langSpan);
-      bar.appendChild(copyBtn);
-      pre.parentNode?.insertBefore(wrap, pre);
+      actions.appendChild(lnBtn);
+      actions.appendChild(wrapBtn);
+      if (foldBtn) actions.appendChild(foldBtn);
+      actions.appendChild(copyBtn);
+      bar.appendChild(leftInfo);
+      bar.appendChild(actions);
+
       wrap.appendChild(bar);
-      wrap.appendChild(pre);
+      wrap.appendChild(shikiBody);
+      pre.replaceWith(wrap);
+
+      const cachedLinesHtml = getCachedShikiCodeLines(rawCode, lang, theme, codeInfo);
+      if (cachedLinesHtml) {
+        shikiBody.innerHTML = cachedLinesHtml;
+        applyFoldView();
+      } else {
+        shikiBody.innerHTML = rawCode
+          .split('\n')
+          .map(
+            (lnText, i) =>
+              `<div class="md-code-line${focusLines.has(i + 1) ? ' md-code-line-focus' : ''}"><span class="md-code-ln">${
+                i + 1
+              }</span><span class="md-code-txt">${lnText
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;') || ' '}</span></div>`
+          )
+          .join('');
+        applyFoldView();
+        void highlightCodeBlockWithShiki(rawCode, lang, theme, codeInfo).then((linesHtml) => {
+          if (cancelled || !linesHtml) return;
+          shikiBody.innerHTML = linesHtml;
+          applyFoldView();
+        });
+      }
     });
 
     // 3. 桌面端自动解析本地相对路径图片
@@ -188,10 +306,21 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
   }, [renderedHtml, theme, localBasePath, actualBodyRef, onOpenLightbox]);
 
   const handleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (onCustomClick?.(e) === true) return;
-
     const target = e.target as HTMLElement | null;
     if (!target) return;
+
+    if (target instanceof HTMLInputElement && target.type === 'checkbox') {
+      const lineStr = target.getAttribute('data-task-line');
+      if (lineStr !== null && onToggleTaskLine) {
+        const lineIdx = Number.parseInt(lineStr, 10);
+        if (Number.isFinite(lineIdx) && lineIdx >= 0) {
+          onToggleTaskLine(lineIdx, target.checked);
+          return;
+        }
+      }
+    }
+
+    if (onCustomClick?.(e) === true) return;
 
     const img = target.closest('img');
     if (img instanceof HTMLImageElement && img.src) {
@@ -202,6 +331,12 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
     const link = target.closest('a');
     if (!link) return;
     const href = link.getAttribute('href') || '';
+    if (href.startsWith('#md-fn-')) {
+      e.preventDefault();
+      const fnEl = actualBodyRef.current?.querySelector(href) as HTMLElement | null;
+      fnEl?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
     if (href.startsWith('#')) {
       e.preventDefault();
       const targetSlug = decodeURIComponent(href.slice(1)).toLowerCase();

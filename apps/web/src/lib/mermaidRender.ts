@@ -1,9 +1,31 @@
 // 串行化 Mermaid 渲染队列，避免同页多张图表同时 initialize/render 互相干扰
 let mermaidRenderQueue: Promise<void> = Promise.resolve();
 let lastMermaidTheme: 'light' | 'dark' | null = null;
+const mermaidSvgCache = new Map<string, string>();
+
+function hashMermaidKey(code: string, theme: 'light' | 'dark'): string {
+  const normalized = code.trim();
+  let h = 2166136261;
+  for (let i = 0; i < normalized.length; i += 1) {
+    h ^= normalized.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${theme}:${normalized.length}:${(h >>> 0).toString(36)}`;
+}
+
+export function getCachedMermaidSvg(code: string, theme: 'light' | 'dark'): string | null {
+  return mermaidSvgCache.get(hashMermaidKey(code, theme)) ?? null;
+}
 
 export async function renderMermaidSvg(code: string, id: string, theme: 'light' | 'dark'): Promise<string> {
+  const key = hashMermaidKey(code, theme);
+  const cached = mermaidSvgCache.get(key);
+  if (cached) return cached;
+
   const run = async (): Promise<string> => {
+    const again = mermaidSvgCache.get(key);
+    if (again) return again;
+
     const mod = await import('mermaid');
     const mermaid = mod.default;
     if (lastMermaidTheme !== theme) {
@@ -25,6 +47,11 @@ export async function renderMermaidSvg(code: string, id: string, theme: 'light' 
       lastMermaidTheme = theme;
     }
     const { svg } = await mermaid.render(id, code);
+    if (mermaidSvgCache.size > 200) {
+      const first = mermaidSvgCache.keys().next().value;
+      if (first) mermaidSvgCache.delete(first);
+    }
+    mermaidSvgCache.set(key, svg);
     return svg;
   };
 

@@ -31,8 +31,15 @@ import {
   setSearchQuery,
 } from '@codemirror/search';
 import { oneDark } from '@codemirror/theme-one-dark';
+import { closeBrackets, closeBracketsKeymap } from '@codemirror/autocomplete';
+import { HighlightStyle } from '@codemirror/language';
+import { tags as t } from '@lezer/highlight';
 import { APP_SETTINGS_CHANGED_EVENT, loadAppSettings } from '../lib/appSettings';
-import { getLanguageDisplayName, loadCodeMirrorLanguage } from '../lib/codeMirrorLang';
+import {
+  getLanguageDisplayName,
+  loadCodeMirrorLanguage,
+  MANUAL_LANGUAGE_OPTIONS,
+} from '../lib/codeMirrorLang';
 import { useAppStore } from '../store/useAppStore';
 
 interface Props {
@@ -95,6 +102,74 @@ const lightTheme = EditorView.theme(
   { dark: false }
 );
 
+const githubLightHighlight = HighlightStyle.define([
+  { tag: [t.keyword, t.operatorKeyword, t.controlKeyword, t.definitionKeyword], color: '#cf222e', fontWeight: '600' },
+  { tag: [t.string, t.special(t.string), t.regexp], color: '#0a3069' },
+  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: '#6e7781', fontStyle: 'italic' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#8250df', fontWeight: '600' },
+  { tag: [t.typeName, t.className, t.namespace], color: '#953800', fontWeight: '600' },
+  { tag: [t.number, t.bool, t.null, t.atom], color: '#0550ae' },
+  { tag: [t.propertyName, t.attributeName], color: '#0550ae' },
+  { tag: [t.tagName], color: '#116329' },
+  { tag: [t.invalid], color: '#dc2626', fontWeight: '700' },
+  { tag: [t.meta], color: '#64748b' },
+  { tag: [t.link], color: '#0f766e', textDecoration: 'underline' },
+]);
+
+const oneDarkProHighlight = HighlightStyle.define([
+  { tag: [t.keyword, t.operatorKeyword, t.controlKeyword, t.definitionKeyword], color: '#c678dd', fontWeight: '600' },
+  { tag: [t.string, t.special(t.string), t.regexp], color: '#98c379' },
+  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: '#7f848e', fontStyle: 'italic' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#61afef', fontWeight: '600' },
+  { tag: [t.typeName, t.className, t.namespace], color: '#e5c07b', fontWeight: '600' },
+  { tag: [t.number, t.bool, t.null, t.atom], color: '#d19a66' },
+  { tag: [t.propertyName, t.attributeName], color: '#56b6c2' },
+  { tag: [t.tagName], color: '#e06c75' },
+  { tag: [t.invalid], color: '#f87171', fontWeight: '700' },
+  { tag: [t.meta], color: '#94a3b8' },
+  { tag: [t.link], color: '#2dd4bf', textDecoration: 'underline' },
+]);
+
+const highContrastLightHighlight = HighlightStyle.define([
+  { tag: [t.keyword, t.controlKeyword], color: '#1d4ed8', fontWeight: '700' },
+  { tag: [t.string], color: '#b45309', fontWeight: '500' },
+  { tag: [t.comment], color: '#15803d', fontStyle: 'italic' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#7e22ce', fontWeight: '700' },
+  { tag: [t.number, t.bool, t.atom], color: '#dc2626', fontWeight: '600' },
+  { tag: [t.invalid], color: '#b91c1c', fontWeight: '700' },
+]);
+
+const highContrastDarkHighlight = HighlightStyle.define([
+  { tag: [t.keyword, t.controlKeyword], color: '#60a5fa', fontWeight: '700' },
+  { tag: [t.string], color: '#fbbf24', fontWeight: '500' },
+  { tag: [t.comment], color: '#4ade80', fontStyle: 'italic' },
+  { tag: [t.function(t.variableName), t.function(t.propertyName)], color: '#e879f9', fontWeight: '700' },
+  { tag: [t.number, t.bool, t.atom], color: '#fb7185', fontWeight: '600' },
+  { tag: [t.invalid], color: '#f87171', fontWeight: '700' },
+]);
+
+function resolveEditorThemeExtensions(
+  mode: 'light' | 'dark',
+  highlightMode: 'enhanced' | 'hc' | 'legacy'
+) {
+  if (mode === 'dark') {
+    const hl =
+      highlightMode === 'hc'
+        ? syntaxHighlighting(highContrastDarkHighlight, { fallback: true })
+        : highlightMode === 'enhanced'
+        ? syntaxHighlighting(oneDarkProHighlight, { fallback: true })
+        : [];
+    return [pureBlackDarkTheme, hl];
+  }
+  const hl =
+    highlightMode === 'hc'
+      ? syntaxHighlighting(highContrastLightHighlight, { fallback: true })
+      : highlightMode === 'enhanced'
+      ? syntaxHighlighting(githubLightHighlight, { fallback: true })
+      : syntaxHighlighting(defaultHighlightStyle, { fallback: true });
+  return [lightTheme, hl];
+}
+
 const pureBlackDarkTheme = [
   oneDark,
   EditorView.theme(
@@ -143,6 +218,9 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   const [wordWrap, setWordWrap] = useState(initialCfg.codeWordWrap);
   const [fontSize, setFontSize] = useState(initialCfg.codeFontSize);
   const [tabSize, setTabSize] = useState<2 | 4>(initialCfg.codeTabSize);
+  const [highlightTheme, setHighlightTheme] = useState<'enhanced' | 'hc' | 'legacy'>(initialCfg.codeHighlightTheme);
+  const [manualLang, setManualLang] = useState<string>('auto');
+  const isLargeFile = value.length > 500_000;
   const [findQuery, setFindQuery] = useState('');
   const [replaceText, setReplaceText] = useState('');
   const [replaceOpen, setReplaceOpen] = useState(false);
@@ -213,19 +291,19 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
       extensions: [
         lineNumbers(),
         highlightActiveLineGutter(),
-        foldGutter(),
+        ...(isLargeFile ? [] : [foldGutter()]),
         history(),
         drawSelection(),
         dropCursor(),
         indentOnInput(),
         bracketMatching(),
+        closeBrackets(),
         highlightActiveLine(),
-        highlightSelectionMatches(),
+        ...(isLargeFile ? [] : [highlightSelectionMatches()]),
         search({ top: true }),
-        syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         baseEditorTheme,
         EditorState.readOnly.of(readOnly),
-        themeCompartmentRef.current.of(theme === 'dark' ? pureBlackDarkTheme : lightTheme),
+        themeCompartmentRef.current.of(resolveEditorThemeExtensions(theme, highlightTheme)),
         wrapCompartmentRef.current.of(wordWrap ? EditorView.lineWrapping : []),
         fontCompartmentRef.current.of(EditorView.theme({ '&': { fontSize: `${fontSize}px` } })),
         tabCompartmentRef.current.of([EditorState.tabSize.of(tabSize), indentUnit.of('\t')]),
@@ -267,6 +345,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
             },
           },
           indentWithTab,
+          ...closeBracketsKeymap,
           ...defaultKeymap,
           ...historyKeymap,
           ...foldKeymap,
@@ -379,14 +458,14 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     }
   }, [value]);
 
-  // 同步深浅色主题
+  // 同步深浅色与高亮配色主题
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
     view.dispatch({
-      effects: themeCompartmentRef.current.reconfigure(theme === 'dark' ? pureBlackDarkTheme : lightTheme),
+      effects: themeCompartmentRef.current.reconfigure(resolveEditorThemeExtensions(theme, highlightTheme)),
     });
-  }, [theme]);
+  }, [theme, highlightTheme]);
 
   // 同步自动换行开关
   useEffect(() => {
@@ -404,6 +483,7 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
       setFontSize(cfg.codeFontSize);
       setTabSize(cfg.codeTabSize);
       setWordWrap(cfg.codeWordWrap);
+      setHighlightTheme(cfg.codeHighlightTheme);
     };
     window.addEventListener(APP_SETTINGS_CHANGED_EVENT, onSettings);
     return () => window.removeEventListener(APP_SETTINGS_CHANGED_EVENT, onSettings);
@@ -420,10 +500,15 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
     });
   }, [fontSize, tabSize]);
 
-  // 动态懒加载语法高亮语言包
+  useEffect(() => {
+    setManualLang('auto');
+  }, [fileName, manualLang]);
+
+  // 动态懒加载语法高亮语言包（支持底部状态栏手动切换覆盖）
   useEffect(() => {
     let cancelled = false;
-    void loadCodeMirrorLanguage(fileName).then((exts) => {
+    const targetLang = manualLang === 'auto' ? fileName : manualLang;
+    void loadCodeMirrorLanguage(targetLang).then((exts) => {
       if (cancelled || !viewRef.current) return;
       viewRef.current.dispatch({
         effects: langCompartmentRef.current.reconfigure(exts),
@@ -620,9 +705,23 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
 
       <div className="h-6 px-3 border-t border-slate-200 dark:border-neutral-800 bg-slate-50 dark:bg-neutral-950 flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 select-none shrink-0">
         <div className="flex items-center gap-3">
-          <span className="font-mono font-medium text-blue-600 dark:text-blue-400">
-            {getLanguageDisplayName(fileName)}
-          </span>
+          <select
+            value={manualLang}
+            onChange={(e) => setManualLang(e.target.value)}
+            title="点击手动切换代码高亮语言"
+            className="bg-transparent font-mono font-medium text-blue-600 dark:text-blue-400 outline-none cursor-pointer hover:underline"
+          >
+            {MANUAL_LANGUAGE_OPTIONS.map((opt) => (
+              <option key={opt.value} value={opt.value} className="bg-white dark:bg-neutral-900 text-slate-800 dark:text-slate-100">
+                {opt.value === 'auto' ? `${getLanguageDisplayName(fileName)} (自动)` : opt.label}
+              </option>
+            ))}
+          </select>
+          {isLargeFile && (
+            <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 text-[10px]">
+              大文件性能模式
+            </span>
+          )}
           <span>
             行 {cursorInfo.line}, 列 {cursorInfo.col}
           </span>

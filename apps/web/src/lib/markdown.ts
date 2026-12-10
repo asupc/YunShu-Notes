@@ -130,10 +130,12 @@ function createMarkdownParser(): Marked {
       },
 
       code(this, token: Tokens.Code) {
-        const lang = (token.lang ?? '').trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+        const info = (token.lang ?? '').trim();
+        const lang = info.split(/\s+/)[0]?.toLowerCase() ?? '';
         const safeLang = lang.replace(/[^a-z0-9_+-]/g, '');
         const classAttr = safeLang ? ` class="language-${safeLang}"` : '';
-        return `<pre><code${classAttr}>${escapeHtml(token.text)}</code></pre>`;
+        const infoAttr = info ? ` data-code-info="${escapeHtml(info)}"` : '';
+        return `<pre${infoAttr}><code${classAttr}>${escapeHtml(token.text)}</code></pre>`;
       },
 
       codespan(this, token: Tokens.Codespan) {
@@ -281,6 +283,175 @@ export function markdownToHtml(md: string): string {
   const normalized = md.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const rendered = markdownParser.parse(normalized);
   return renderMathAndWikilinks(typeof rendered === 'string' ? rendered : '');
+}
+
+function extractFrontmatterBlock(normalizedMd: string): {
+  frontmatterHtml: string;
+  body: string;
+  lineOffset: number;
+} {
+  const match = normalizedMd.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+  if (!match) return { frontmatterHtml: '', body: normalizedMd, lineOffset: 0 };
+  const rawBlock = match[1];
+  const entries: Array<[string, string]> = [];
+  for (const line of rawBlock.split('\n')) {
+    const colon = line.indexOf(':');
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim();
+    const val = line.slice(colon + 1).trim();
+    if (key && /^[a-zA-Z0-9_\-\u4e00-\u9fa5]+$/.test(key)) {
+      entries.push([key, val]);
+    }
+  }
+  if (entries.length === 0) {
+    return { frontmatterHtml: '', body: normalizedMd, lineOffset: 0 };
+  }
+  const pills = entries
+    .map(
+      ([k, v]) =>
+        `<span class="md-fm-pill"><span class="md-fm-key">${escapeHtml(k)}:</span><span class="md-fm-val">${escapeHtml(
+          v
+        )}</span></span>`
+    )
+    .join('');
+  const frontmatterHtml = `<div class="md-frontmatter-card" data-source-line="0"><span class="md-fm-badge">FRONTMATTER</span>${pills}</div>`;
+  const lineOffset = match[0].split('\n').length - 1;
+  return {
+    frontmatterHtml,
+    body: normalizedMd.slice(match[0].length),
+    lineOffset,
+  };
+}
+
+function transformCalloutsHtml(html: string): string {
+  const map: Record<string, { cls: string; label: string; icon: string }> = {
+    note: { cls: 'md-callout-note', label: '说明 NOTE', icon: 'ℹ️' },
+    tip: { cls: 'md-callout-tip', label: '提示 TIP', icon: '💡' },
+    warning: { cls: 'md-callout-warning', label: '注意 WARNING', icon: '⚠️' },
+    caution: { cls: 'md-callout-caution', label: '警告 CAUTION', icon: '🚨' },
+    important: { cls: 'md-callout-important', label: '重要 IMPORTANT', icon: '📌' },
+  };
+  return html.replace(
+    /<blockquote>\s*<p>\[!(NOTE|TIP|WARNING|CAUTION|IMPORTANT)\](?:<br\s*\/?>|\s)*([\s\S]*?)<\/blockquote>/gi,
+    (_m, rawType: string, rest: string) => {
+      const info = map[rawType.toLowerCase()] ?? map.note;
+      return `<div class="md-callout ${info.cls}"><div class="md-callout-title"><span>${info.icon}</span><span>${info.label}</span></div><div class="md-callout-body"><p>${rest}</div></div>`;
+    }
+  );
+}
+
+/**
+ * 增强版 Markdown 预览 HTML 渲染器：
+ * 在 markdownToHtml 基础上增加 Frontmatter 属性条、GitHub Callouts、脚注、
+ * 任务列表源行号 data-task-line 及用于分屏精准同步滚动的 data-source-line。
+ */
+export function markdownToPreviewHtml(md: string): string {
+  const normalized = md.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const { frontmatterHtml, body, lineOffset } = extractFrontmatterBlock(normalized);
+
+  // 提取脚注定义 [^id]: content
+  const footnotes: Array<{ id: string; text: string }> = [];
+  const footnoteMap = new Map<string, string>();
+  const bodyWithoutFn = body.replace(/^\[\^([^\]]+)\]:\s*(.+)$/gm, (_m, id: string, text: string) => {
+    const cleanId = id.trim();
+    if (!footnoteMap.has(cleanId)) {
+      footnoteMap.set(cleanId, text.trim());
+      footnotes.push({ id: cleanId, text: text.trim() });
+    }
+    return '';
+  });
+
+  // 统计原文中的任务行号，供预览区直接点击勾选回写
+  const fullLines = normalized.split('\n');
+  const taskLineNumbers: number[] = [];
+  let inFence = false;
+  for (let i = 0; i < fullLines.length; i += 1) {
+    const line = fullLines[i];
+    if (/^\s*(?:`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (!inFence && /^\s*[-*+]\s+\[[ xX]\]\s+/.test(line)) {
+      taskLineNumbers.push(i);
+    }
+  }
+
+  // 计算顶级 token 的源行号以便分屏同步滚动
+  const tokens = markdownParser.lexer(bodyWithoutFn);
+  const blockSourceLines: number[] = [];
+  let searchPos = 0;
+  for (const tok of tokens) {
+    if (tok.type === 'space') {
+      searchPos += tok.raw.length;
+      continue;
+    }
+    const idx = bodyWithoutFn.indexOf(tok.raw, searchPos);
+    const offsetPos = idx >= 0 ? idx : searchPos;
+    const lineNum = lineOffset + bodyWithoutFn.slice(0, offsetPos).split('\n').length - 1;
+    blockSourceLines.push(lineNum);
+    searchPos = offsetPos + tok.raw.length;
+  }
+
+  const rendered = markdownParser.parser(tokens);
+  let html = renderMathAndWikilinks(typeof rendered === 'string' ? rendered : '');
+  html = transformCalloutsHtml(html);
+
+  // 替换脚注引用 [^id]
+  if (footnotes.length > 0) {
+    const preserved: string[] = [];
+    html = html.replace(/<pre[\s\S]*?<\/pre>|<code[\s\S]*?<\/code>/gi, (m) => {
+      const tok = `@@YUNSHU_FN_CODE_${preserved.length}@@`;
+      preserved.push(m);
+      return tok;
+    });
+    html = html.replace(/\[\^([^\]]+)\]/g, (m, id: string) => {
+      const cleanId = id.trim();
+      if (!footnoteMap.has(cleanId)) return m;
+      return `<sup class="md-fn-ref"><a href="#md-fn-${escapeHtml(cleanId)}" data-fn-ref="${escapeHtml(
+        cleanId
+      )}">[${escapeHtml(cleanId)}]</a></sup>`;
+    });
+    html = html.replace(/@@YUNSHU_FN_CODE_(\d+)@@/g, (_m, i: string) => preserved[Number(i)] ?? '');
+  }
+
+  // 注入任务列表源行号与块级元素 data-source-line（仅顶级节点）
+  if (typeof DOMParser !== 'undefined') {
+    const doc = new DOMParser().parseFromString(`<div id="md-root">${html}</div>`, 'text/html');
+    const root = doc.getElementById('md-root');
+    if (root) {
+      let taskIdx = 0;
+      root.querySelectorAll('ul[data-type="taskList"] > li[data-type="taskItem"]').forEach((li) => {
+        const lineNo = taskLineNumbers[taskIdx++];
+        if (lineNo !== undefined) {
+          li.setAttribute('data-task-line', String(lineNo));
+          const cb = li.querySelector('input[type="checkbox"]');
+          if (cb) cb.setAttribute('data-task-line', String(lineNo));
+        }
+      });
+      const children = Array.from(root.children);
+      children.forEach((el, idx) => {
+        const ln = blockSourceLines[idx];
+        if (ln !== undefined && !el.hasAttribute('data-source-line')) {
+          el.setAttribute('data-source-line', String(ln));
+        }
+      });
+      html = root.innerHTML;
+    }
+  }
+
+  if (footnotes.length > 0) {
+    const items = footnotes
+      .map(
+        (fn) =>
+          `<li id="md-fn-${escapeHtml(fn.id)}"><span class="md-fn-label">[${escapeHtml(fn.id)}]</span> ${escapeHtml(
+            fn.text
+          )}</li>`
+      )
+      .join('');
+    html += `<section class="md-footnotes"><div class="md-footnotes-title">脚注</div><ol>${items}</ol></section>`;
+  }
+
+  return `${frontmatterHtml}${html}`;
 }
 
 function serializeInline(node: ChildNode): string {

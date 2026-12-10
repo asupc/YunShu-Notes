@@ -141,6 +141,7 @@ export interface YunShuAppSettings {
   codeWordWrap: boolean;
   /** 代码编辑器 Tab 缩进空格数：2 / 4 */
   codeTabSize: 2 | 4;
+  codeHighlightTheme: 'enhanced' | 'hc' | 'legacy';
   /** 多文档 Tab 栏最大保留数量：10 / 20 / 30 / 50 */
   maxOpenTabs: number;
   /** PDF / Word 打开时是否自动恢复上次阅读进度（断点续读） */
@@ -221,6 +222,7 @@ export function buildDefaultSettings(): YunShuAppSettings {
     codeFontSize: 13.5,
     codeWordWrap: true,
     codeTabSize: 2,
+    codeHighlightTheme: 'enhanced',
     maxOpenTabs: 20,
     resumeReadingProgress: true,
     nodeSortBy: 'manual',
@@ -310,6 +312,10 @@ export function loadAppSettings(): YunShuAppSettings {
           : defaults.codeFontSize,
       codeWordWrap: typeof parsed.codeWordWrap === 'boolean' ? parsed.codeWordWrap : defaults.codeWordWrap,
       codeTabSize: parsed.codeTabSize === 4 ? 4 : 2,
+      codeHighlightTheme:
+        parsed.codeHighlightTheme === 'hc' || parsed.codeHighlightTheme === 'legacy'
+          ? parsed.codeHighlightTheme
+          : 'enhanced',
       maxOpenTabs:
         typeof parsed.maxOpenTabs === 'number' && validMaxTabs.includes(parsed.maxOpenTabs)
           ? parsed.maxOpenTabs

@@ -564,6 +564,35 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     }
   };
 
+  const applyTextareaEdit = (nextMd: string, selStart: number, selEnd = selStart) => {
+    setMarkdown(nextMd);
+    scheduleSave(nextMd);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(selStart, selEnd);
+    });
+  };
+
+  const handleToggleTaskLine = useCallback(
+    (lineIndex: number, checked: boolean) => {
+      const lines = latestMarkdownRef.current.split('\n');
+      if (lineIndex < 0 || lineIndex >= lines.length) return;
+      const line = lines[lineIndex];
+      const nextLine = line.replace(
+        /^(\s*(?:[-*+]|\d+[.)])\s+\[)( |x|X)(\])/,
+        (_m, prefix, _state, suffix) => `${prefix}${checked ? 'x' : ' '}${suffix}`
+      );
+      if (nextLine === line) return;
+      lines[lineIndex] = nextLine;
+      const nextMd = lines.join('\n');
+      setMarkdown(nextMd);
+      scheduleSave(nextMd);
+    },
+    [scheduleSave]
+  );
+
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
       e.preventDefault();
@@ -580,9 +609,121 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
       insertSnippet('*', '*', '斜体文字');
       return;
     }
-    if (e.key === 'Tab') {
+    const el = textareaRef.current;
+    if (e.key === 'Tab' && el) {
       e.preventDefault();
-      insertSnippet('\t');
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      if (e.shiftKey) {
+        const lineStart = markdown.lastIndexOf('\n', start - 1) + 1;
+        const lineEndRaw = markdown.indexOf('\n', end);
+        const lineEnd = lineEndRaw === -1 ? markdown.length : lineEndRaw;
+        const block = markdown.slice(lineStart, lineEnd);
+        const lines = block.split('\n');
+        let firstRemoved = 0;
+        let totalRemoved = 0;
+        const updated = lines.map((ln, idx) => {
+          const m = ln.match(/^(\t| {1,2})/);
+          if (!m) return ln;
+          const rm = m[1].length;
+          if (idx === 0) firstRemoved = rm;
+          totalRemoved += rm;
+          return ln.slice(rm);
+        });
+        if (totalRemoved > 0) {
+          const nextMd = markdown.slice(0, lineStart) + updated.join('\n') + markdown.slice(lineEnd);
+          applyTextareaEdit(
+            nextMd,
+            Math.max(lineStart, start - firstRemoved),
+            Math.max(lineStart, end - totalRemoved)
+          );
+        }
+        return;
+      }
+      if (start !== end) {
+        const lineStart = markdown.lastIndexOf('\n', start - 1) + 1;
+        const lineEndRaw = markdown.indexOf('\n', end);
+        const lineEnd = lineEndRaw === -1 ? markdown.length : lineEndRaw;
+        const block = markdown.slice(lineStart, lineEnd);
+        const lines = block.split('\n');
+        const updated = lines.map((ln) => `  ${ln}`);
+        const nextMd = markdown.slice(0, lineStart) + updated.join('\n') + markdown.slice(lineEnd);
+        applyTextareaEdit(nextMd, start + 2, end + lines.length * 2);
+        return;
+      }
+      insertSnippet('  ');
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && el) {
+      const start = el.selectionStart;
+      const end = el.selectionEnd;
+      if (start === end) {
+        const lineStart = markdown.lastIndexOf('\n', start - 1) + 1;
+        const lineEndRaw = markdown.indexOf('\n', start);
+        const lineEnd = lineEndRaw === -1 ? markdown.length : lineEndRaw;
+        const beforeCursor = markdown.slice(lineStart, start);
+        const afterCursor = markdown.slice(start, lineEnd);
+
+        const taskMatch = beforeCursor.match(/^(\s*)([-*+])\s+\[(?: |x|X)\]\s(.*)$/);
+        const ulMatch = !taskMatch ? beforeCursor.match(/^(\s*)([-*+])\s(.*)$/) : null;
+        const olMatch = !taskMatch && !ulMatch ? beforeCursor.match(/^(\s*)(\d+)([.)])\s(.*)$/) : null;
+        const quoteMatch =
+          !taskMatch && !ulMatch && !olMatch ? beforeCursor.match(/^(\s*>+\s?)(.*)$/) : null;
+
+        if (taskMatch) {
+          e.preventDefault();
+          const [, indent, bullet, body] = taskMatch;
+          if (!body.trim() && !afterCursor.trim()) {
+            const nextMd = markdown.slice(0, lineStart) + markdown.slice(lineEnd);
+            applyTextareaEdit(nextMd, lineStart);
+          } else {
+            const insert = `\n${indent}${bullet} [ ] `;
+            const nextMd = markdown.slice(0, start) + insert + markdown.slice(end);
+            applyTextareaEdit(nextMd, start + insert.length);
+          }
+          return;
+        }
+        if (ulMatch) {
+          e.preventDefault();
+          const [, indent, bullet, body] = ulMatch;
+          if (!body.trim() && !afterCursor.trim()) {
+            const nextMd = markdown.slice(0, lineStart) + markdown.slice(lineEnd);
+            applyTextareaEdit(nextMd, lineStart);
+          } else {
+            const insert = `\n${indent}${bullet} `;
+            const nextMd = markdown.slice(0, start) + insert + markdown.slice(end);
+            applyTextareaEdit(nextMd, start + insert.length);
+          }
+          return;
+        }
+        if (olMatch) {
+          e.preventDefault();
+          const [, indent, num, delim, body] = olMatch;
+          if (!body.trim() && !afterCursor.trim()) {
+            const nextMd = markdown.slice(0, lineStart) + markdown.slice(lineEnd);
+            applyTextareaEdit(nextMd, lineStart);
+          } else {
+            const insert = `\n${indent}${Number(num) + 1}${delim} `;
+            const nextMd = markdown.slice(0, start) + insert + markdown.slice(end);
+            applyTextareaEdit(nextMd, start + insert.length);
+          }
+          return;
+        }
+        if (quoteMatch) {
+          const [, prefix, body] = quoteMatch;
+          if (!body.trim() && !afterCursor.trim()) {
+            e.preventDefault();
+            const nextMd = markdown.slice(0, lineStart) + markdown.slice(lineEnd);
+            applyTextareaEdit(nextMd, lineStart);
+          } else {
+            e.preventDefault();
+            const insert = `\n${prefix}`;
+            const nextMd = markdown.slice(0, start) + insert + markdown.slice(end);
+            applyTextareaEdit(nextMd, start + insert.length);
+          }
+          return;
+        }
+      }
     }
   };
 
@@ -593,9 +734,42 @@ export const MarkdownEditor: React.FC<Props> = ({ node }) => {
     if (!ta || !pv) return;
     const maxTa = ta.scrollHeight - ta.clientHeight;
     const maxPv = pv.scrollHeight - pv.clientHeight;
-    if (maxTa > 0 && maxPv > 0) {
-      pv.scrollTop = (ta.scrollTop / maxTa) * maxPv;
+    if (maxTa <= 0 || maxPv <= 0) return;
+    if (ta.scrollTop <= 2) {
+      pv.scrollTop = 0;
+      return;
     }
+    if (ta.scrollTop >= maxTa - 2) {
+      pv.scrollTop = maxPv;
+      return;
+    }
+
+    const body = previewBodyRef.current;
+    const anchors = body ? Array.from(body.querySelectorAll<HTMLElement>('[data-source-line]')) : [];
+    if (anchors.length >= 2) {
+      const totalLines = Math.max(1, latestMarkdownRef.current.split('\n').length);
+      const targetLine = (ta.scrollTop / maxTa) * (totalLines - 1);
+      let prevEl = anchors[0];
+      let nextEl = anchors[anchors.length - 1];
+      for (let i = 0; i < anchors.length; i += 1) {
+        const ln = Number(anchors[i].getAttribute('data-source-line') || '0');
+        if (ln <= targetLine) prevEl = anchors[i];
+        if (ln >= targetLine) {
+          nextEl = anchors[i];
+          break;
+        }
+      }
+      const prevLn = Number(prevEl.getAttribute('data-source-line') || '0');
+      const nextLn = Number(nextEl.getAttribute('data-source-line') || String(totalLines));
+      const pvRect = pv.getBoundingClientRect();
+      const prevTop = prevEl.getBoundingClientRect().top - pvRect.top + pv.scrollTop;
+      const nextTop = nextEl.getBoundingClientRect().top - pvRect.top + pv.scrollTop;
+      const ratio = nextLn > prevLn ? Math.max(0, Math.min(1, (targetLine - prevLn) / (nextLn - prevLn))) : 0;
+      pv.scrollTop = Math.max(0, Math.min(maxPv, prevTop + (nextTop - prevTop) * ratio - 12));
+      return;
+    }
+
+    pv.scrollTop = (ta.scrollTop / maxTa) * maxPv;
   };
 
 
@@ -1675,6 +1849,7 @@ ${bodyHtml}
                 bodyRef={previewBodyRef}
                 onScroll={handlePreviewScroll}
                 onOpenLightbox={setLightbox}
+                onToggleTaskLine={handleToggleTaskLine}
                 onCustomClick={(e) => {
                   handlePreviewClick(e);
                   return true;

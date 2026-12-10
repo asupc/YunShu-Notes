@@ -501,6 +501,21 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
                   bodyRef={previewBodyRef}
                   onScroll={handlePreviewScroll}
                   onOpenLightbox={setLightbox}
+                  onToggleTaskLine={(lineIndex, checked) => {
+                    setContent((prev) => {
+                      const lines = prev.split('\n');
+                      if (lineIndex < 0 || lineIndex >= lines.length) return prev;
+                      const line = lines[lineIndex];
+                      const nextLine = line.replace(
+                        /^(\s*(?:[-*+]|\d+[.)])\s+\[)( |x|X)(\])/,
+                        (_m, prefix, _state, suffix) => `${prefix}${checked ? 'x' : ' '}${suffix}`
+                      );
+                      if (nextLine === line) return prev;
+                      lines[lineIndex] = nextLine;
+                      return lines.join('\n');
+                    });
+                    setDirty(true);
+                  }}
                 />
               )}
             </div>
