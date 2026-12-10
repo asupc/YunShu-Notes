@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   FileCode2,
@@ -45,6 +45,45 @@ interface Props {
 }
 
 type SettingsTab = 'appearance' | 'file_assoc' | 'sync_trash' | 'shortcuts';
+type ResizeDir = 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw';
+
+const SETTINGS_MODAL_SIZE_KEY = 'yunshu_settings_modal_size_v1';
+const DEFAULT_MODAL_WIDTH = 900;
+const DEFAULT_MODAL_HEIGHT = 620;
+const MIN_MODAL_WIDTH = 420;
+const MIN_MODAL_HEIGHT = 360;
+
+function computeCenteredModalRect(preferredW?: number, preferredH?: number) {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+  const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+  const maxW = Math.max(320, vw - 16);
+  const maxH = Math.max(300, vh - 16);
+  const minW = Math.min(MIN_MODAL_WIDTH, maxW);
+  const minH = Math.min(MIN_MODAL_HEIGHT, maxH);
+  const width = Math.max(minW, Math.min(maxW, Math.round(preferredW ?? DEFAULT_MODAL_WIDTH)));
+  const height = Math.max(minH, Math.min(maxH, Math.round(preferredH ?? DEFAULT_MODAL_HEIGHT)));
+  return {
+    x: Math.max(8, Math.round((vw - width) / 2)),
+    y: Math.max(8, Math.round((vh - height) / 2)),
+    width,
+    height,
+  };
+}
+
+function loadInitialModalRect() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_MODAL_SIZE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { width?: number; height?: number };
+      if (Number.isFinite(parsed.width) && Number.isFinite(parsed.height)) {
+        return computeCenteredModalRect(parsed.width, parsed.height);
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return computeCenteredModalRect();
+}
 
 const SHORTCUTS = [
   { keys: 'Ctrl + K / Ctrl + Shift + F', desc: '全局全文搜索与命令面板' },
@@ -76,11 +115,159 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
 
   const [tab, setTab] = useState<SettingsTab>(() => (isPureLocal ? 'appearance' : 'file_assoc'));
+  const [modalRect, setModalRect] = useState(() => loadInitialModalRect());
+  const modalRectRef = useRef(modalRect);
+  modalRectRef.current = modalRect;
+  const [interacting, setInteracting] = useState(false);
+
   useEffect(() => {
     if (open && isPureLocal && tab === 'sync_trash') {
       setTab('appearance');
     }
   }, [open, isPureLocal, tab]);
+
+  useEffect(() => {
+    if (!open) return;
+    setModalRect(loadInitialModalRect());
+    const onWinResize = () => {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const maxW = Math.max(320, vw - 16);
+      const maxH = Math.max(300, vh - 16);
+      setModalRect((prev) => {
+        const width = Math.min(prev.width, maxW);
+        const height = Math.min(prev.height, maxH);
+        const x = Math.max(8, Math.min(prev.x, vw - width - 8));
+        const y = Math.max(8, Math.min(prev.y, vh - height - 8));
+        return { x, y, width, height };
+      });
+    };
+    window.addEventListener('resize', onWinResize);
+    return () => window.removeEventListener('resize', onWinResize);
+  }, [open]);
+
+  const handleResetModalRect = useCallback(() => {
+    const next = computeCenteredModalRect(DEFAULT_MODAL_WIDTH, DEFAULT_MODAL_HEIGHT);
+    setModalRect(next);
+    try {
+      localStorage.removeItem(SETTINGS_MODAL_SIZE_KEY);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  const handleDragStart = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if ((e.target as HTMLElement).closest('button, input, select, a')) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const orig = modalRectRef.current;
+    setInteracting(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'move';
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.cancelable) ev.preventDefault();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      const minVisibleX = Math.min(120, orig.width);
+      const nextX = Math.max(minVisibleX - orig.width, Math.min(vw - minVisibleX, Math.round(orig.x + dx)));
+      const nextY = Math.max(0, Math.min(vh - 48, Math.round(orig.y + dy)));
+      setModalRect((prev) => ({ ...prev, x: nextX, y: nextY }));
+    };
+
+    const onUp = () => {
+      setInteracting(false);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
+
+  const handleResizeStart = useCallback((dir: ResizeDir) => (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const orig = modalRectRef.current;
+    const cursorMap: Record<ResizeDir, string> = {
+      n: 'ns-resize',
+      s: 'ns-resize',
+      e: 'ew-resize',
+      w: 'ew-resize',
+      ne: 'nesw-resize',
+      sw: 'nesw-resize',
+      nw: 'nwse-resize',
+      se: 'nwse-resize',
+    };
+    setInteracting(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = cursorMap[dir];
+
+    const onMove = (ev: PointerEvent) => {
+      if (ev.cancelable) ev.preventDefault();
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const maxW = Math.max(320, vw - 16);
+      const maxH = Math.max(300, vh - 16);
+      const minW = Math.min(MIN_MODAL_WIDTH, maxW);
+      const minH = Math.min(MIN_MODAL_HEIGHT, maxH);
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+
+      let { x, y, width, height } = orig;
+      if (dir.includes('e')) {
+        width = Math.max(minW, Math.min(vw - x - 8, Math.round(orig.width + dx)));
+      }
+      if (dir.includes('s')) {
+        height = Math.max(minH, Math.min(vh - y - 8, Math.round(orig.height + dy)));
+      }
+      if (dir.includes('w')) {
+        const right = orig.x + orig.width;
+        const clampedX = Math.max(8, Math.min(right - minW, Math.round(orig.x + dx)));
+        x = clampedX;
+        width = Math.min(maxW, right - clampedX);
+      }
+      if (dir.includes('n')) {
+        const bottom = orig.y + orig.height;
+        const clampedY = Math.max(8, Math.min(bottom - minH, Math.round(orig.y + dy)));
+        y = clampedY;
+        height = Math.min(maxH, bottom - clampedY);
+      }
+      setModalRect({ x, y, width, height });
+    };
+
+    const onUp = () => {
+      setInteracting(false);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      try {
+        localStorage.setItem(
+          SETTINGS_MODAL_SIZE_KEY,
+          JSON.stringify({ width: modalRectRef.current.width, height: modalRectRef.current.height })
+        );
+      } catch {
+        /* ignore */
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  }, []);
   const [settings, setSettings] = useState<YunShuAppSettings>(() => loadAppSettings());
   const [extKeyword, setExtKeyword] = useState('');
   const [customFormatInput, setCustomFormatInput] = useState('');
@@ -216,34 +403,79 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
   const nodeTitleMap = new Map(nodes.map((n) => [n.id, n.title]));
 
+  const isCompactNav = modalRect.width < 680;
+  const isTwoCol = modalRect.width >= 720;
+  const sortColsClass = modalRect.width < 580 ? 'grid-cols-2' : 'grid-cols-4';
+  const extGridColsClass =
+    modalRect.width >= 980 ? 'grid-cols-3' : modalRect.width >= 660 ? 'grid-cols-2' : 'grid-cols-1';
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-6"
+      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px]"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[920px] h-[min(640px,82vh)] bg-white dark:bg-neutral-950 rounded-xl shadow-2xl border border-slate-200 dark:border-neutral-800 flex flex-col overflow-hidden"
+        style={{
+          left: `${modalRect.x}px`,
+          top: `${modalRect.y}px`,
+          width: `${modalRect.width}px`,
+          height: `${modalRect.height}px`,
+        }}
+        className={`fixed bg-white dark:bg-neutral-950 rounded-xl shadow-2xl border border-slate-200 dark:border-neutral-800 flex flex-col overflow-hidden ${
+          interacting ? 'select-none' : ''
+        }`}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* 顶栏 */}
-        <div className="px-4 py-3 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between bg-slate-50/80 dark:bg-black shrink-0">
-          <div className="flex items-center gap-2">
-            <Settings className="w-4 h-4 text-blue-600" />
-            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">云树笔记 · 系统设置</h2>
+        {/* 四边与四角缩放热区 */}
+        <div onPointerDown={handleResizeStart('n')} style={{ touchAction: 'none' }} className="absolute top-0 inset-x-3 h-1.5 z-20 cursor-ns-resize" />
+        <div onPointerDown={handleResizeStart('s')} style={{ touchAction: 'none' }} className="absolute bottom-0 inset-x-3 h-1.5 z-20 cursor-ns-resize" />
+        <div onPointerDown={handleResizeStart('w')} style={{ touchAction: 'none' }} className="absolute left-0 inset-y-3 w-1.5 z-20 cursor-ew-resize" />
+        <div onPointerDown={handleResizeStart('e')} style={{ touchAction: 'none' }} className="absolute right-0 inset-y-3 w-1.5 z-20 cursor-ew-resize" />
+        <div onPointerDown={handleResizeStart('nw')} style={{ touchAction: 'none' }} className="absolute top-0 left-0 w-3 h-3 z-30 cursor-nwse-resize" />
+        <div onPointerDown={handleResizeStart('ne')} style={{ touchAction: 'none' }} className="absolute top-0 right-0 w-3 h-3 z-30 cursor-nesw-resize" />
+        <div onPointerDown={handleResizeStart('sw')} style={{ touchAction: 'none' }} className="absolute bottom-0 left-0 w-3 h-3 z-30 cursor-nesw-resize" />
+        <div
+          onPointerDown={handleResizeStart('se')}
+          style={{ touchAction: 'none' }}
+          title="拖拽调整弹窗宽高"
+          className="absolute bottom-0 right-0 w-4 h-4 z-30 cursor-nwse-resize flex items-end justify-end p-0.5 text-slate-300 dark:text-neutral-700 hover:text-blue-500"
+        >
+          <svg viewBox="0 0 10 10" className="w-2.5 h-2.5" aria-hidden="true">
+            <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+        </div>
+
+        {/* 顶栏（支持拖拽移动，双击恢复默认居中大小） */}
+        <div
+          onPointerDown={handleDragStart}
+          onDoubleClick={handleResetModalRect}
+          style={{ touchAction: 'none' }}
+          title="按住拖拽移动窗口（双击恢复默认居中大小）"
+          className="px-4 py-3 border-b border-slate-200 dark:border-neutral-800 flex items-center justify-between bg-slate-50/80 dark:bg-black shrink-0 cursor-move select-none"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Settings className="w-4 h-4 text-blue-600 shrink-0" />
+            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 truncate">云树笔记 · 系统设置</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800"
+            className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-neutral-800 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        {/* 主体：左侧分类导航 + 右侧配置项 */}
-        <div className="flex-1 min-h-0 flex flex-col sm:flex-row overflow-hidden">
-          <nav className="sm:w-48 shrink-0 border-b sm:border-b-0 sm:border-r border-slate-200 dark:border-neutral-800 bg-slate-50/50 dark:bg-neutral-950 p-2.5 flex sm:flex-col justify-between gap-2 overflow-x-auto no-scrollbar">
-            <div className="flex sm:flex-col gap-1">
+        {/* 主体：根据弹窗实际宽度自适应左右分栏或上下分栏 */}
+        <div className={`flex-1 min-h-0 flex overflow-hidden ${isCompactNav ? 'flex-col' : 'flex-row'}`}>
+          <nav
+            className={`shrink-0 bg-slate-50/50 dark:bg-neutral-950 p-2.5 flex justify-between gap-2 overflow-x-auto no-scrollbar ${
+              isCompactNav
+                ? 'border-b border-slate-200 dark:border-neutral-800 flex-row items-center'
+                : 'w-48 border-r border-slate-200 dark:border-neutral-800 flex-col'
+            }`}
+          >
+            <div className={`flex gap-1 ${isCompactNav ? 'flex-row' : 'flex-col'}`}>
               {(
                 isPureLocal
                   ? ([
@@ -274,12 +506,14 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
               ))}
             </div>
 
-            <div className="sm:pt-2 sm:border-t border-slate-200/80 dark:border-neutral-800 flex sm:flex-col gap-1.5 shrink-0">
+            <div className={`flex gap-1.5 shrink-0 ${isCompactNav ? 'flex-row items-center' : 'pt-2 border-t border-slate-200/80 dark:border-neutral-800 flex-col'}`}>
               {isPureLocal ? (
                 <>
-                  <div className="hidden sm:block px-3 py-1 text-[11px] text-amber-600 dark:text-amber-400 truncate">
-                    当前：纯本地模式
-                  </div>
+                  {!isCompactNav && (
+                    <div className="px-3 py-1 text-[11px] text-amber-600 dark:text-amber-400 truncate">
+                      当前：纯本地模式
+                    </div>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -294,8 +528,8 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                 </>
               ) : (
                 <>
-                  {user && (
-                    <div className="hidden sm:block px-3 py-1 text-[11px] text-slate-400 truncate" title={user.email}>
+                  {user && !isCompactNav && (
+                    <div className="px-3 py-1 text-[11px] text-slate-400 truncate" title={user.email}>
                       当前账号：{user.displayName || user.email}
                     </div>
                   )}
@@ -312,7 +546,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
             </div>
           </nav>
 
-          <div className={`flex-1 min-w-0 p-4 sm:p-5 ${tab === 'sync_trash' || tab === 'file_assoc' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-4'}`}>
+          <div className={`flex-1 min-w-0 ${isCompactNav ? 'p-3.5' : 'p-5'} ${tab === 'sync_trash' || tab === 'file_assoc' ? 'flex flex-col overflow-hidden' : 'overflow-y-auto space-y-4'}`}>
             {tab === 'file_assoc' && (() => {
               const allExts = getAllSupportedExtensions(settings);
               const customSet = new Set(settings.customExtensions);
@@ -499,7 +733,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                   </div>
 
                   <div className="flex-1 min-h-0 overflow-y-auto rounded-xl border border-slate-200 dark:border-neutral-800 bg-slate-50/40 dark:bg-black/40 p-2">
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                    <div className={`grid ${extGridColsClass} gap-1.5`}>
                       {visibleExts.map((ext) => {
                         const isCustom = customSet.has(ext);
                         const reg = shouldRegisterExtAssoc(ext, settings);
@@ -594,7 +828,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
             {tab === 'appearance' && (
               <div className="space-y-5">
-                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4">
+                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4 flex-wrap">
                   <div>
                     <div className="text-xs font-bold text-slate-900 dark:text-slate-100">界面主题</div>
                     <div className="text-[11px] text-slate-500 mt-0.5">在浅色与深色护眼模式之间切换</div>
@@ -659,7 +893,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                       ))}
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-xs">
+                  <div className={`grid ${sortColsClass} gap-1.5 text-xs`}>
                     {(
                       [
                         ['manual', '默认（手动）'],
@@ -731,8 +965,8 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
                 <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 space-y-3">
                   <div className="text-xs font-bold text-slate-900 dark:text-slate-100">代码与文本编辑器参数</div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-3 text-xs">
-                    <div className="sm:col-span-2 flex items-center justify-between gap-3">
+                  <div className={`grid ${isTwoCol ? 'grid-cols-2' : 'grid-cols-1'} gap-x-6 gap-y-3 text-xs`}>
+                    <div className={`${isTwoCol ? 'col-span-2' : ''} flex items-center justify-between gap-3 flex-wrap`}>
                       <span className="text-slate-600 dark:text-slate-300 whitespace-nowrap shrink-0">代码高亮配色方案</span>
                       <select
                         value={settings.codeHighlightTheme}
@@ -820,7 +1054,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4">
+                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4 flex-wrap">
                   <div>
                     <div className="text-xs font-bold text-slate-900 dark:text-slate-100">界面布局尺寸</div>
                     <div className="text-[11px] text-slate-500 mt-0.5">恢复左侧目录树（268px）与 Markdown 大纲（248px）默认宽度</div>
@@ -849,7 +1083,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className={`grid ${isTwoCol ? "grid-cols-2" : "grid-cols-1"} gap-2.5`}>
                     <label className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-neutral-900/70 cursor-pointer select-none">
                       <div>
                         <div className="font-medium text-slate-800 dark:text-slate-100">启用自动同步</div>
@@ -917,7 +1151,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose }) => {
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4">
+                <div className="rounded-xl border border-slate-200 dark:border-neutral-800 p-4 flex items-center justify-between gap-4 flex-wrap">
                   <div className="flex items-start gap-2.5">
                     <Trash2 className="w-4 h-4 text-red-500 mt-0.5 shrink-0" />
                     <div>
