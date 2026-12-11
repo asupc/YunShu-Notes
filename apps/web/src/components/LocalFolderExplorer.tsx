@@ -362,7 +362,7 @@ export const LocalFolderExplorer: React.FC = () => {
     const list = childrenMap[dirPath];
     if (isLoading && !list) {
       return (
-        <div style={{ paddingLeft: `${depth * 12 + 18}px` }} className="py-1 text-[11px] text-slate-400">
+        <div style={{ paddingLeft: `${depth * 16 + 32}px` }} className="py-1 text-xs text-slate-400">
           读取中...
         </div>
       );
@@ -383,27 +383,27 @@ export const LocalFolderExplorer: React.FC = () => {
                 <div
                   onClick={() => toggleDir(entry.path)}
                   onContextMenu={(e) => openDirContextMenu(e, entry.path, entry.name)}
-                  style={{ paddingLeft: `${depth * 12 + 4}px` }}
+                  style={{ paddingLeft: `${depth * 16 + 10}px` }}
                   title={entry.path}
-                  className={`group flex items-center justify-between gap-1 pr-1.5 py-1 rounded text-xs cursor-pointer transition-colors ${
+                  className={`group relative flex items-center gap-1.5 py-1.5 text-[13.5px] pr-2 cursor-pointer rounded-md select-none transition-colors overflow-hidden ${
                     isSel
-                      ? 'bg-slate-200/80 dark:bg-neutral-800/80 text-slate-900 dark:text-slate-100 font-medium'
-                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
+                      ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 font-semibold'
+                      : 'hover:bg-slate-200/60 dark:hover:bg-neutral-900 text-slate-700 dark:text-slate-300'
                   }`}
                 >
-                  <div className="flex items-center gap-1 min-w-0 flex-1">
+                  <span className="w-4 h-4 flex items-center justify-center text-slate-400 shrink-0">
                     {isOpen ? (
-                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <ChevronDown className="w-3.5 h-3.5" />
                     ) : (
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <ChevronRight className="w-3.5 h-3.5" />
                     )}
-                    {isOpen ? (
-                      <FolderOpen className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                    ) : (
-                      <Folder className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                    )}
-                    <span className="truncate">{entry.name}</span>
-                  </div>
+                  </span>
+                  {isOpen ? (
+                    <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
+                  ) : (
+                    <Folder className="w-4 h-4 text-slate-500 shrink-0" />
+                  )}
+                  <span className="truncate flex-1 min-w-0">{entry.name}</span>
                 </div>
                 {isOpen && renderEntries(entry.path, depth + 1)}
               </div>
@@ -431,30 +431,29 @@ export const LocalFolderExplorer: React.FC = () => {
                   void openWithSystemApp(entry);
                 }
               }}
-              style={{ paddingLeft: `${depth * 12 + 20}px` }}
+              style={{ paddingLeft: `${depth * 16 + 10}px` }}
               title={canOpen ? entry.path : `${entry.path}\n双击使用本地默认软件打开`}
-              className={`group flex items-center justify-between gap-1 pr-1.5 py-1 rounded text-xs transition-colors cursor-pointer ${
+              className={`group relative flex items-center gap-1.5 py-1.5 text-[13.5px] pr-2 rounded-md select-none transition-colors cursor-pointer overflow-hidden ${
                 !canOpen
                   ? isSelectedExternal
-                    ? 'bg-slate-200/80 dark:bg-neutral-800/80 text-slate-800 dark:text-slate-100 font-medium'
+                    ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 font-semibold'
                     : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
                   : isActive
-                  ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 font-semibold ring-1 ring-amber-200/80 dark:ring-amber-900/80'
-                  : 'text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
+                  ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 font-semibold'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
               }`}
             >
-              <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                {entry.ext === 'pdf' ? (
-                  <FileText className="w-3.5 h-3.5 text-red-500 shrink-0" />
-                ) : isMd ? (
-                  <FileCode2 className="w-3.5 h-3.5 text-purple-500 shrink-0" />
-                ) : entry.isText ? (
-                  <FileCode2 className="w-3.5 h-3.5 text-amber-500 shrink-0" />
-                ) : (
-                  <FileText className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                )}
-                <span className="truncate">{entry.name}</span>
-              </div>
+              <span className="w-4 h-4 shrink-0" />
+              {entry.ext === 'pdf' ? (
+                <FileText className="w-4 h-4 text-red-600 shrink-0" />
+              ) : isMd ? (
+                <FileCode2 className="w-4 h-4 text-purple-600 shrink-0" />
+              ) : entry.isText ? (
+                <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />
+              ) : (
+                <FileText className="w-4 h-4 text-slate-500 shrink-0" />
+              )}
+              <span className="truncate flex-1 min-w-0">{entry.name}</span>
               {!canOpen && (
                 <button
                   type="button"
@@ -468,12 +467,11 @@ export const LocalFolderExplorer: React.FC = () => {
                   <ExternalLink className="w-3 h-3" />
                 </button>
               )}
-
             </div>
           );
         })}
         {items.length === 0 && !isLoading && (
-          <div style={{ paddingLeft: `${depth * 12 + 20}px` }} className="py-1 text-[11px] text-slate-400">
+          <div style={{ paddingLeft: `${depth * 16 + 32}px` }} className="py-1 text-xs text-slate-400">
             {lowerFilter ? '无匹配文件' : '空目录'}
           </div>
         )}
@@ -539,38 +537,53 @@ export const LocalFolderExplorer: React.FC = () => {
           点击右上角「打开目录」，像 VS Code 一样直接浏览、编辑并保存目录中的所有文本与 Markdown 文件
         </div>
       ) : (
-        <div className="space-y-1">
+        <div>
           {folders.map((dirPath) => {
             const isOpen = expandedDirs.has(dirPath);
+            const isSel = selectedDir === dirPath;
+            const isSpinning = loadingDirs.has(dirPath);
             const rootName = getFolderDisplayName(dirPath);
             return (
-              <div key={dirPath} className="space-y-0.5">
+              <div key={dirPath}>
                 <div
                   onClick={() => toggleDir(dirPath)}
                   onContextMenu={(e) => openDirContextMenu(e, dirPath, rootName)}
+                  style={{ paddingLeft: '10px' }}
                   title={dirPath}
-                  className="group flex items-center justify-between gap-1 px-1.5 py-1 rounded-md bg-slate-100/80 dark:bg-neutral-900/90 hover:bg-slate-200/70 dark:hover:bg-neutral-800 cursor-pointer text-xs"
+                  className={`group relative flex items-center gap-1.5 py-1.5 text-[13.5px] pr-2 cursor-pointer rounded-md select-none transition-colors overflow-hidden ${
+                    isSel
+                      ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200 font-semibold'
+                      : 'hover:bg-slate-200/60 dark:hover:bg-neutral-900 text-slate-700 dark:text-slate-300'
+                  }`}
                 >
-                  <div className="flex items-center gap-1 min-w-0 flex-1">
+                  <span className="w-4 h-4 flex items-center justify-center text-slate-400 shrink-0">
                     {isOpen ? (
-                      <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <ChevronDown className="w-3.5 h-3.5" />
                     ) : (
-                      <ChevronRight className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <ChevronRight className="w-3.5 h-3.5" />
                     )}
-                    <FolderOpen className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                    <span className="font-semibold text-slate-800 dark:text-slate-100 truncate">{rootName}</span>
-                  </div>
-                  <div className="flex items-center gap-0.5 shrink-0 opacity-70 group-hover:opacity-100">
+                  </span>
+                  {isOpen ? (
+                    <FolderOpen className="w-4 h-4 text-slate-500 shrink-0" />
+                  ) : (
+                    <Folder className="w-4 h-4 text-slate-500 shrink-0" />
+                  )}
+                  <span className="truncate flex-1 min-w-0">{rootName}</span>
+                  <div
+                    className={`flex items-center gap-0.5 shrink-0 transition-opacity ${
+                      isSpinning ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
                         void refreshDirTree(dirPath);
                       }}
-                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500"
+                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                       title="刷新此目录及所有已展开子目录"
                     >
-                      <RefreshCw className={`w-3 h-3 ${loadingDirs.has(dirPath) ? 'animate-spin' : ''}`} />
+                      <RefreshCw className={`w-3.5 h-3.5 ${isSpinning ? 'animate-spin' : ''}`} />
                     </button>
                     <button
                       type="button"
@@ -578,10 +591,10 @@ export const LocalFolderExplorer: React.FC = () => {
                         e.stopPropagation();
                         void revealPath(dirPath);
                       }}
-                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500"
+                      className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
                       title="在系统资源管理器中打开"
                     >
-                      <FolderOpen className="w-3 h-3" />
+                      <FolderOpen className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
@@ -592,11 +605,11 @@ export const LocalFolderExplorer: React.FC = () => {
                       className="p-0.5 rounded hover:bg-red-100 dark:hover:bg-red-950/60 text-slate-400 hover:text-red-500"
                       title="关闭此本地目录（不删除磁盘文件）"
                     >
-                      <X className="w-3 h-3" />
+                      <X className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
-                {isOpen && <div className="pt-0.5">{renderEntries(dirPath, 1)}</div>}
+                {isOpen && <div>{renderEntries(dirPath, 1)}</div>}
               </div>
             );
           })}
