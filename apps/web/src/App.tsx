@@ -862,7 +862,7 @@ export const App: React.FC = () => {
                       >
                         {isCurrent && (
                           <span
-                            className={`absolute inset-x-1.5 top-0 h-[2px] rounded-full ${
+                            className={`absolute inset-x-2 bottom-0 h-[2.5px] rounded-full ${
                               tn.isLocal ? 'bg-amber-500' : 'bg-blue-500'
                             }`}
                           />
