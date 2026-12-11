@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Columns2, FileCode, FileSpreadsheet, FileText, HardDrive, Home, LogIn, Menu, PanelLeft, Pin, RefreshCw, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Columns2, FileCode, FileSpreadsheet, FileText, HardDrive, Home, LogIn, Menu, PanelLeft, Pin, RefreshCw, X } from 'lucide-react';
 import { AuthScreen } from './components/AuthScreen';
 import { MarkdownEditor } from './components/MarkdownEditor';
 import { NoteEditor } from './components/NoteEditor';
@@ -121,6 +121,11 @@ export const App: React.FC = () => {
   const closeLeftTabs = useAppStore((s) => s.closeLeftTabs);
   const closeRightTabs = useAppStore((s) => s.closeRightTabs);
   const [tabMenu, setTabMenu] = useState<{ tabId: string; x: number; y: number } | null>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
+  const [tabScrollOverflow, setTabScrollOverflow] = useState<{ left: boolean; right: boolean }>({
+    left: false,
+    right: false,
+  });
   const pinnedTabIds = useAppStore((s) => s.pinnedTabIds);
   const togglePinTab = useAppStore((s) => s.togglePinTab);
   const reorderTabs = useAppStore((s) => s.reorderTabs);
@@ -338,6 +343,38 @@ export const App: React.FC = () => {
       void openLocalWorkspaceFileFromDisk(localPath, { registerInRecent: false });
     }
   }, [activeNodeId, homeVisible, localSessionMap]);
+
+  const updateTabScrollOverflow = () => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 4;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+    setTabScrollOverflow((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  };
+
+  // 打开多个文档标签时，自动将当前激活的 Tab 平滑滚动到可视区域内
+  useEffect(() => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    const raf = window.requestAnimationFrame(() => {
+      if (!homeVisible && activeNodeId) {
+        const activeEl = el.querySelector<HTMLElement>('[data-active-tab="true"]');
+        activeEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+      }
+      updateTabScrollOverflow();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeNodeId, homeVisible, openTabIds]);
+
+  useEffect(() => {
+    const el = tabStripRef.current;
+    if (!el) return;
+    updateTabScrollOverflow();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => updateTabScrollOverflow());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [openTabIds.length, sidebarOpen]);
 
   useEffect(() => {
     if (!tabMenu) return;
@@ -725,8 +762,31 @@ export const App: React.FC = () => {
             }
             if (tabNodes.length === 0) return null;
             return (
-              <div className="h-9 shrink-0 flex items-center border-b border-slate-200 dark:border-neutral-800 bg-slate-100/70 dark:bg-neutral-950 px-1.5 gap-1 overflow-x-auto no-scrollbar">
-                <div className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar">
+              <div className="h-10 shrink-0 flex items-center border-b border-slate-200 dark:border-neutral-800 bg-slate-100/80 dark:bg-neutral-950 px-1.5 gap-1">
+                {tabScrollOverflow.left && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      tabStripRef.current?.scrollBy({ left: -220, behavior: 'smooth' });
+                    }}
+                    className="p-1 rounded hover:bg-slate-200/80 dark:hover:bg-neutral-800 text-slate-500 dark:text-slate-300 shrink-0"
+                    title="向左滚动标签"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <div
+                  ref={tabStripRef}
+                  onScroll={updateTabScrollOverflow}
+                  onWheel={(e) => {
+                    const el = tabStripRef.current;
+                    if (!el || el.scrollWidth <= el.clientWidth) return;
+                    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                      el.scrollLeft += e.deltaY;
+                    }
+                  }}
+                  className="flex items-center gap-1 flex-1 min-w-0 overflow-x-auto no-scrollbar py-1"
+                >
                   {tabNodes.map((tn) => {
                     const isCurrent = !homeVisible && activeNodeId === tn.id;
                     const Icon =
@@ -753,6 +813,7 @@ export const App: React.FC = () => {
                         key={tn.id}
                         role="tab"
                         aria-selected={isCurrent}
+                        data-active-tab={isCurrent ? 'true' : undefined}
                         draggable
                         onDragStart={() => setDraggingTabId(tn.id)}
                         onDragOver={(e) => {
@@ -791,12 +852,21 @@ export const App: React.FC = () => {
                           });
                         }}
                         title={`${tn.title}（可拖拽排序${isPinnedTab ? ' · 已固定' : ' · 中键关闭'}）`}
-                        className={`group/tab inline-flex items-center gap-1.5 h-7 pl-2 pr-1.5 rounded-md text-xs cursor-pointer max-w-[215px] shrink-0 select-none transition-colors border ${
+                        className={`group/tab relative inline-flex items-center gap-1.5 h-[30px] pl-2.5 pr-1.5 rounded-md text-xs cursor-pointer max-w-[220px] shrink-0 select-none transition-all border ${
                           isCurrent
-                            ? 'bg-white dark:bg-black text-slate-900 dark:text-slate-100 font-medium border-slate-200 dark:border-neutral-800 shadow-xs'
+                            ? tn.isLocal
+                              ? 'bg-amber-50 dark:bg-amber-950/75 text-amber-900 dark:text-amber-100 font-semibold border-amber-300 dark:border-amber-500/80 shadow-sm ring-1 ring-amber-400/25'
+                              : 'bg-blue-50 dark:bg-blue-950/75 text-blue-800 dark:text-blue-100 font-semibold border-blue-300 dark:border-blue-500/80 shadow-sm ring-1 ring-blue-500/25'
                             : 'bg-transparent border-transparent text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-neutral-900 hover:text-slate-900 dark:hover:text-slate-200'
                         }`}
                       >
+                        {isCurrent && (
+                          <span
+                            className={`absolute inset-x-1.5 top-0 h-[2px] rounded-full ${
+                              tn.isLocal ? 'bg-amber-500' : 'bg-blue-500'
+                            }`}
+                          />
+                        )}
                         {isPinnedTab && <Pin className="w-2.5 h-2.5 text-amber-500 shrink-0" />}
                         <Icon className={`w-3.5 h-3.5 shrink-0 ${iconCls}`} />
                         <span className="truncate">{tn.title}</span>
@@ -853,6 +923,18 @@ export const App: React.FC = () => {
                     );
                   })}
                 </div>
+                {tabScrollOverflow.right && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      tabStripRef.current?.scrollBy({ left: 220, behavior: 'smooth' });
+                    }}
+                    className="p-1 rounded hover:bg-slate-200/80 dark:hover:bg-neutral-800 text-slate-500 dark:text-slate-300 shrink-0"
+                    title="向右滚动标签"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 {tabNodes.length > 1 && (
                   <div className="flex items-center gap-1 pl-1.5 border-l border-slate-200 dark:border-neutral-800 shrink-0 text-[11px]">
                     {activeNodeId && !homeVisible && (

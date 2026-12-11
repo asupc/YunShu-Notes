@@ -103,15 +103,25 @@ export const LocalFolderExplorer: React.FC = () => {
   } | null>(null);
   const [picking, setPicking] = useState(false);
 
+  const isPathEqualOrUnder = (candidate: string, base: string): boolean => {
+    const c = candidate.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+    const b = base.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+    return c === b || c.startsWith(`${b}/`);
+  };
+
   const loadDir = useCallback(
-    async (dirPath: string) => {
-      if (!isTauriRuntime()) return;
+    async (dirPath: string, opts?: { silentError?: boolean }): Promise<boolean> => {
+      if (!isTauriRuntime()) return false;
       setLoadingDirs((prev) => new Set(prev).add(dirPath));
       try {
         const list = await tauriInvoke<LocalDirEntry[]>('list_local_dir_entries', { dirPath });
         setChildrenMap((prev) => ({ ...prev, [dirPath]: list }));
+        return true;
       } catch (err) {
-        showTip(err instanceof Error ? err.message : '读取本地目录失败', 'error');
+        if (!opts?.silentError) {
+          showTip(err instanceof Error ? err.message : '读取本地目录失败', 'error');
+        }
+        return false;
       } finally {
         setLoadingDirs((prev) => {
           const next = new Set(prev);
@@ -121,6 +131,43 @@ export const LocalFolderExplorer: React.FC = () => {
       }
     },
     [showTip]
+  );
+
+  const refreshDirTree = useCallback(
+    async (targetDir: string) => {
+      if (!isTauriRuntime()) {
+        showTip('刷新本地目录仅支持云树笔记桌面端', 'error');
+        return;
+      }
+      const dirsToReload = new Set<string>([targetDir]);
+      for (const expanded of expandedDirs) {
+        if (isPathEqualOrUnder(expanded, targetDir)) {
+          dirsToReload.add(expanded);
+        }
+      }
+      // 清除未展开子目录的旧缓存，确保下次展开也能读取最新磁盘状态
+      setChildrenMap((prev) => {
+        let changed = false;
+        const next: Record<string, LocalDirEntry[]> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (isPathEqualOrUnder(k, targetDir) && !dirsToReload.has(k)) {
+            autoLoadedDirsRef.current.delete(k);
+            changed = true;
+            continue;
+          }
+          next[k] = v;
+        }
+        return changed ? next : prev;
+      });
+
+      const results = await Promise.all(
+        Array.from(dirsToReload).map((d) => loadDir(d, { silentError: d !== targetDir }))
+      );
+      if (results[0]) {
+        showTip(`已刷新目录「${getFolderDisplayName(targetDir)}」`);
+      }
+    },
+    [expandedDirs, loadDir, showTip]
   );
 
   // 持久化记住本地目录的展开/折叠状态
@@ -217,9 +264,7 @@ export const LocalFolderExplorer: React.FC = () => {
         next.delete(dirPath);
       } else {
         next.add(dirPath);
-        if (!childrenMap[dirPath]) {
-          void loadDir(dirPath);
-        }
+        void loadDir(dirPath);
       }
       return next;
     });
@@ -520,10 +565,10 @@ export const LocalFolderExplorer: React.FC = () => {
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        void loadDir(dirPath);
+                        void refreshDirTree(dirPath);
                       }}
                       className="p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500"
-                      title="刷新目录"
+                      title="刷新此目录及所有已展开子目录"
                     >
                       <RefreshCw className={`w-3 h-3 ${loadingDirs.has(dirPath) ? 'animate-spin' : ''}`} />
                     </button>
@@ -595,6 +640,20 @@ export const LocalFolderExplorer: React.FC = () => {
             >
               <ExternalLink className="w-3.5 h-3.5 text-blue-500 shrink-0" />
               <span>使用本地软件打开</span>
+            </button>
+          )}
+          {dirContextMenu.isDir && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = dirContextMenu.path;
+                setDirContextMenu(null);
+                void refreshDirTree(target);
+              }}
+              className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-slate-100 dark:hover:bg-neutral-900 text-left"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span>刷新目录</span>
             </button>
           )}
           <button
