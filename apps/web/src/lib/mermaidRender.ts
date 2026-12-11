@@ -13,15 +13,38 @@ function hashMermaidKey(code: string, theme: 'light' | 'dark'): string {
   return `${theme}:${normalized.length}:${(h >>> 0).toString(36)}`;
 }
 
-function cleanupMermaidTempNodes(id: string, tempContainer: HTMLDivElement | null): void {
+function sanitizeMermaidForRetry(code: string): string | null {
+  const trimmed = code.trimStart();
+  if (!/^(flowchart|graph)\b/i.test(trimmed)) return null;
+
+  // Mermaid v11 中未加引号的边标签 |...| 若包含 () [] {}，会被词法器误判为节点形状 token（如 got 'PS'）
+  let changed = false;
+  const patched = code.replace(
+    /((?:-->|-\.->|==>|---|-\.-|===|--o|--x|<-->|o--o|x--x)\s*)\|([^|\r\n]+)\|/g,
+    (full, arrow: string, rawLabel: string) => {
+      const label = rawLabel.trim();
+      if (!label) return full;
+      if (label.startsWith('"') && label.endsWith('"')) return full;
+      if (!/[()[\]{}]/.test(label)) return full;
+      changed = true;
+      const escaped = label.replace(/"/g, '&quot;');
+      return `${arrow}|"${escaped}"|`;
+    }
+  );
+  return changed ? patched : null;
+}
+
+function cleanupMermaidTempNodes(ids: string[], tempContainer: HTMLDivElement | null): void {
   if (tempContainer && tempContainer.parentNode) {
     tempContainer.parentNode.removeChild(tempContainer);
   }
   if (typeof document === 'undefined') return;
-  for (const orphanId of [id, `d${id}`]) {
-    const el = document.getElementById(orphanId);
-    if (el && el.parentNode === document.body) {
-      el.parentNode.removeChild(el);
+  for (const id of ids) {
+    for (const orphanId of [id, `d${id}`]) {
+      const el = document.getElementById(orphanId);
+      if (el && el.parentNode === document.body) {
+        el.parentNode.removeChild(el);
+      }
     }
   }
 }
@@ -76,10 +99,27 @@ export async function renderMermaidSvg(code: string, id: string, theme: 'light' 
       document.body.appendChild(tempContainer);
     }
 
+    const usedIds = [id];
     try {
-      const { svg } = tempContainer
-        ? await mermaid.render(id, code, tempContainer)
-        : await mermaid.render(id, code);
+      let svg: string;
+      try {
+        ({ svg } = tempContainer
+          ? await mermaid.render(id, code, tempContainer)
+          : await mermaid.render(id, code));
+      } catch (firstErr) {
+        const sanitized = sanitizeMermaidForRetry(code);
+        if (!sanitized) throw firstErr;
+        const retryId = `${id}-retry`;
+        usedIds.push(retryId);
+        try {
+          ({ svg } = tempContainer
+            ? await mermaid.render(retryId, sanitized, tempContainer)
+            : await mermaid.render(retryId, sanitized));
+        } catch {
+          throw firstErr;
+        }
+      }
+
       if (mermaidSvgCache.size > 200) {
         const first = mermaidSvgCache.keys().next().value;
         if (first) mermaidSvgCache.delete(first);
@@ -87,7 +127,7 @@ export async function renderMermaidSvg(code: string, id: string, theme: 'light' 
       mermaidSvgCache.set(key, svg);
       return svg;
     } finally {
-      cleanupMermaidTempNodes(id, tempContainer);
+      cleanupMermaidTempNodes(usedIds, tempContainer);
     }
   };
 
