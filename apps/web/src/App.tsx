@@ -282,7 +282,58 @@ export const App: React.FC = () => {
     window.addEventListener('focus', onWindowFocusCheck);
     window.addEventListener('yunshu-open-settings', onOpenSettings);
     window.addEventListener('yunshu-pending-open-files', onPendingOpenFiles);
+    const onLocalEntryRenamed = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          oldPath: string;
+          newPath: string;
+          isDir: boolean;
+          newName?: string;
+          newExt?: string;
+        }>
+      ).detail;
+      if (!detail?.oldPath || !detail?.newPath) return;
+      const normOld = detail.oldPath.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+      const normNewBase = detail.newPath.replace(/[\\/]+$/, '');
+      const sep = detail.newPath.includes('\\') && !detail.newPath.includes('/') ? '\\' : '/';
+
+      setLocalSessionMap((prev) => {
+        let changed = false;
+        const next: Record<string, LocalOnlyFileSession> = {};
+        for (const [k, session] of Object.entries(prev)) {
+          if (!k.startsWith('local:')) {
+            next[k] = session;
+            continue;
+          }
+          const raw = k.slice('local:'.length);
+          const normRaw = raw.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+          const normRawLower = normRaw.toLowerCase();
+          if (normRawLower === normOld) {
+            changed = true;
+            const nextKey = `local:${detail.newPath}`;
+            next[nextKey] = {
+              ...session,
+              localPath: detail.newPath,
+              fileName: detail.newName || session.fileName,
+              ext: typeof detail.newExt === 'string' ? detail.newExt : session.ext,
+            };
+          } else if (detail.isDir && normRawLower.startsWith(`${normOld}/`)) {
+            changed = true;
+            const suffix = normRaw.slice(normOld.length + 1);
+            const mapped = `${normNewBase}${sep}${sep === '\\' ? suffix.replace(/\//g, '\\') : suffix}`;
+            next[`local:${mapped}`] = {
+              ...session,
+              localPath: mapped,
+            };
+          } else {
+            next[k] = session;
+          }
+        }
+        return changed ? next : prev;
+      });
+    };
     window.addEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
+    window.addEventListener('yunshu-local-entry-renamed', onLocalEntryRenamed);
     return () => {
       window.removeEventListener('yunshu-native-file-drop', onNativeDrop);
       window.removeEventListener('yunshu-local-md-changed', onExternalMdChanged);
@@ -290,6 +341,7 @@ export const App: React.FC = () => {
       window.removeEventListener('yunshu-open-settings', onOpenSettings);
       window.removeEventListener('yunshu-pending-open-files', onPendingOpenFiles);
       window.removeEventListener('yunshu-open-local-only-file', onOpenLocalOnly);
+      window.removeEventListener('yunshu-local-entry-renamed', onLocalEntryRenamed);
     };
   }, [user, localOnlyMode, workspaceKey]);
 

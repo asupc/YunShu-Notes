@@ -1873,6 +1873,103 @@ pub fn repair_windows_folder_context_menu() -> Result<FolderContextMenuStatus, S
 }
 
 
+/// 重命名本地工作区内的文件或子目录
+#[tauri::command]
+pub fn rename_local_workspace_entry(path: String, new_name: String) -> Result<LocalDirEntry, String> {
+    let clean_name = new_name.trim();
+    if clean_name.is_empty()
+        || clean_name == "."
+        || clean_name == ".."
+        || clean_name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err("名称不合法，不能包含路径分隔符或特殊字符".to_string());
+    }
+
+    let src = PathBuf::from(&path);
+    if !src.exists() {
+        return Err(format!("目标文件或目录不存在：{path}"));
+    }
+    ensure_path_in_workspace(&src, false)?;
+
+    let parent = src
+        .parent()
+        .ok_or_else(|| "无法解析目标父目录".to_string())?;
+    if ensure_path_in_workspace(parent, false).is_err() {
+        return Err("暂不支持直接重命名已挂载的根目录，请重命名其内部文件或子目录".to_string());
+    }
+
+    let target = parent.join(clean_name);
+    let same_exact = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n == clean_name)
+        .unwrap_or(false);
+
+    if !same_exact {
+        if target.exists() {
+            let same_canonical = match (std::fs::canonicalize(&src), std::fs::canonicalize(&target)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if !same_canonical {
+                return Err(format!("「{clean_name}」已存在"));
+            }
+        }
+        std::fs::rename(&src, &target).map_err(|e| format!("重命名失败：{e}"))?;
+    }
+
+    let final_path = if same_exact { src } else { target };
+    let is_dir = final_path.is_dir();
+    let size = if is_dir {
+        0
+    } else {
+        std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0)
+    };
+    let ext = if is_dir {
+        String::new()
+    } else {
+        extract_file_format_key(&final_path).unwrap_or_default()
+    };
+    let is_text = if is_dir {
+        false
+    } else {
+        sniff_is_text_file(&final_path, &ext, size)
+    };
+
+    Ok(LocalDirEntry {
+        name: clean_name.to_string(),
+        path: normalize_local_path(&final_path),
+        is_dir,
+        ext,
+        is_text,
+        size,
+    })
+}
+
+const SEARCH_EXTRA_IGNORED_DIRS: &[&str] = &[
+    ".venv",
+    "venv",
+    "TestResults",
+    "coverage",
+    ".gradle",
+    ".parcel-cache",
+    ".svelte-kit",
+];
+
+const SKIP_CONTENT_FILENAMES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "cargo.lock",
+    "composer.lock",
+    "poetry.lock",
+    "packages.lock.json",
+];
+
+static ACTIVE_SEARCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalSearchMatchLine {
@@ -1903,6 +2000,41 @@ pub struct LocalWorkspaceSearchResponse {
     pub truncated: bool,
 }
 
+fn should_skip_content_file(name: &str, ext: &str) -> bool {
+    if ext == "map" {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".min.js") || lower.ends_with(".min.css") || lower.ends_with(".d.ts.map") {
+        return true;
+    }
+    SKIP_CONTENT_FILENAMES.contains(&lower.as_str())
+}
+
+#[inline]
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if nlen > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let limit = haystack.len() - nlen;
+    let mut pos = 0usize;
+    while pos <= limit {
+        let rel = haystack[pos..=limit].iter().position(|&b| b == first)?;
+        let idx = pos + rel;
+        if haystack[idx + nlen - 1] == last && haystack[idx..idx + nlen] == *needle {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
 fn build_search_snippet(line: &str, needle: &str, case_sensitive: bool) -> String {
     let trimmed = line.trim();
     let total_chars = trimmed.chars().count();
@@ -1929,7 +2061,67 @@ fn build_search_snippet(line: &str, needle: &str, case_sensitive: bool) -> Strin
     format!("{prefix}{body}{suffix}")
 }
 
-/// 递归搜索已挂载本地目录中的文件名与文本内容，直接返回匹配文件及内容片段
+fn scan_bytes_for_matches(
+    raw: &[u8],
+    haystack: &[u8],
+    needle_bytes: &[u8],
+    needle_str: &str,
+    case_sensitive: bool,
+    max_snippets: usize,
+) -> (usize, Vec<LocalSearchMatchLine>) {
+    let Some(first_match) = find_subslice(haystack, needle_bytes) else {
+        return (0, Vec::new());
+    };
+
+    let mut count = 0usize;
+    let mut snippets = Vec::with_capacity(max_snippets);
+    let mut line_no = 1usize;
+    let mut counted_until = 0usize;
+    let mut search_from = first_match;
+
+    while let Some(rel) = find_subslice(&haystack[search_from..], needle_bytes) {
+        let match_pos = search_from + rel;
+        let line_start = haystack[..match_pos]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let line_end = haystack[match_pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| match_pos + i)
+            .unwrap_or(haystack.len());
+
+        line_no += haystack[counted_until..line_start]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        counted_until = line_start;
+        count += 1;
+
+        if snippets.len() < max_snippets {
+            let raw_slice = if line_end > line_start && raw[line_end - 1] == b'\r' {
+                &raw[line_start..line_end - 1]
+            } else {
+                &raw[line_start..line_end]
+            };
+            let line_text = String::from_utf8_lossy(raw_slice);
+            snippets.push(LocalSearchMatchLine {
+                line: line_no,
+                text: build_search_snippet(&line_text, needle_str, case_sensitive),
+            });
+        }
+
+        if line_end >= haystack.len() {
+            break;
+        }
+        search_from = line_end + 1;
+    }
+
+    (count, snippets)
+}
+
+/// 递归并行搜索已挂载本地目录中的文件名与文本内容，直接返回匹配文件及内容片段
 #[tauri::command]
 pub async fn search_local_workspace(
     roots: Vec<String>,
@@ -1937,6 +2129,9 @@ pub async fn search_local_workspace(
     case_sensitive: Option<bool>,
     max_results: Option<usize>,
 ) -> Result<LocalWorkspaceSearchResponse, String> {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
     let q = query.trim().to_string();
     if q.is_empty() || roots.is_empty() {
         return Ok(LocalWorkspaceSearchResponse {
@@ -1947,19 +2142,30 @@ pub async fn search_local_workspace(
     }
     let cs = case_sensitive.unwrap_or(false);
     let limit = max_results.unwrap_or(120).clamp(1, 300);
+    let my_gen = ACTIVE_SEARCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
 
     tauri::async_runtime::spawn_blocking(move || {
         const MAX_DEPTH: usize = 12;
-        const MAX_SCANNED_FILES: usize = 15_000;
-        const MAX_CONTENT_SEARCH_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_SCANNED_FILES: usize = 20_000;
+        const MAX_CONTENT_SEARCH_BYTES: u64 = 1024 * 1024; // 1 MB
         const MAX_SNIPPETS_PER_FILE: usize = 3;
 
-        let needle = if cs { q.clone() } else { q.to_lowercase() };
-        let mut hits: Vec<LocalSearchFileHit> = Vec::new();
-        let mut scanned_files: usize = 0;
-        let mut truncated = false;
+        struct RootInfo {
+            root_pb: PathBuf,
+            norm_root: String,
+        }
+        struct CandidateFile {
+            root_idx: usize,
+            path: PathBuf,
+            name: String,
+            ext: String,
+            size: u64,
+            is_known_text: bool,
+            is_known_bin: bool,
+        }
 
-        'roots: for root_str in roots {
+        let mut valid_roots: Vec<RootInfo> = Vec::new();
+        for root_str in roots {
             let root_pb = PathBuf::from(&root_str);
             if !root_pb.exists() || !root_pb.is_dir() {
                 continue;
@@ -1968,9 +2174,31 @@ pub async fn search_local_workspace(
                 continue;
             }
             let norm_root = normalize_local_path(&root_pb);
-            let mut stack: Vec<(PathBuf, usize)> = vec![(root_pb.clone(), 0)];
+            valid_roots.push(RootInfo { root_pb, norm_root });
+        }
 
+        if valid_roots.is_empty() {
+            return LocalWorkspaceSearchResponse {
+                hits: Vec::new(),
+                scanned_files: 0,
+                truncated: false,
+            };
+        }
+
+        // Phase 1: 快速收集候选文件（使用 DirEntry::file_type / metadata 避免 Windows 上额外的 stat 系统调用）
+        let mut candidates: Vec<CandidateFile> = Vec::with_capacity(1024);
+        let mut truncated = false;
+
+        'walk: for (root_idx, root_info) in valid_roots.iter().enumerate() {
+            let mut stack: Vec<(PathBuf, usize)> = vec![(root_info.root_pb.clone(), 0)];
             while let Some((dir_pb, depth)) = stack.pop() {
+                if ACTIVE_SEARCH_GEN.load(Ordering::Relaxed) != my_gen {
+                    return LocalWorkspaceSearchResponse {
+                        hits: Vec::new(),
+                        scanned_files: candidates.len(),
+                        truncated: false,
+                    };
+                }
                 if depth > MAX_DEPTH {
                     continue;
                 }
@@ -1979,103 +2207,239 @@ pub async fn search_local_workspace(
                     Err(_) => continue,
                 };
                 for item in read_dir.flatten() {
-                    let p = item.path();
-                    let name = match p.file_name().and_then(|n| n.to_str()) {
-                        Some(s) if !s.is_empty() => s.to_string(),
-                        _ => continue,
-                    };
-                    let meta = match std::fs::symlink_metadata(&p) {
-                        Ok(m) => m,
+                    let ft = match item.file_type() {
+                        Ok(ft) => ft,
                         Err(_) => continue,
                     };
-                    if meta.file_type().is_symlink() {
+                    if ft.is_symlink() {
                         continue;
                     }
-                    if meta.is_dir() {
-                        if IGNORED_DIR_NAMES.contains(&name.as_str()) {
+                    let os_name = item.file_name();
+                    let Some(name_str) = os_name.to_str() else {
+                        continue;
+                    };
+                    if name_str.is_empty() {
+                        continue;
+                    }
+                    if ft.is_dir() {
+                        if IGNORED_DIR_NAMES.contains(&name_str)
+                            || SEARCH_EXTRA_IGNORED_DIRS.contains(&name_str)
+                        {
                             continue;
                         }
                         if depth + 1 <= MAX_DEPTH {
-                            stack.push((p, depth + 1));
+                            stack.push((item.path(), depth + 1));
                         }
                         continue;
                     }
-                    if !meta.is_file() {
+                    if !ft.is_file() {
                         continue;
                     }
 
-                    scanned_files += 1;
-                    if scanned_files > MAX_SCANNED_FILES {
-                        truncated = true;
-                        break 'roots;
-                    }
-
-                    let size = meta.len();
+                    let p = item.path();
+                    let size = item.metadata().map(|m| m.len()).unwrap_or(0);
                     let ext = extract_file_format_key(&p).unwrap_or_default();
-                    let is_text = sniff_is_text_file(&p, &ext, size);
+                    let is_known_text =
+                        TEXT_SYNC_EXTS.contains(&ext.as_str()) || is_custom_format(&ext);
+                    let is_known_bin = !is_known_text && KNOWN_BINARY_EXTS.contains(&ext.as_str());
 
-                    let name_matched = if cs {
-                        name.contains(&needle)
-                    } else {
-                        name.to_lowercase().contains(&needle)
-                    };
+                    candidates.push(CandidateFile {
+                        root_idx,
+                        path: p,
+                        name: name_str.to_string(),
+                        ext,
+                        size,
+                        is_known_text,
+                        is_known_bin,
+                    });
 
-                    let mut content_match_count: usize = 0;
-                    let mut snippets: Vec<LocalSearchMatchLine> = Vec::new();
-
-                    if is_text && size > 0 && size <= MAX_CONTENT_SEARCH_BYTES {
-                        if let Ok(bytes) = std::fs::read(&p) {
-                            let sample_len = bytes.len().min(8192);
-                            if !bytes[..sample_len].contains(&0) {
-                                let text = String::from_utf8_lossy(&bytes);
-                                for (idx, raw_line) in text.lines().enumerate() {
-                                    let matched = if cs {
-                                        raw_line.contains(&needle)
-                                    } else {
-                                        raw_line.to_lowercase().contains(&needle)
-                                    };
-                                    if matched {
-                                        content_match_count += 1;
-                                        if snippets.len() < MAX_SNIPPETS_PER_FILE {
-                                            snippets.push(LocalSearchMatchLine {
-                                                line: idx + 1,
-                                                text: build_search_snippet(raw_line, &needle, cs),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if name_matched || content_match_count > 0 {
-                        let rel = p
-                            .strip_prefix(&root_pb)
-                            .ok()
-                            .map(|r| r.to_string_lossy().replace('\\', "/"))
-                            .unwrap_or_else(|| name.clone());
-                        hits.push(LocalSearchFileHit {
-                            name,
-                            path: normalize_local_path(&p),
-                            root_path: norm_root.clone(),
-                            relative_path: rel,
-                            ext,
-                            is_text,
-                            size,
-                            name_matched,
-                            content_match_count,
-                            snippets,
-                        });
-                        if hits.len() >= limit {
-                            truncated = true;
-                            break 'roots;
-                        }
+                    if candidates.len() >= MAX_SCANNED_FILES {
+                        truncated = true;
+                        break 'walk;
                     }
                 }
             }
         }
 
-        hits.sort_by(|a, b| {
+        let scanned_files = candidates.len();
+        if scanned_files == 0 || ACTIVE_SEARCH_GEN.load(Ordering::Relaxed) != my_gen {
+            return LocalWorkspaceSearchResponse {
+                hits: Vec::new(),
+                scanned_files,
+                truncated,
+            };
+        }
+
+        // Phase 2: 多线程并行检索（每线程复用读写缓冲区 + 无分配字节预扫描 + 命中上限提前终止）
+        let needle_str = if cs { q.clone() } else { q.to_lowercase() };
+        let has_non_ascii_cased = !cs
+            && q.chars()
+                .any(|c| !c.is_ascii() && (c.is_uppercase() || c.is_lowercase()));
+        let needs_ascii_fold = !cs && !has_non_ascii_cased && q.bytes().any(|b| b.is_ascii_alphabetic());
+        let needle_bytes = needle_str.as_bytes();
+
+        let next_idx = AtomicUsize::new(0);
+        let hit_count = AtomicUsize::new(0);
+        let limit_reached = AtomicBool::new(false);
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .min(scanned_files.max(1));
+
+        let all_hits_mutex: Mutex<Vec<LocalSearchFileHit>> = Mutex::new(Vec::new());
+
+        std::thread::scope(|scope| {
+            let candidates_ref = &candidates;
+            let roots_ref = &valid_roots;
+            let needle_str_ref = &needle_str;
+            let next_idx_ref = &next_idx;
+            let hit_count_ref = &hit_count;
+            let limit_reached_ref = &limit_reached;
+            let all_hits_ref = &all_hits_mutex;
+
+            for _ in 0..worker_count {
+                scope.spawn(move || {
+                    let mut raw_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+                    let mut lower_buf: Vec<u8> = Vec::new();
+                    let mut local_hits: Vec<LocalSearchFileHit> = Vec::new();
+
+                    loop {
+                        if limit_reached_ref.load(Ordering::Relaxed)
+                            || ACTIVE_SEARCH_GEN.load(Ordering::Relaxed) != my_gen
+                        {
+                            break;
+                        }
+                        let start = next_idx_ref.fetch_add(32, Ordering::Relaxed);
+                        if start >= candidates_ref.len() {
+                            break;
+                        }
+                        let end = (start + 32).min(candidates_ref.len());
+
+                        for cand in &candidates_ref[start..end] {
+                            if limit_reached_ref.load(Ordering::Relaxed)
+                                || ACTIVE_SEARCH_GEN.load(Ordering::Relaxed) != my_gen
+                            {
+                                break;
+                            }
+
+                            let name_matched = if cs {
+                                cand.name.contains(needle_str_ref.as_str())
+                            } else {
+                                cand.name.to_lowercase().contains(needle_str_ref.as_str())
+                            };
+
+                            let mut is_text = cand.is_known_text;
+                            let mut content_match_count = 0usize;
+                            let mut snippets: Vec<LocalSearchMatchLine> = Vec::new();
+
+                            let can_read_content = !cand.is_known_bin
+                                && cand.size > 0
+                                && cand.size <= MAX_CONTENT_SEARCH_BYTES
+                                && !should_skip_content_file(&cand.name, &cand.ext);
+
+                            if can_read_content {
+                                raw_buf.clear();
+                                if let Ok(mut f) = std::fs::File::open(&cand.path) {
+                                    if f.read_to_end(&mut raw_buf).is_ok() && !raw_buf.is_empty() {
+                                        let sample_len = raw_buf.len().min(4096);
+                                        if !raw_buf[..sample_len].contains(&0) {
+                                            is_text = true;
+                                            if !has_non_ascii_cased {
+                                                let hay: &[u8] = if needs_ascii_fold {
+                                                    lower_buf.clear();
+                                                    lower_buf.extend_from_slice(&raw_buf);
+                                                    for b in &mut lower_buf {
+                                                        *b = b.to_ascii_lowercase();
+                                                    }
+                                                    &lower_buf
+                                                } else {
+                                                    &raw_buf
+                                                };
+                                                let (cnt, snips) = scan_bytes_for_matches(
+                                                    &raw_buf,
+                                                    hay,
+                                                    needle_bytes,
+                                                    needle_str_ref,
+                                                    cs,
+                                                    MAX_SNIPPETS_PER_FILE,
+                                                );
+                                                content_match_count = cnt;
+                                                snippets = snips;
+                                            } else {
+                                                let text = String::from_utf8_lossy(&raw_buf);
+                                                let lower_all = text.to_lowercase();
+                                                if lower_all.contains(needle_str_ref.as_str()) {
+                                                    for (idx, raw_line) in text.lines().enumerate() {
+                                                        if raw_line
+                                                            .to_lowercase()
+                                                            .contains(needle_str_ref.as_str())
+                                                        {
+                                                            content_match_count += 1;
+                                                            if snippets.len() < MAX_SNIPPETS_PER_FILE {
+                                                                snippets.push(LocalSearchMatchLine {
+                                                                    line: idx + 1,
+                                                                    text: build_search_snippet(
+                                                                        raw_line,
+                                                                        needle_str_ref,
+                                                                        false,
+                                                                    ),
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if !cand.is_known_bin && cand.size == 0 {
+                                is_text = true;
+                            }
+
+                            if name_matched || content_match_count > 0 {
+                                let root_info = &roots_ref[cand.root_idx];
+                                let rel = cand
+                                    .path
+                                    .strip_prefix(&root_info.root_pb)
+                                    .ok()
+                                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                                    .unwrap_or_else(|| cand.name.clone());
+                                local_hits.push(LocalSearchFileHit {
+                                    name: cand.name.clone(),
+                                    path: normalize_local_path(&cand.path),
+                                    root_path: root_info.norm_root.clone(),
+                                    relative_path: rel,
+                                    ext: cand.ext.clone(),
+                                    is_text,
+                                    size: cand.size,
+                                    name_matched,
+                                    content_match_count,
+                                    snippets,
+                                });
+                                let prev = hit_count_ref.fetch_add(1, Ordering::Relaxed);
+                                if prev + 1 >= limit {
+                                    limit_reached_ref.store(true, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if !local_hits.is_empty() {
+                        if let Ok(mut guard) = all_hits_ref.lock() {
+                            guard.extend(local_hits);
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut all_hits = all_hits_mutex.into_inner().unwrap_or_default();
+        if limit_reached.load(Ordering::Relaxed) {
+            truncated = true;
+        }
+
+        all_hits.sort_by(|a, b| {
             let score_a: u8 = if a.name_matched && a.content_match_count > 0 {
                 3
             } else if a.name_matched {
@@ -2095,9 +2459,10 @@ pub async fn search_local_workspace(
                 .then_with(|| b.content_match_count.cmp(&a.content_match_count))
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
+        all_hits.truncate(limit);
 
         LocalWorkspaceSearchResponse {
-            hits,
+            hits: all_hits,
             scanned_files,
             truncated,
         }

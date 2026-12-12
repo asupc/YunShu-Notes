@@ -410,6 +410,13 @@ interface AppState {
   closeRightTabs: (id: string) => void;
   registerLocalOpenedFile: (entry: Omit<LocalOpenedFileEntry, 'id' | 'openedAt'>) => LocalOpenedFileEntry;
   removeLocalOpenedFile: (localPath: string) => void;
+  renameLocalPathRefs: (
+    oldPath: string,
+    newPath: string,
+    isDir: boolean,
+    newName?: string,
+    newExt?: string
+  ) => void;
   clearLocalOpenedFiles: () => void;
   togglePinTab: (id: string) => void;
   reorderTabs: (fromId: string, toId: string) => void;
@@ -1793,6 +1800,87 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ localOpenedFiles: nextList });
     if (get().openTabIds.includes(targetId)) {
       get().closeTab(targetId);
+    }
+  },
+
+  renameLocalPathRefs: (oldPath, newPath, isDir, newName, newExt) => {
+    const wk = get().workspaceKey;
+    const normOld = oldPath.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+    const normNewBase = newPath.replace(/[\\/]+$/, '');
+    const sep = newPath.includes('\\') && !newPath.includes('/') ? '\\' : '/';
+
+    const remapLocalPath = (p: string): string => {
+      const normP = p.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+      const normPLower = normP.toLowerCase();
+      if (normPLower === normOld) return newPath;
+      if (isDir && normPLower.startsWith(`${normOld}/`)) {
+        const suffix = normP.slice(normOld.length + 1);
+        const joinedSuffix = sep === '\\' ? suffix.replace(/\//g, '\\') : suffix;
+        return `${normNewBase}${sep}${joinedSuffix}`;
+      }
+      return p;
+    };
+
+    const remapTabId = (tid: string): string => {
+      if (!tid.startsWith('local:')) return tid;
+      const raw = tid.slice('local:'.length);
+      const mapped = remapLocalPath(raw);
+      return mapped === raw ? tid : `local:${mapped}`;
+    };
+
+    const dedupe = (ids: string[]): string[] => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const id of ids) {
+        if (!seen.has(id)) {
+          seen.add(id);
+          out.push(id);
+        }
+      }
+      return out;
+    };
+
+    const prevTabs = get().openTabIds;
+    const nextTabs = dedupe(prevTabs.map(remapTabId));
+    const prevPinned = get().pinnedTabIds;
+    const nextPinned = dedupe(prevPinned.map(remapTabId));
+    const prevActive = get().activeNodeId;
+    const nextActive = prevActive ? remapTabId(prevActive) : null;
+
+    const prevOpened = get().localOpenedFiles;
+    let openedChanged = false;
+    const nextOpened = prevOpened.map((item) => {
+      const mapped = remapLocalPath(item.localPath);
+      if (mapped === item.localPath) return item;
+      openedChanged = true;
+      const isDirect = item.localPath.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase() === normOld;
+      return {
+        ...item,
+        id: `local:${mapped}`,
+        localPath: mapped,
+        fileName: isDirect && newName ? newName : item.fileName,
+        ext: isDirect && typeof newExt === 'string' ? newExt : item.ext,
+      };
+    });
+
+    const tabsChanged =
+      nextTabs.length !== prevTabs.length || nextTabs.some((t, i) => t !== prevTabs[i]);
+    const pinnedChanged =
+      nextPinned.length !== prevPinned.length || nextPinned.some((t, i) => t !== prevPinned[i]);
+    const activeChanged = nextActive !== prevActive;
+
+    if (tabsChanged) setScopedOpenTabs(wk, nextTabs);
+    if (pinnedChanged) setScopedPinnedTabs(wk, nextPinned);
+    if (activeChanged) setScopedLastActive(wk, nextActive);
+    if (openedChanged) saveLocalOpenedFiles(nextOpened);
+
+    if (tabsChanged || pinnedChanged || activeChanged || openedChanged) {
+      set({
+        ...(tabsChanged ? { openTabIds: nextTabs } : {}),
+        ...(pinnedChanged ? { pinnedTabIds: nextPinned } : {}),
+        ...(activeChanged ? { activeNodeId: nextActive } : {}),
+        ...(openedChanged ? { localOpenedFiles: nextOpened } : {}),
+      });
     }
   },
 

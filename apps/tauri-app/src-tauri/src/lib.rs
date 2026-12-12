@@ -134,7 +134,8 @@ pub fn run() {
             file_assoc::create_local_workspace_entry,
             file_assoc::reveal_local_path_in_explorer,
             file_assoc::open_local_file_with_system_default,
-            file_assoc::search_local_workspace
+            file_assoc::search_local_workspace,
+            file_assoc::rename_local_workspace_entry
         ])
         .run(tauri::generate_context!())
         .expect("启动云树笔记桌面端时发生异常");

@@ -10,6 +10,7 @@ import {
   Folder,
   FolderOpen,
   Loader2,
+  Pencil,
   RefreshCw,
   Search,
   X,
@@ -100,6 +101,17 @@ function getFolderDisplayName(folderPath: string): string {
   return cleaned.split(/[\\/]/).pop() || cleaned;
 }
 
+function getParentDirPath(targetPath: string): string | null {
+  const cleaned = targetPath.replace(/[\\/]+$/, '');
+  const idx = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (idx <= 0) return null;
+  return cleaned.slice(0, idx);
+}
+
+function normalizePathKey(p: string): string {
+  return p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+}
+
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -165,12 +177,23 @@ export const LocalFolderExplorer: React.FC = () => {
   const childrenMapRef = useRef(childrenMap);
   childrenMapRef.current = childrenMap;
 
+  // 行内重命名状态（支持 F2 快捷键与右键菜单触发）
+  const [renamingTarget, setRenamingTarget] = useState<{
+    path: string;
+    name: string;
+    isDir: boolean;
+  } | null>(null);
+  const [renamingValue, setRenamingValue] = useState('');
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameSubmittingRef = useRef(false);
+
   const [dirContextMenu, setDirContextMenu] = useState<{
     x: number;
     y: number;
     path: string;
     name: string;
     isDir: boolean;
+    isRoot?: boolean;
     canOpen?: boolean;
     isActive?: boolean;
     entry?: LocalDirEntry;
@@ -178,10 +201,18 @@ export const LocalFolderExplorer: React.FC = () => {
   const [picking, setPicking] = useState(false);
 
   const isPathEqualOrUnder = (candidate: string, base: string): boolean => {
-    const c = candidate.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
-    const b = base.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+    const c = normalizePathKey(candidate);
+    const b = normalizePathKey(base);
     return c === b || c.startsWith(`${b}/`);
   };
+
+  const isMountedRoot = useCallback(
+    (targetPath: string): boolean => {
+      const key = normalizePathKey(targetPath);
+      return folders.some((f) => normalizePathKey(f) === key);
+    },
+    [folders]
+  );
 
   const loadDir = useCallback(
     async (dirPath: string, opts?: { silentError?: boolean }): Promise<boolean> => {
@@ -206,6 +237,239 @@ export const LocalFolderExplorer: React.FC = () => {
     },
     [showTip]
   );
+
+  const startInlineRename = useCallback(
+    (target: { path: string; name: string; isDir: boolean }) => {
+      if (!isTauriRuntime()) {
+        showTip('重命名本地文件仅支持云树笔记桌面端', 'error');
+        return;
+      }
+      if (isMountedRoot(target.path)) {
+        showTip('暂不支持直接重命名已挂载的根目录', 'error');
+        return;
+      }
+      renameSubmittingRef.current = false;
+      setRenamingTarget(target);
+      setRenamingValue(target.name);
+    },
+    [isMountedRoot, showTip]
+  );
+
+  const cancelInlineRename = useCallback(() => {
+    renameSubmittingRef.current = false;
+    setRenamingTarget(null);
+    setRenamingValue('');
+  }, []);
+
+  const commitInlineRename = useCallback(async () => {
+    if (!renamingTarget || renameSubmittingRef.current) return;
+    const target = renamingTarget;
+    const nextName = renamingValue.trim();
+
+    if (!nextName || nextName === target.name) {
+      cancelInlineRename();
+      return;
+    }
+    if (/[\\/:*?"<>|]/.test(nextName) || nextName === '.' || nextName === '..') {
+      showTip('文件名不能包含 \\ / : * ? " < > | 等非法字符', 'error');
+      cancelInlineRename();
+      return;
+    }
+
+    renameSubmittingRef.current = true;
+    try {
+      const renamed = await tauriInvoke<LocalDirEntry>('rename_local_workspace_entry', {
+        path: target.path,
+        newName: nextName,
+      });
+      const oldPath = target.path;
+      const newPath = renamed.path;
+      const normOld = normalizePathKey(oldPath);
+      const normNewBase = newPath.replace(/[\\/]+$/, '');
+      const sep = newPath.includes('\\') && !newPath.includes('/') ? '\\' : '/';
+
+      const remapPath = (p: string): string => {
+        const normP = p.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+        const normPLower = normP.toLowerCase();
+        if (normPLower === normOld) return newPath;
+        if (renamed.isDir && normPLower.startsWith(`${normOld}/`)) {
+          const suffix = normP.slice(normOld.length + 1);
+          return `${normNewBase}${sep}${sep === '\\' ? suffix.replace(/\//g, '\\') : suffix}`;
+        }
+        return p;
+      };
+
+      if (renamed.isDir) {
+        setSelectedDir(newPath);
+        setSelectedFilePath(null);
+        setExpandedDirs((prev) => {
+          let changed = false;
+          const next = new Set<string>();
+          for (const d of prev) {
+            const mapped = remapPath(d);
+            if (mapped !== d) changed = true;
+            next.add(mapped);
+          }
+          return changed ? next : prev;
+        });
+        setChildrenMap((prev) => {
+          let changed = false;
+          const next: Record<string, LocalDirEntry[]> = {};
+          for (const [k, entries] of Object.entries(prev)) {
+            const mappedKey = remapPath(k);
+            if (mappedKey !== k) {
+              changed = true;
+              autoLoadedDirsRef.current.delete(k);
+              autoLoadedDirsRef.current.add(mappedKey);
+              next[mappedKey] = entries.map((item) => ({
+                ...item,
+                path: remapPath(item.path),
+              }));
+            } else {
+              next[k] = entries;
+            }
+          }
+          return changed ? next : prev;
+        });
+      } else {
+        setSelectedFilePath(newPath);
+        setSelectedDir(null);
+      }
+
+      // 更新搜索结果中的当前命中条目，避免列表闪烁
+      setSearchResult((prev) => {
+        if (!prev) return prev;
+        let changed = false;
+        const nextHits = prev.hits.map((hit) => {
+          const mapped = remapPath(hit.path);
+          if (mapped === hit.path) return hit;
+          changed = true;
+          const isDirect = normalizePathKey(hit.path) === normOld;
+          const normRoot = hit.rootPath.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+          const normMapped = mapped.replace(/\\/g, '/');
+          const rel =
+            normRoot && normMapped.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)
+              ? normMapped.slice(normRoot.length + 1)
+              : isDirect
+              ? renamed.name
+              : hit.relativePath;
+          return {
+            ...hit,
+            path: mapped,
+            name: isDirect ? renamed.name : hit.name,
+            ext: isDirect ? renamed.ext : hit.ext,
+            isText: isDirect ? renamed.isText : hit.isText,
+            relativePath: rel,
+          };
+        });
+        return changed ? { ...prev, hits: nextHits } : prev;
+      });
+
+      // 重新加载父目录以保证排序与磁盘完全同步
+      const parentDir = getParentDirPath(newPath) ?? getParentDirPath(oldPath);
+      if (parentDir) {
+        const matchedParentKey =
+          Object.keys(childrenMapRef.current).find(
+            (k) => normalizePathKey(k) === normalizePathKey(parentDir)
+          ) ?? parentDir;
+        void loadDir(matchedParentKey, { silentError: true });
+      }
+
+      // 同步已打开标签页、最近打开记录与编辑器当前会话路径
+      useAppStore
+        .getState()
+        .renameLocalPathRefs(oldPath, newPath, renamed.isDir, renamed.name, renamed.ext);
+      window.dispatchEvent(
+        new CustomEvent('yunshu-local-entry-renamed', {
+          detail: {
+            oldPath,
+            newPath,
+            isDir: renamed.isDir,
+            newName: renamed.name,
+            newExt: renamed.ext,
+          },
+        })
+      );
+
+      showTip(`已重命名为「${renamed.name}」`);
+    } catch (err) {
+      showTip(err instanceof Error ? err.message : '重命名失败', 'error');
+    } finally {
+      cancelInlineRename();
+    }
+  }, [renamingTarget, renamingValue, cancelInlineRename, loadDir, showTip]);
+
+  // 行内重命名输入框自动聚焦，文件默认仅选中扩展名前的主文件名
+  useEffect(() => {
+    if (!renamingTarget) return;
+    const frame = requestAnimationFrame(() => {
+      const input = renameInputRef.current;
+      if (!input) return;
+      input.focus();
+      const name = renamingTarget.name;
+      if (!renamingTarget.isDir) {
+        const dotIdx = name.lastIndexOf('.');
+        if (dotIdx > 0) {
+          input.setSelectionRange(0, dotIdx);
+        } else {
+          input.select();
+        }
+      } else {
+        input.select();
+      }
+      input.scrollIntoView({ block: 'nearest' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [renamingTarget]);
+
+  // F2 快捷键直接行内重命名当前选中的本地文件或子目录
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'F2') return;
+      if (renamingTarget) return;
+      const el = document.activeElement as HTMLElement | null;
+      const inInput =
+        el &&
+        (el.tagName === 'INPUT' ||
+          el.tagName === 'TEXTAREA' ||
+          el.isContentEditable ||
+          Boolean(el.closest('.ProseMirror')));
+      if (inInput) return;
+
+      const state = useAppStore.getState();
+      if (!state.localNavActive) return;
+
+      let target: { path: string; name: string; isDir: boolean } | null = null;
+      if (selectedFilePath) {
+        target = {
+          path: selectedFilePath,
+          name: getFolderDisplayName(selectedFilePath),
+          isDir: false,
+        };
+      } else if (selectedDir) {
+        target = {
+          path: selectedDir,
+          name: getFolderDisplayName(selectedDir),
+          isDir: true,
+        };
+      } else if (!state.homeVisible && state.activeNodeId?.startsWith('local:')) {
+        const activePath = state.activeNodeId.slice('local:'.length);
+        if (activePath && folders.some((f) => isPathEqualOrUnder(activePath, f))) {
+          target = {
+            path: activePath,
+            name: getFolderDisplayName(activePath),
+            isDir: false,
+          };
+        }
+      }
+
+      if (!target) return;
+      e.preventDefault();
+      startInlineRename(target);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [renamingTarget, selectedFilePath, selectedDir, folders, startInlineRename]);
 
   const refreshDirTree = useCallback(
     async (targetDir: string) => {
@@ -366,7 +630,7 @@ export const LocalFolderExplorer: React.FC = () => {
           setSearchResult(buildFallbackSearch(q, caseSensitive));
           setSearching(false);
         });
-    }, 220);
+    }, 120);
 
     return () => {
       window.clearTimeout(timer);
@@ -390,6 +654,7 @@ export const LocalFolderExplorer: React.FC = () => {
       });
       setExpandedDirs((prev) => new Set(prev).add(picked));
       setSelectedDir(picked);
+      setSelectedFilePath(null);
       await loadDir(picked);
       showTip(`已打开本地目录「${getFolderDisplayName(picked)}」`);
     } catch (err) {
@@ -428,6 +693,7 @@ export const LocalFolderExplorer: React.FC = () => {
 
   const toggleDir = (dirPath: string) => {
     setSelectedDir(dirPath);
+    setSelectedFilePath(null);
     setExpandedDirs((prev) => {
       const next = new Set(prev);
       if (next.has(dirPath)) {
@@ -456,11 +722,17 @@ export const LocalFolderExplorer: React.FC = () => {
     };
   }, [dirContextMenu]);
 
-  const openDirContextMenu = (e: React.MouseEvent, targetPath: string, name: string) => {
+  const openDirContextMenu = (
+    e: React.MouseEvent,
+    targetPath: string,
+    name: string,
+    isRoot = false
+  ) => {
     e.preventDefault();
     e.stopPropagation();
     setSelectedDir(targetPath);
-    setDirContextMenu({ x: e.clientX, y: e.clientY, path: targetPath, name, isDir: true });
+    setSelectedFilePath(null);
+    setDirContextMenu({ x: e.clientX, y: e.clientY, path: targetPath, name, isDir: true, isRoot });
   };
 
   const openFileContextMenu = (
@@ -542,6 +814,29 @@ export const LocalFolderExplorer: React.FC = () => {
     return <FileText className="w-4 h-4 text-slate-500 shrink-0" />;
   };
 
+  const renderInlineRenameInput = () => (
+    <input
+      ref={renameInputRef}
+      type="text"
+      value={renamingValue}
+      onChange={(e) => setRenamingValue(e.target.value)}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          void commitInlineRename();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelInlineRename();
+        }
+      }}
+      onBlur={() => void commitInlineRename()}
+      className="flex-1 min-w-0 px-1.5 py-0.5 text-[13px] rounded border border-blue-500 bg-white dark:bg-black text-slate-900 dark:text-slate-100 outline-none"
+    />
+  );
+
   const renderSearchResults = (): React.ReactNode => {
     const hits = searchResult?.hits ?? [];
 
@@ -573,6 +868,9 @@ export const LocalFolderExplorer: React.FC = () => {
               const isActive = !homeVisible && activeNodeId === tabId;
               const canOpen = hit.isText || hit.ext === 'pdf';
               const isSelectedExternal = !canOpen && selectedFilePath === hit.path;
+              const isRenaming =
+                renamingTarget !== null &&
+                normalizePathKey(renamingTarget.path) === normalizePathKey(hit.path);
               const entryObj: LocalDirEntry = {
                 name: hit.name,
                 path: hit.path,
@@ -586,12 +884,14 @@ export const LocalFolderExplorer: React.FC = () => {
                 <div
                   key={hit.path}
                   onClick={() => {
+                    if (isRenaming) return;
                     setSelectedFilePath(hit.path);
                     setSelectedDir(null);
                     if (!canOpen) return;
                     void openLocalWorkspaceFileFromDisk(hit.path, { registerInRecent: false });
                   }}
                   onDoubleClick={() => {
+                    if (isRenaming) return;
                     if (!canOpen) {
                       void openWithSystemApp(entryObj);
                     }
@@ -610,40 +910,46 @@ export const LocalFolderExplorer: React.FC = () => {
                 >
                   <div className="flex items-center gap-1.5 min-w-0">
                     {renderFileIcon(hit.ext, hit.isText)}
-                    <span
-                      className={`truncate flex-1 min-w-0 text-[13px] ${
-                        isActive ? 'font-semibold' : 'font-medium'
-                      }`}
-                    >
-                      {hit.nameMatched
-                        ? highlightMatch(hit.name, trimmedQuery, caseSensitive)
-                        : hit.name}
-                    </span>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {hit.nameMatched && (
-                        <span className="px-1 py-0.5 rounded text-[10px] leading-none bg-blue-100/90 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300">
-                          文件名
-                        </span>
-                      )}
-                      {hit.contentMatchCount > 0 && (
-                        <span className="px-1 py-0.5 rounded text-[10px] leading-none bg-amber-100/90 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300">
-                          {hit.contentMatchCount} 处
-                        </span>
-                      )}
-                      {!canOpen && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void openWithSystemApp(entryObj);
-                          }}
-                          className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500 dark:text-slate-300 transition-opacity"
-                          title="使用本地软件打开"
+                    {isRenaming ? (
+                      renderInlineRenameInput()
+                    ) : (
+                      <>
+                        <span
+                          className={`truncate flex-1 min-w-0 text-[13px] ${
+                            isActive ? 'font-semibold' : 'font-medium'
+                          }`}
                         >
-                          <ExternalLink className="w-3 h-3" />
-                        </button>
-                      )}
-                    </div>
+                          {hit.nameMatched
+                            ? highlightMatch(hit.name, trimmedQuery, caseSensitive)
+                            : hit.name}
+                        </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {hit.nameMatched && (
+                            <span className="px-1 py-0.5 rounded text-[10px] leading-none bg-blue-100/90 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300">
+                              文件名
+                            </span>
+                          )}
+                          {hit.contentMatchCount > 0 && (
+                            <span className="px-1 py-0.5 rounded text-[10px] leading-none bg-amber-100/90 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300">
+                              {hit.contentMatchCount} 处
+                            </span>
+                          )}
+                          {!canOpen && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void openWithSystemApp(entryObj);
+                              }}
+                              className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500 dark:text-slate-300 transition-opacity"
+                              title="使用本地软件打开"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
 
                   <div className="pl-[22px] text-[11px] text-slate-400 dark:text-slate-500 truncate">
@@ -691,14 +997,21 @@ export const LocalFolderExplorer: React.FC = () => {
     return (
       <>
         {items.map((entry) => {
+          const isRenaming =
+            renamingTarget !== null &&
+            normalizePathKey(renamingTarget.path) === normalizePathKey(entry.path);
+
           if (entry.isDir) {
             const isOpen = expandedDirs.has(entry.path);
             const isSel = selectedDir === entry.path;
             return (
               <div key={entry.path}>
                 <div
-                  onClick={() => toggleDir(entry.path)}
-                  onContextMenu={(e) => openDirContextMenu(e, entry.path, entry.name)}
+                  onClick={() => {
+                    if (isRenaming) return;
+                    toggleDir(entry.path);
+                  }}
+                  onContextMenu={(e) => openDirContextMenu(e, entry.path, entry.name, false)}
                   style={{ paddingLeft: `${depth * 16 + 10}px` }}
                   title={entry.path}
                   className={`group relative flex items-center gap-1.5 py-1.5 text-[13.5px] pr-2 cursor-pointer rounded-md select-none transition-colors overflow-hidden ${
@@ -719,7 +1032,11 @@ export const LocalFolderExplorer: React.FC = () => {
                   ) : (
                     <Folder className="w-4 h-4 text-slate-500 shrink-0" />
                   )}
-                  <span className="truncate flex-1 min-w-0">{entry.name}</span>
+                  {isRenaming ? (
+                    renderInlineRenameInput()
+                  ) : (
+                    <span className="truncate flex-1 min-w-0">{entry.name}</span>
+                  )}
                 </div>
                 {isOpen && renderEntries(entry.path, depth + 1)}
               </div>
@@ -735,6 +1052,7 @@ export const LocalFolderExplorer: React.FC = () => {
             <div
               key={entry.path}
               onClick={() => {
+                if (isRenaming) return;
                 setSelectedFilePath(entry.path);
                 setSelectedDir(null);
                 if (!canOpen) return;
@@ -742,6 +1060,7 @@ export const LocalFolderExplorer: React.FC = () => {
               }}
               onContextMenu={(e) => openFileContextMenu(e, entry, canOpen, isActive)}
               onDoubleClick={() => {
+                if (isRenaming) return;
                 if (!canOpen) {
                   void openWithSystemApp(entry);
                 }
@@ -760,19 +1079,25 @@ export const LocalFolderExplorer: React.FC = () => {
             >
               <span className="w-4 h-4 shrink-0" />
               {renderFileIcon(entry.ext, entry.isText)}
-              <span className="truncate flex-1 min-w-0">{entry.name}</span>
-              {!canOpen && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void openWithSystemApp(entry);
-                  }}
-                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500 dark:text-slate-300 shrink-0 transition-opacity"
-                  title="使用本地软件打开"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                </button>
+              {isRenaming ? (
+                renderInlineRenameInput()
+              ) : (
+                <>
+                  <span className="truncate flex-1 min-w-0">{entry.name}</span>
+                  {!canOpen && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openWithSystemApp(entry);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500 dark:text-slate-300 shrink-0 transition-opacity"
+                      title="使用本地软件打开"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                    </button>
+                  )}
+                </>
               )}
             </div>
           );
@@ -873,7 +1198,7 @@ export const LocalFolderExplorer: React.FC = () => {
               <div key={dirPath}>
                 <div
                   onClick={() => toggleDir(dirPath)}
-                  onContextMenu={(e) => openDirContextMenu(e, dirPath, rootName)}
+                  onContextMenu={(e) => openDirContextMenu(e, dirPath, rootName, true)}
                   style={{ paddingLeft: '10px' }}
                   title={dirPath}
                   className={`group relative flex items-center gap-1.5 py-1.5 text-[13.5px] pr-2 cursor-pointer rounded-md select-none transition-colors overflow-hidden ${
@@ -946,12 +1271,33 @@ export const LocalFolderExplorer: React.FC = () => {
         <div
           style={{
             left: `${Math.min(dirContextMenu.x, window.innerWidth - 210)}px`,
-            top: `${Math.min(dirContextMenu.y, window.innerHeight - 110)}px`,
+            top: `${Math.min(dirContextMenu.y, window.innerHeight - 140)}px`,
           }}
           onClick={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}
           className="fixed z-50 min-w-[190px] py-1 rounded-lg bg-white dark:bg-neutral-950 border border-slate-200 dark:border-neutral-800 shadow-xl text-xs text-slate-700 dark:text-slate-200"
         >
+          {!dirContextMenu.isRoot && (
+            <button
+              type="button"
+              onClick={() => {
+                const target = {
+                  path: dirContextMenu.path,
+                  name: dirContextMenu.name,
+                  isDir: dirContextMenu.isDir,
+                };
+                setDirContextMenu(null);
+                startInlineRename(target);
+              }}
+              className="w-full px-3 py-1.5 flex items-center justify-between gap-2 hover:bg-slate-100 dark:hover:bg-neutral-900 text-left"
+            >
+              <span className="flex items-center gap-2">
+                <Pencil className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                <span>重命名</span>
+              </span>
+              <kbd className="text-[10px] text-slate-400">F2</kbd>
+            </button>
+          )}
           {!isPureLocal && !dirContextMenu.isDir && dirContextMenu.canOpen && (
             <button
               type="button"
