@@ -27,6 +27,7 @@ import {
 import { useAppStore } from '../store/useAppStore';
 import { MoveNodeDialog, type MoveFolderOption } from './AppDialog';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
+import { openReferencedMarkdownLink } from '../lib/markdownLinkNav';
 import { DocumentFindBar } from './DocumentFindBar';
 import {
   MarkdownPreviewPane,
@@ -495,6 +496,9 @@ export const LocalTextEditor: React.FC<Props> = ({ session, onPromotedToCloud })
                       setDirty(true);
                     }}
                     onSave={() => void handleSaveLocal()}
+                    onCtrlClickLink={(href) => {
+                      void openReferencedMarkdownLink(href, session.localPath);
+                    }}
                     statusText={saving ? '保存中...' : dirty ? '未保存 (Ctrl+S)' : undefined}
                   />
                 </div>

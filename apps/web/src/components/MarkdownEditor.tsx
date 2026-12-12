@@ -48,6 +48,7 @@ import { useAppStore } from '../store/useAppStore';
 import { formatFileSize } from './FileAttachmentExtension';
 import { isCodeOrPlainTextFileName, loadAppSettings } from '../lib/appSettings';
 import { handleYunshuUri } from '../lib/deepLink';
+import { extractMarkdownLinkAtColumn, isReferencedDocHref, openReferencedMarkdownLink } from '../lib/markdownLinkNav';
 import { CodeMirrorEditor } from './CodeMirrorEditor';
 import { buildDocumentFindRegExp, DocumentFindBar, type FindMatchOptions } from './DocumentFindBar';
 import { KnowledgeFooterBar } from './KnowledgeFooterBar';
@@ -1219,6 +1220,15 @@ ${bodyHtml}
     if (/^https?:\/\//i.test(href)) {
       e.preventDefault();
       window.open(href, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (isReferencedDocHref(href)) {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) {
+        void openReferencedMarkdownLink(href, localLink?.localPath);
+      } else {
+        showTip('按住 Ctrl + 左键打开引用的文档');
+      }
     }
   };
 
@@ -1736,6 +1746,20 @@ ${bodyHtml}
                 <textarea
                   ref={textareaRef}
                   value={markdown}
+                  onClick={(e) => {
+                    if (!(e.ctrlKey || e.metaKey)) return;
+                    const ta = e.currentTarget;
+                    const pos = ta.selectionStart ?? 0;
+                    const text = ta.value;
+                    const lineStart = text.lastIndexOf('\n', Math.max(0, pos - 1)) + 1;
+                    const nextNl = text.indexOf('\n', pos);
+                    const lineEnd = nextNl === -1 ? text.length : nextNl;
+                    const href = extractMarkdownLinkAtColumn(text.slice(lineStart, lineEnd), pos - lineStart);
+                    if (href) {
+                      e.preventDefault();
+                      void openReferencedMarkdownLink(href, localLink?.localPath);
+                    }
+                  }}
                   onChange={(e) => {
                     const next = e.target.value;
                     setMarkdown(next);

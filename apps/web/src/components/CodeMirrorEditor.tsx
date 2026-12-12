@@ -40,6 +40,7 @@ import {
   loadCodeMirrorLanguage,
   MANUAL_LANGUAGE_OPTIONS,
 } from '../lib/codeMirrorLang';
+import { extractMarkdownLinkAtColumn } from '../lib/markdownLinkNav';
 import { useAppStore } from '../store/useAppStore';
 
 interface Props {
@@ -47,6 +48,7 @@ interface Props {
   fileName: string;
   onChange: (nextValue: string) => void;
   onSave?: () => void;
+  onCtrlClickLink?: (href: string) => void;
   readOnly?: boolean;
   statusText?: string;
 }
@@ -197,7 +199,7 @@ const pureBlackDarkTheme = [
   ),
 ];
 
-export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, onSave, readOnly = false, statusText }) => {
+export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, onSave, onCtrlClickLink, readOnly = false, statusText }) => {
   const theme = useAppStore((s) => s.theme);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -211,8 +213,10 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
   const tabCompartmentRef = useRef(new Compartment());
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSave);
+  const onCtrlClickLinkRef = useRef(onCtrlClickLink);
   onChangeRef.current = onChange;
   onSaveRef.current = onSave;
+  onCtrlClickLinkRef.current = onCtrlClickLink;
 
   const initialCfg = loadAppSettings();
   const [wordWrap, setWordWrap] = useState(initialCfg.codeWordWrap);
@@ -350,6 +354,21 @@ export const CodeMirrorEditor: React.FC<Props> = ({ value, fileName, onChange, o
           ...historyKeymap,
           ...foldKeymap,
         ]),
+        EditorView.domEventHandlers({
+          mousedown(event, view) {
+            if (event.button !== 0 || !(event.ctrlKey || event.metaKey)) return false;
+            const handler = onCtrlClickLinkRef.current;
+            if (!handler) return false;
+            const pos = view.posAtCoords({ x: event.clientX, y: event.clientY });
+            if (pos === null) return false;
+            const line = view.state.doc.lineAt(pos);
+            const href = extractMarkdownLinkAtColumn(line.text, pos - line.from);
+            if (!href) return false;
+            event.preventDefault();
+            handler(href);
+            return true;
+          },
+        }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged && !syncingExternalRef.current) {
             const next = update.state.doc.toString();

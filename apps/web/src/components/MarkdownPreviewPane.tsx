@@ -3,6 +3,8 @@ import { ListTree, X } from 'lucide-react';
 import { readLocalRelativeImage } from '../lib/localMdSync';
 import { markdownToPreviewHtml, slugifyHeading, type MarkdownHeadingItem } from '../lib/markdown';
 import { getCachedMermaidSvg, renderMermaidSvg } from '../lib/mermaidRender';
+import { isReferencedDocHref, openReferencedMarkdownLink } from '../lib/markdownLinkNav';
+import { useAppStore } from '../store/useAppStore';
 import {
   getCachedShikiCodeLines,
   highlightCodeBlockWithShiki,
@@ -286,6 +288,21 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
       }
     });
 
+    // 2.5 为引用的本地/相对文档链接补充 Ctrl+左键 提示
+    const docLinks = Array.from(container.querySelectorAll('a[href]'));
+    for (const a of docLinks) {
+      const href = a.getAttribute('href') || '';
+      if (isReferencedDocHref(href)) {
+        const existingTitle = a.getAttribute('title');
+        const hint = `Ctrl + 左键打开引用文档：${href}`;
+        if (!existingTitle) {
+          a.setAttribute('title', hint);
+        } else if (!existingTitle.includes('Ctrl + 左键')) {
+          a.setAttribute('title', `${existingTitle}（${hint}）`);
+        }
+      }
+    }
+
     // 3. 桌面端自动解析本地相对路径图片
     if (localBasePath) {
       const imgs = Array.from(container.querySelectorAll('img'));
@@ -352,6 +369,15 @@ export const MarkdownPreviewPane: React.FC<MarkdownPreviewPaneProps> = ({
     if (/^https?:\/\//i.test(href)) {
       e.preventDefault();
       window.open(href, '_blank', 'noopener,noreferrer');
+      return;
+    }
+    if (isReferencedDocHref(href)) {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) {
+        void openReferencedMarkdownLink(href, localBasePath);
+      } else {
+        useAppStore.getState().showTip('按住 Ctrl + 左键打开引用的文档');
+      }
     }
   };
 

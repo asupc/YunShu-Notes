@@ -23,7 +23,11 @@ function sanitizeHref(href: string | null | undefined): string {
   if (raw.startsWith('#') || raw.startsWith('/') || raw.startsWith('./') || raw.startsWith('../')) {
     return raw;
   }
-  if (/^(https?:|mailto:|yunshu:)/i.test(raw)) {
+  if (/^(https?:|mailto:|yunshu:|file:)/i.test(raw)) {
+    return raw;
+  }
+  // 允许相对路径文档引用（如 TMS_FTP组件使用说明.md、docs/guide.md），同时拦截 javascript:/vbscript:/data: 等协议
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
     return raw;
   }
   return '';
