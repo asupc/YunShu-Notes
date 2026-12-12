@@ -678,7 +678,8 @@ pub fn register_windows_file_associations_silent() {
             .output();
     };
 
-    // 若当前 exe 路径已注册过，直接跳过避免重复写注册表
+    // 若当前 exe 路径已注册过，跳过重复的 ProgID / 扩展名写入，但仍需补齐
+    // 图标声明并通知 Shell 刷新——否则换 logo 后「默认应用」与文件图标停留在旧图。
     let existing = Command::new("reg")
         .args([
             "query",
@@ -691,6 +692,11 @@ pub fn register_windows_file_associations_silent() {
         if out.status.success() {
             let stdout = String::from_utf8_lossy(&out.stdout);
             if stdout.contains(&exe_str) {
+                // 仅当图标声明与期望值不一致时才重写并通知 Shell，
+                // 避免每次启动都让资源管理器重载文件关联。
+                if ensure_icon_registration(&exe_str, &run_reg) {
+                    notify_shell_assoc_changed();
+                }
                 return;
             }
         }
@@ -741,6 +747,17 @@ pub fn register_windows_file_associations_silent() {
         "云树笔记 — 跨端无限层级笔记与 Office / PDF 文档管理",
         "/f",
     ]);
+    // 「设置 → 默认应用」列表里显示的应用图标读取 ApplicationIcon；
+    // 缺这个值时 Windows 会退回缓存中的旧图标或通用图标。
+    run_reg(&[
+        "add",
+        r"HKCU\Software\YunShuNotes\Capabilities",
+        "/v",
+        "ApplicationIcon",
+        "/d",
+        &icon_val,
+        "/f",
+    ]);
     run_reg(&[
         "add",
         r"HKCU\Software\RegisteredApplications",
@@ -774,7 +791,88 @@ pub fn register_windows_file_associations_silent() {
             "/f",
         ]);
     }
+
+    // 通知资源管理器关联已变更：否则它会继续用 iconcache 里的旧图标，
+    // 表现为换了 logo 但任务栏 / 默认应用 / 文件图标仍是旧图。
+    notify_shell_assoc_changed();
 }
+
+/// 确保 DefaultIcon 与 Capabilities\ApplicationIcon 指向当前 exe 图标。
+/// 返回 true 表示有值被改写（调用方据此决定是否通知 Shell 刷新）。
+#[cfg(target_os = "windows")]
+fn ensure_icon_registration(exe_str: &str, run_reg: impl Fn(&[&str])) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    let expected = format!("\"{exe_str}\",0");
+
+    // 读取注册表某个值当前的内容；键或值不存在时返回 None。
+    // value 为 None 时查询键的默认值（/ve），否则查询具名值。
+    let read_value = |key: &str, value: Option<&str>| -> Option<String> {
+        let mut args = vec!["query", key];
+        match value {
+            Some(name) => args.extend(["/v", name]),
+            None => args.push("/ve"),
+        }
+        let out = Command::new("reg")
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        // 形如 `    (Default)    REG_SZ    "C:\x\y.exe",0`
+        text.lines()
+            .find(|line| line.contains("REG_SZ"))
+            .and_then(|line| line.split("REG_SZ").nth(1))
+            .map(|s| s.trim().to_string())
+    };
+
+    let default_icon_key = r"HKCU\Software\Classes\YunShuNotes.Document\DefaultIcon";
+    let mut changed = false;
+
+    if read_value(default_icon_key, None).as_deref() != Some(expected.as_str()) {
+        run_reg(&["add", default_icon_key, "/ve", "/d", &expected, "/f"]);
+        changed = true;
+    }
+    if read_value(r"HKCU\Software\YunShuNotes\Capabilities", Some("ApplicationIcon"))
+        .as_deref()
+        != Some(expected.as_str())
+    {
+        run_reg(&[
+            "add",
+            r"HKCU\Software\YunShuNotes\Capabilities",
+            "/v",
+            "ApplicationIcon",
+            "/d",
+            &expected,
+            "/f",
+        ]);
+        changed = true;
+    }
+    changed
+}
+
+/// 通知 Windows Shell 文件关联已变更，促使资源管理器重新读取图标。
+#[cfg(target_os = "windows")]
+fn notify_shell_assoc_changed() {
+    use windows_sys::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+    // SHCNF_IDLIST 时 dwItem1/dwItem2 传空指针即可；该调用无返回值。
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED as i32,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn notify_shell_assoc_changed() {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn register_windows_file_associations_silent() {}
@@ -1166,6 +1264,7 @@ pub fn apply_windows_file_associations(extensions: Vec<String>) -> Result<usize,
         run_reg(&["add", r"HKCU\Software\Classes\YunShuNotes.Document\shell\open\command", "/ve", "/d", &open_cmd, "/f"]);
         run_reg(&["add", r"HKCU\Software\YunShuNotes\Capabilities", "/v", "ApplicationName", "/d", "云树笔记", "/f"]);
         run_reg(&["add", r"HKCU\Software\YunShuNotes\Capabilities", "/v", "ApplicationDescription", "/d", "云树笔记 — 跨端无限层级笔记、代码文本与 Office / PDF 文档管理", "/f"]);
+        run_reg(&["add", r"HKCU\Software\YunShuNotes\Capabilities", "/v", "ApplicationIcon", "/d", &icon_val, "/f"]);
         run_reg(&["add", r"HKCU\Software\RegisteredApplications", "/v", "YunShuNotes", "/d", r"Software\YunShuNotes\Capabilities", "/f"]);
 
         for ext in &clean_exts {
@@ -1174,6 +1273,8 @@ pub fn apply_windows_file_associations(extensions: Vec<String>) -> Result<usize,
             run_reg(&["add", &open_with_key, "/v", "YunShuNotes.Document", "/t", "REG_NONE", "/f"]);
             run_reg(&["add", r"HKCU\Software\YunShuNotes\Capabilities\FileAssociations", "/v", &dot_ext, "/d", "YunShuNotes.Document", "/f"]);
         }
+        // 用户手动「应用为默认」后立即让资源管理器重读图标。
+        notify_shell_assoc_changed();
         return Ok(clean_exts.len());
     }
 
