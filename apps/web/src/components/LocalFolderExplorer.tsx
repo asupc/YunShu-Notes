@@ -9,6 +9,7 @@ import {
   FileText,
   Folder,
   FolderOpen,
+  Loader2,
   RefreshCw,
   Search,
   X,
@@ -24,6 +25,30 @@ export interface LocalDirEntry {
   ext: string;
   isText: boolean;
   size: number;
+}
+
+interface LocalSearchMatchLine {
+  line: number;
+  text: string;
+}
+
+interface LocalSearchFileHit {
+  name: string;
+  path: string;
+  rootPath: string;
+  relativePath: string;
+  ext: string;
+  isText: boolean;
+  size: number;
+  nameMatched: boolean;
+  contentMatchCount: number;
+  snippets: LocalSearchMatchLine[];
+}
+
+interface LocalWorkspaceSearchResponse {
+  hits: LocalSearchFileHit[];
+  scannedFiles: number;
+  truncated: boolean;
 }
 
 const LOCAL_FOLDERS_KEY = 'yunshu_local_folders_v1';
@@ -75,6 +100,47 @@ function getFolderDisplayName(folderPath: string): string {
   return cleaned.split(/[\\/]/).pop() || cleaned;
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function highlightMatch(text: string, query: string, caseSensitive: boolean): React.ReactNode {
+  if (!query) return text;
+  const regex = new RegExp(escapeRegExp(query), caseSensitive ? 'g' : 'gi');
+  const nodes: React.ReactNode[] = [];
+  let lastIndex = 0;
+  let keyIdx = 0;
+  for (const m of text.matchAll(regex)) {
+    const idx = m.index ?? -1;
+    if (idx < 0 || !m[0]) continue;
+    if (idx > lastIndex) {
+      nodes.push(text.slice(lastIndex, idx));
+    }
+    nodes.push(
+      <mark
+        key={`hl-${keyIdx++}`}
+        className="bg-amber-200/90 dark:bg-amber-500/35 text-inherit rounded-sm px-0.5"
+      >
+        {m[0]}
+      </mark>
+    );
+    lastIndex = idx + m[0].length;
+  }
+  if (nodes.length === 0) return text;
+  if (lastIndex < text.length) {
+    nodes.push(text.slice(lastIndex));
+  }
+  return nodes;
+}
+
+function getRelativeDirLabel(rootPath: string, relativePath: string): string {
+  const rootName = getFolderDisplayName(rootPath);
+  const normRel = relativePath.replace(/\\/g, '/');
+  const slashIdx = normRel.lastIndexOf('/');
+  if (slashIdx <= 0) return rootName;
+  return `${rootName} / ${normRel.slice(0, slashIdx)}`;
+}
+
 export const LocalFolderExplorer: React.FC = () => {
   const activeNodeId = useAppStore((s) => s.activeNodeId);
   const homeVisible = useAppStore((s) => s.homeVisible);
@@ -91,6 +157,14 @@ export const LocalFolderExplorer: React.FC = () => {
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [searchResult, setSearchResult] = useState<LocalWorkspaceSearchResponse | null>(null);
+  const [searchFallbackMode, setSearchFallbackMode] = useState(false);
+  const searchSeqRef = useRef(0);
+  const childrenMapRef = useRef(childrenMap);
+  childrenMapRef.current = childrenMap;
+
   const [dirContextMenu, setDirContextMenu] = useState<{
     x: number;
     y: number;
@@ -202,6 +276,102 @@ export const LocalFolderExplorer: React.FC = () => {
     window.addEventListener('yunshu-open-local-folder', onMountFolder);
     return () => window.removeEventListener('yunshu-open-local-folder', onMountFolder);
   }, [loadDir]);
+
+  // 递归搜索所有已挂载本地目录中的文件名与文本内容
+  const buildFallbackSearch = useCallback(
+    (query: string, cs: boolean): LocalWorkspaceSearchResponse => {
+      const needle = cs ? query : query.toLowerCase();
+      const seen = new Set<string>();
+      const hits: LocalSearchFileHit[] = [];
+      let scannedFiles = 0;
+
+      for (const entries of Object.values(childrenMapRef.current)) {
+        for (const entry of entries) {
+          if (entry.isDir) continue;
+          const normKey = entry.path.toLowerCase();
+          if (seen.has(normKey)) continue;
+          seen.add(normKey);
+          scannedFiles += 1;
+
+          const matched = cs ? entry.name.includes(needle) : entry.name.toLowerCase().includes(needle);
+          if (!matched) continue;
+
+          const rootPath =
+            folders.find((f) => isPathEqualOrUnder(entry.path, f)) ?? folders[0] ?? '';
+          const normRoot = rootPath.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+          const normEntry = entry.path.replace(/\\/g, '/');
+          const rel =
+            normRoot && normEntry.toLowerCase().startsWith(`${normRoot.toLowerCase()}/`)
+              ? normEntry.slice(normRoot.length + 1)
+              : entry.name;
+
+          hits.push({
+            name: entry.name,
+            path: entry.path,
+            rootPath,
+            relativePath: rel,
+            ext: entry.ext,
+            isText: entry.isText,
+            size: entry.size,
+            nameMatched: true,
+            contentMatchCount: 0,
+            snippets: [],
+          });
+        }
+      }
+
+      hits.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+      return { hits, scannedFiles, truncated: false };
+    },
+    [folders]
+  );
+
+  useEffect(() => {
+    const q = filterText.trim();
+    if (!q || folders.length === 0) {
+      searchSeqRef.current += 1;
+      setSearching(false);
+      setSearchResult(null);
+      setSearchFallbackMode(false);
+      return;
+    }
+
+    const seq = ++searchSeqRef.current;
+    setSearching(true);
+
+    const timer = window.setTimeout(() => {
+      if (!isTauriRuntime()) {
+        if (seq !== searchSeqRef.current) return;
+        setSearchFallbackMode(true);
+        setSearchResult(buildFallbackSearch(q, caseSensitive));
+        setSearching(false);
+        return;
+      }
+
+      void tauriInvoke<LocalWorkspaceSearchResponse>('search_local_workspace', {
+        roots: folders,
+        query: q,
+        caseSensitive,
+        maxResults: 120,
+      })
+        .then((res) => {
+          if (seq !== searchSeqRef.current) return;
+          setSearchFallbackMode(false);
+          setSearchResult(res);
+          setSearching(false);
+        })
+        .catch(() => {
+          if (seq !== searchSeqRef.current) return;
+          setSearchFallbackMode(true);
+          setSearchResult(buildFallbackSearch(q, caseSensitive));
+          setSearching(false);
+        });
+    }, 220);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [filterText, folders, caseSensitive, buildFallbackSearch]);
 
   const handlePickFolder = async () => {
     if (!isTauriRuntime()) {
@@ -355,7 +525,156 @@ export const LocalFolderExplorer: React.FC = () => {
     }
   };
 
-  const lowerFilter = filterText.trim().toLowerCase();
+  const trimmedQuery = filterText.trim();
+  const isSearchActive = trimmedQuery.length > 0;
+
+  const renderFileIcon = (ext: string, isText: boolean) => {
+    const isMd = ext === 'md' || ext === 'markdown';
+    if (ext === 'pdf') {
+      return <FileText className="w-4 h-4 text-red-600 shrink-0" />;
+    }
+    if (isMd) {
+      return <FileCode2 className="w-4 h-4 text-purple-600 shrink-0" />;
+    }
+    if (isText) {
+      return <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />;
+    }
+    return <FileText className="w-4 h-4 text-slate-500 shrink-0" />;
+  };
+
+  const renderSearchResults = (): React.ReactNode => {
+    const hits = searchResult?.hits ?? [];
+
+    return (
+      <div className="space-y-1 px-0.5">
+        <div className="px-1.5 py-0.5 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+          {searching && !searchResult ? (
+            <span>正在搜索文件名与文本内容...</span>
+          ) : (
+            <span className="truncate">
+              找到 {hits.length}
+              {searchResult?.truncated ? '+' : ''} 个匹配文件
+              {searchFallbackMode ? '（已展开目录文件名）' : ''}
+            </span>
+          )}
+          {searching && searchResult && (
+            <span className="text-blue-500 shrink-0">更新中...</span>
+          )}
+        </div>
+
+        {!searching && searchResult && hits.length === 0 ? (
+          <div className="px-2 py-4 text-center text-xs text-slate-400">
+            未找到匹配「{trimmedQuery}」的文件名或内容
+          </div>
+        ) : (
+          <div className="space-y-1">
+            {hits.map((hit) => {
+              const tabId = `local:${hit.path}`;
+              const isActive = !homeVisible && activeNodeId === tabId;
+              const canOpen = hit.isText || hit.ext === 'pdf';
+              const isSelectedExternal = !canOpen && selectedFilePath === hit.path;
+              const entryObj: LocalDirEntry = {
+                name: hit.name,
+                path: hit.path,
+                isDir: false,
+                ext: hit.ext,
+                isText: hit.isText,
+                size: hit.size,
+              };
+
+              return (
+                <div
+                  key={hit.path}
+                  onClick={() => {
+                    setSelectedFilePath(hit.path);
+                    setSelectedDir(null);
+                    if (!canOpen) return;
+                    void openLocalWorkspaceFileFromDisk(hit.path, { registerInRecent: false });
+                  }}
+                  onDoubleClick={() => {
+                    if (!canOpen) {
+                      void openWithSystemApp(entryObj);
+                    }
+                  }}
+                  onContextMenu={(e) => openFileContextMenu(e, entryObj, canOpen, isActive)}
+                  title={canOpen ? hit.path : `${hit.path}\n双击使用本地默认软件打开`}
+                  className={`group rounded-md px-2 py-1.5 cursor-pointer select-none transition-colors ${
+                    !canOpen
+                      ? isSelectedExternal
+                        ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200'
+                        : 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
+                      : isActive
+                      ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-800 dark:text-blue-200'
+                      : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-neutral-900'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {renderFileIcon(hit.ext, hit.isText)}
+                    <span
+                      className={`truncate flex-1 min-w-0 text-[13px] ${
+                        isActive ? 'font-semibold' : 'font-medium'
+                      }`}
+                    >
+                      {hit.nameMatched
+                        ? highlightMatch(hit.name, trimmedQuery, caseSensitive)
+                        : hit.name}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {hit.nameMatched && (
+                        <span className="px-1 py-0.5 rounded text-[10px] leading-none bg-blue-100/90 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300">
+                          文件名
+                        </span>
+                      )}
+                      {hit.contentMatchCount > 0 && (
+                        <span className="px-1 py-0.5 rounded text-[10px] leading-none bg-amber-100/90 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300">
+                          {hit.contentMatchCount} 处
+                        </span>
+                      )}
+                      {!canOpen && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void openWithSystemApp(entryObj);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-slate-300/70 dark:hover:bg-neutral-700 text-slate-500 dark:text-slate-300 transition-opacity"
+                          title="使用本地软件打开"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="pl-[22px] text-[11px] text-slate-400 dark:text-slate-500 truncate">
+                    {getRelativeDirLabel(hit.rootPath, hit.relativePath)}
+                  </div>
+
+                  {hit.snippets.length > 0 && (
+                    <div className="pl-[22px] mt-1 space-y-0.5">
+                      {hit.snippets.map((snippet) => (
+                        <div
+                          key={`${hit.path}:${snippet.line}`}
+                          className="flex items-baseline gap-1.5 text-[11.5px] leading-snug text-slate-600 dark:text-slate-300 min-w-0"
+                        >
+                          <span className="font-mono text-[10px] text-slate-400 dark:text-slate-500 shrink-0">
+                            L{snippet.line}
+                          </span>
+                          <span className="truncate flex-1 min-w-0">
+                            {highlightMatch(snippet.text, trimmedQuery, caseSensitive)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const renderEntries = (dirPath: string, depth: number): React.ReactNode => {
     const isLoading = loadingDirs.has(dirPath);
@@ -367,10 +686,7 @@ export const LocalFolderExplorer: React.FC = () => {
         </div>
       );
     }
-    const items = (list ?? []).filter((entry) => {
-      if (!lowerFilter) return true;
-      return entry.isDir || entry.name.toLowerCase().includes(lowerFilter);
-    });
+    const items = list ?? [];
 
     return (
       <>
@@ -413,7 +729,6 @@ export const LocalFolderExplorer: React.FC = () => {
           const tabId = `local:${entry.path}`;
           const isActive = !homeVisible && activeNodeId === tabId;
           const canOpen = entry.isText || entry.ext === 'pdf';
-          const isMd = entry.ext === 'md' || entry.ext === 'markdown';
           const isSelectedExternal = !canOpen && selectedFilePath === entry.path;
 
           return (
@@ -444,15 +759,7 @@ export const LocalFolderExplorer: React.FC = () => {
               }`}
             >
               <span className="w-4 h-4 shrink-0" />
-              {entry.ext === 'pdf' ? (
-                <FileText className="w-4 h-4 text-red-600 shrink-0" />
-              ) : isMd ? (
-                <FileCode2 className="w-4 h-4 text-purple-600 shrink-0" />
-              ) : entry.isText ? (
-                <FileCode2 className="w-4 h-4 text-amber-500 shrink-0" />
-              ) : (
-                <FileText className="w-4 h-4 text-slate-500 shrink-0" />
-              )}
+              {renderFileIcon(entry.ext, entry.isText)}
               <span className="truncate flex-1 min-w-0">{entry.name}</span>
               {!canOpen && (
                 <button
@@ -472,7 +779,7 @@ export const LocalFolderExplorer: React.FC = () => {
         })}
         {items.length === 0 && !isLoading && (
           <div style={{ paddingLeft: `${depth * 16 + 32}px` }} className="py-1 text-xs text-slate-400">
-            {lowerFilter ? '无匹配文件' : '空目录'}
+            空目录
           </div>
         )}
       </>
@@ -484,7 +791,7 @@ export const LocalFolderExplorer: React.FC = () => {
       <div className="px-1.5 py-1 flex items-center justify-between gap-1 text-[11px] text-slate-400">
         <span className="font-semibold text-slate-600 dark:text-slate-300 truncate">本地目录（资源管理器）</span>
         <div className="flex items-center gap-1 shrink-0">
-          {folders.length > 0 && (
+          {folders.length > 0 && !isSearchActive && (
             <button
               type="button"
               disabled={expandedDirs.size === 0}
@@ -511,19 +818,36 @@ export const LocalFolderExplorer: React.FC = () => {
       {folders.length > 0 && (
         <div className="px-1">
           <div className="flex items-center gap-1 px-2 h-7 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-black focus-within:border-blue-500">
-            <Search className="w-3 h-3 text-slate-400 shrink-0" />
+            {searching ? (
+              <Loader2 className="w-3 h-3 text-blue-500 animate-spin shrink-0" />
+            ) : (
+              <Search className="w-3 h-3 text-slate-400 shrink-0" />
+            )}
             <input
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
-              placeholder="筛选已展开目录中的文件..."
+              placeholder="搜索本地文件名或内容..."
               className="flex-1 min-w-0 text-[11px] bg-transparent outline-none text-slate-700 dark:text-slate-200 placeholder:text-slate-400"
             />
+            <button
+              type="button"
+              onClick={() => setCaseSensitive((v) => !v)}
+              className={`px-1 h-4.5 rounded text-[10px] font-mono leading-none transition-colors shrink-0 ${
+                caseSensitive
+                  ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-200 font-semibold'
+                  : 'text-slate-400 hover:text-slate-600 dark:hover:text-slate-300'
+              }`}
+              title={caseSensitive ? '当前：区分大小写（点击关闭）' : '区分大小写'}
+            >
+              Aa
+            </button>
             {filterText && (
               <button
                 type="button"
                 onClick={() => setFilterText('')}
-                className="text-slate-400 hover:text-slate-600"
+                className="text-slate-400 hover:text-slate-600 shrink-0"
+                title="清空搜索"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -536,6 +860,8 @@ export const LocalFolderExplorer: React.FC = () => {
         <div className="px-2 py-3 text-center text-[11px] text-slate-400 leading-relaxed">
           点击右上角「打开目录」，像 VS Code 一样直接浏览、编辑并保存目录中的所有文本与 Markdown 文件
         </div>
+      ) : isSearchActive ? (
+        renderSearchResults()
       ) : (
         <div>
           {folders.map((dirPath) => {

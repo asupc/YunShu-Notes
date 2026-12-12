@@ -1871,3 +1871,237 @@ pub fn repair_windows_folder_context_menu() -> Result<FolderContextMenuStatus, S
         Err("仅 Windows 桌面端支持注入文件夹右键菜单".to_string())
     }
 }
+
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSearchMatchLine {
+    pub line: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSearchFileHit {
+    pub name: String,
+    pub path: String,
+    pub root_path: String,
+    pub relative_path: String,
+    pub ext: String,
+    pub is_text: bool,
+    pub size: u64,
+    pub name_matched: bool,
+    pub content_match_count: usize,
+    pub snippets: Vec<LocalSearchMatchLine>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalWorkspaceSearchResponse {
+    pub hits: Vec<LocalSearchFileHit>,
+    pub scanned_files: usize,
+    pub truncated: bool,
+}
+
+fn build_search_snippet(line: &str, needle: &str, case_sensitive: bool) -> String {
+    let trimmed = line.trim();
+    let total_chars = trimmed.chars().count();
+    if total_chars <= 140 {
+        return trimmed.to_string();
+    }
+    let match_char_idx = if case_sensitive {
+        trimmed
+            .find(needle)
+            .map(|b| trimmed[..b].chars().count())
+            .unwrap_or(0)
+    } else {
+        let lower = trimmed.to_lowercase();
+        lower
+            .find(needle)
+            .map(|b| lower[..b].chars().count())
+            .unwrap_or(0)
+    };
+    let start = match_char_idx.saturating_sub(36);
+    let end = (start + 132).min(total_chars);
+    let body: String = trimmed.chars().skip(start).take(end - start).collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < total_chars { "…" } else { "" };
+    format!("{prefix}{body}{suffix}")
+}
+
+/// 递归搜索已挂载本地目录中的文件名与文本内容，直接返回匹配文件及内容片段
+#[tauri::command]
+pub async fn search_local_workspace(
+    roots: Vec<String>,
+    query: String,
+    case_sensitive: Option<bool>,
+    max_results: Option<usize>,
+) -> Result<LocalWorkspaceSearchResponse, String> {
+    let q = query.trim().to_string();
+    if q.is_empty() || roots.is_empty() {
+        return Ok(LocalWorkspaceSearchResponse {
+            hits: Vec::new(),
+            scanned_files: 0,
+            truncated: false,
+        });
+    }
+    let cs = case_sensitive.unwrap_or(false);
+    let limit = max_results.unwrap_or(120).clamp(1, 300);
+
+    tauri::async_runtime::spawn_blocking(move || {
+        const MAX_DEPTH: usize = 12;
+        const MAX_SCANNED_FILES: usize = 15_000;
+        const MAX_CONTENT_SEARCH_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_SNIPPETS_PER_FILE: usize = 3;
+
+        let needle = if cs { q.clone() } else { q.to_lowercase() };
+        let mut hits: Vec<LocalSearchFileHit> = Vec::new();
+        let mut scanned_files: usize = 0;
+        let mut truncated = false;
+
+        'roots: for root_str in roots {
+            let root_pb = PathBuf::from(&root_str);
+            if !root_pb.exists() || !root_pb.is_dir() {
+                continue;
+            }
+            if ensure_path_in_workspace(&root_pb, false).is_err() {
+                continue;
+            }
+            let norm_root = normalize_local_path(&root_pb);
+            let mut stack: Vec<(PathBuf, usize)> = vec![(root_pb.clone(), 0)];
+
+            while let Some((dir_pb, depth)) = stack.pop() {
+                if depth > MAX_DEPTH {
+                    continue;
+                }
+                let read_dir = match std::fs::read_dir(&dir_pb) {
+                    Ok(rd) => rd,
+                    Err(_) => continue,
+                };
+                for item in read_dir.flatten() {
+                    let p = item.path();
+                    let name = match p.file_name().and_then(|n| n.to_str()) {
+                        Some(s) if !s.is_empty() => s.to_string(),
+                        _ => continue,
+                    };
+                    let meta = match std::fs::symlink_metadata(&p) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    if meta.is_dir() {
+                        if IGNORED_DIR_NAMES.contains(&name.as_str()) {
+                            continue;
+                        }
+                        if depth + 1 <= MAX_DEPTH {
+                            stack.push((p, depth + 1));
+                        }
+                        continue;
+                    }
+                    if !meta.is_file() {
+                        continue;
+                    }
+
+                    scanned_files += 1;
+                    if scanned_files > MAX_SCANNED_FILES {
+                        truncated = true;
+                        break 'roots;
+                    }
+
+                    let size = meta.len();
+                    let ext = extract_file_format_key(&p).unwrap_or_default();
+                    let is_text = sniff_is_text_file(&p, &ext, size);
+
+                    let name_matched = if cs {
+                        name.contains(&needle)
+                    } else {
+                        name.to_lowercase().contains(&needle)
+                    };
+
+                    let mut content_match_count: usize = 0;
+                    let mut snippets: Vec<LocalSearchMatchLine> = Vec::new();
+
+                    if is_text && size > 0 && size <= MAX_CONTENT_SEARCH_BYTES {
+                        if let Ok(bytes) = std::fs::read(&p) {
+                            let sample_len = bytes.len().min(8192);
+                            if !bytes[..sample_len].contains(&0) {
+                                let text = String::from_utf8_lossy(&bytes);
+                                for (idx, raw_line) in text.lines().enumerate() {
+                                    let matched = if cs {
+                                        raw_line.contains(&needle)
+                                    } else {
+                                        raw_line.to_lowercase().contains(&needle)
+                                    };
+                                    if matched {
+                                        content_match_count += 1;
+                                        if snippets.len() < MAX_SNIPPETS_PER_FILE {
+                                            snippets.push(LocalSearchMatchLine {
+                                                line: idx + 1,
+                                                text: build_search_snippet(raw_line, &needle, cs),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if name_matched || content_match_count > 0 {
+                        let rel = p
+                            .strip_prefix(&root_pb)
+                            .ok()
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|| name.clone());
+                        hits.push(LocalSearchFileHit {
+                            name,
+                            path: normalize_local_path(&p),
+                            root_path: norm_root.clone(),
+                            relative_path: rel,
+                            ext,
+                            is_text,
+                            size,
+                            name_matched,
+                            content_match_count,
+                            snippets,
+                        });
+                        if hits.len() >= limit {
+                            truncated = true;
+                            break 'roots;
+                        }
+                    }
+                }
+            }
+        }
+
+        hits.sort_by(|a, b| {
+            let score_a: u8 = if a.name_matched && a.content_match_count > 0 {
+                3
+            } else if a.name_matched {
+                2
+            } else {
+                1
+            };
+            let score_b: u8 = if b.name_matched && b.content_match_count > 0 {
+                3
+            } else if b.name_matched {
+                2
+            } else {
+                1
+            };
+            score_b
+                .cmp(&score_a)
+                .then_with(|| b.content_match_count.cmp(&a.content_match_count))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+
+        LocalWorkspaceSearchResponse {
+            hits,
+            scanned_files,
+            truncated,
+        }
+    })
+    .await
+    .map_err(|e| format!("本地搜索任务异常：{e}"))
+}
