@@ -299,8 +299,22 @@ build_web() {
   local tag=$1
   local out="$PWD/.runtime-data/web-build-$tag"
   command -v npm >/dev/null 2>&1 || die "本机缺 npm（需 Node.js 20+ 才能构建前端）"
-  if [ ! -d node_modules ]; then
-    echo "    本地缺 node_modules，先执行 npm install"
+  # 只在 node_modules 缺失时安装是不够的：依赖清单新增后（如 shiki），目录还在但包没装，
+  # 构建会报一片 TS2307。按 lockfile 的声明版本反查，缺包（跳过不属于本平台的包）就补装。
+  if [ ! -d node_modules ] || ! node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+    const pkg = lock.packages || {};
+    // 平台专属包（esbuild / rollup / fsevents 等）用 os/cpu 元数据判断，缺了不算问题
+    const fits = (e) => (!e.os || e.os.includes(process.platform))
+                     && (!e.cpu || e.cpu.includes(process.arch));
+    const missing = Object.keys(pkg)
+      .filter(k => k.startsWith("node_modules/") && pkg[k].version && fits(pkg[k]))
+      .filter(k => !fs.existsSync(path.join(k, "package.json")));
+    process.exit(missing.length ? 1 : 0);
+  ' 2>/dev/null; then
+    echo "    本地 node_modules 缺失或不完整，先执行 npm install"
     npm install --no-audit --no-fund
   fi
   rm -rf "$out"
