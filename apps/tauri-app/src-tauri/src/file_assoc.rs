@@ -2128,12 +2128,16 @@ pub async fn search_local_workspace(
     query: String,
     case_sensitive: Option<bool>,
     max_results: Option<usize>,
+    search_filename: Option<bool>,
+    search_content: Option<bool>,
 ) -> Result<LocalWorkspaceSearchResponse, String> {
     use std::io::Read;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    let do_name = search_filename.unwrap_or(true);
+    let do_content = search_content.unwrap_or(true);
     let q = query.trim().to_string();
-    if q.is_empty() || roots.is_empty() {
+    if q.is_empty() || roots.is_empty() || (!do_name && !do_content) {
         return Ok(LocalWorkspaceSearchResponse {
             hits: Vec::new(),
             scanned_files: 0,
@@ -2322,7 +2326,9 @@ pub async fn search_local_workspace(
                                 break;
                             }
 
-                            let name_matched = if cs {
+                            let name_matched = if !do_name {
+                                false
+                            } else if cs {
                                 cand.name.contains(needle_str_ref.as_str())
                             } else {
                                 cand.name.to_lowercase().contains(needle_str_ref.as_str())
@@ -2332,7 +2338,8 @@ pub async fn search_local_workspace(
                             let mut content_match_count = 0usize;
                             let mut snippets: Vec<LocalSearchMatchLine> = Vec::new();
 
-                            let can_read_content = !cand.is_known_bin
+                            let can_read_content = do_content
+                                && !cand.is_known_bin
                                 && cand.size > 0
                                 && cand.size <= MAX_CONTENT_SEARCH_BYTES
                                 && !should_skip_content_file(&cand.name, &cand.ext);
@@ -2397,6 +2404,9 @@ pub async fn search_local_workspace(
                             }
 
                             if name_matched || content_match_count > 0 {
+                                if !is_text && !cand.is_known_bin && !can_read_content {
+                                    is_text = sniff_is_text_file(&cand.path, &cand.ext, cand.size);
+                                }
                                 let root_info = &roots_ref[cand.root_idx];
                                 let rel = cand
                                     .path

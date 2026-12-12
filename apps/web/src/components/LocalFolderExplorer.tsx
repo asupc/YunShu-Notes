@@ -54,6 +54,39 @@ interface LocalWorkspaceSearchResponse {
 
 const LOCAL_FOLDERS_KEY = 'yunshu_local_folders_v1';
 const LOCAL_EXPANDED_DIRS_KEY = 'yunshu_local_expanded_dirs_v1';
+const LOCAL_SEARCH_OPTS_KEY = 'yunshu_local_search_opts_v1';
+
+interface LocalSearchOptions {
+  searchFilename: boolean;
+  searchContent: boolean;
+  caseSensitive: boolean;
+}
+
+function loadSavedSearchOptions(): LocalSearchOptions {
+  try {
+    const raw = localStorage.getItem(LOCAL_SEARCH_OPTS_KEY);
+    if (!raw) return { searchFilename: true, searchContent: true, caseSensitive: false };
+    const parsed = JSON.parse(raw);
+    let searchFilename = typeof parsed?.searchFilename === 'boolean' ? parsed.searchFilename : true;
+    let searchContent = typeof parsed?.searchContent === 'boolean' ? parsed.searchContent : true;
+    if (!searchFilename && !searchContent) {
+      searchFilename = true;
+      searchContent = true;
+    }
+    const caseSensitive = typeof parsed?.caseSensitive === 'boolean' ? parsed.caseSensitive : false;
+    return { searchFilename, searchContent, caseSensitive };
+  } catch {
+    return { searchFilename: true, searchContent: true, caseSensitive: false };
+  }
+}
+
+function saveSearchOptions(opts: LocalSearchOptions): void {
+  try {
+    localStorage.setItem(LOCAL_SEARCH_OPTS_KEY, JSON.stringify(opts));
+  } catch {
+    /* ignore */
+  }
+}
 
 export function loadSavedLocalFolders(): string[] {
   try {
@@ -169,7 +202,30 @@ export const LocalFolderExplorer: React.FC = () => {
   const [selectedDir, setSelectedDir] = useState<string | null>(null);
   const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [filterText, setFilterText] = useState('');
-  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [searchOpts, setSearchOpts] = useState<LocalSearchOptions>(loadSavedSearchOptions);
+  const { searchFilename, searchContent, caseSensitive } = searchOpts;
+
+  useEffect(() => {
+    saveSearchOptions(searchOpts);
+  }, [searchOpts]);
+
+  const toggleSearchFilename = () => {
+    setSearchOpts((prev) => {
+      if (prev.searchFilename && !prev.searchContent) return prev;
+      return { ...prev, searchFilename: !prev.searchFilename };
+    });
+  };
+
+  const toggleSearchContent = () => {
+    setSearchOpts((prev) => {
+      if (prev.searchContent && !prev.searchFilename) return prev;
+      return { ...prev, searchContent: !prev.searchContent };
+    });
+  };
+
+  const toggleCaseSensitive = () => {
+    setSearchOpts((prev) => ({ ...prev, caseSensitive: !prev.caseSensitive }));
+  };
   const [searching, setSearching] = useState(false);
   const [searchResult, setSearchResult] = useState<LocalWorkspaceSearchResponse | null>(null);
   const [searchFallbackMode, setSearchFallbackMode] = useState(false);
@@ -607,7 +663,11 @@ export const LocalFolderExplorer: React.FC = () => {
       if (!isTauriRuntime()) {
         if (seq !== searchSeqRef.current) return;
         setSearchFallbackMode(true);
-        setSearchResult(buildFallbackSearch(q, caseSensitive));
+        setSearchResult(
+          searchFilename
+            ? buildFallbackSearch(q, caseSensitive)
+            : { hits: [], scannedFiles: 0, truncated: false }
+        );
         setSearching(false);
         return;
       }
@@ -616,6 +676,8 @@ export const LocalFolderExplorer: React.FC = () => {
         roots: folders,
         query: q,
         caseSensitive,
+        searchFilename,
+        searchContent,
         maxResults: 120,
       })
         .then((res) => {
@@ -627,7 +689,11 @@ export const LocalFolderExplorer: React.FC = () => {
         .catch(() => {
           if (seq !== searchSeqRef.current) return;
           setSearchFallbackMode(true);
-          setSearchResult(buildFallbackSearch(q, caseSensitive));
+          setSearchResult(
+            searchFilename
+              ? buildFallbackSearch(q, caseSensitive)
+              : { hits: [], scannedFiles: 0, truncated: false }
+          );
           setSearching(false);
         });
     }, 120);
@@ -635,7 +701,7 @@ export const LocalFolderExplorer: React.FC = () => {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [filterText, folders, caseSensitive, buildFallbackSearch]);
+  }, [filterText, folders, caseSensitive, searchFilename, searchContent, buildFallbackSearch]);
 
   const handlePickFolder = async () => {
     if (!isTauriRuntime()) {
@@ -1141,7 +1207,7 @@ export const LocalFolderExplorer: React.FC = () => {
       </div>
 
       {folders.length > 0 && (
-        <div className="px-1">
+        <div className="px-1 space-y-1">
           <div className="flex items-center gap-1 px-2 h-7 rounded-md border border-slate-200 dark:border-neutral-800 bg-white dark:bg-black focus-within:border-blue-500">
             {searching ? (
               <Loader2 className="w-3 h-3 text-blue-500 animate-spin shrink-0" />
@@ -1152,12 +1218,18 @@ export const LocalFolderExplorer: React.FC = () => {
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
-              placeholder="搜索本地文件名或内容..."
+              placeholder={
+                searchFilename && searchContent
+                  ? '搜索本地文件名或内容...'
+                  : searchFilename
+                  ? '搜索本地文件名...'
+                  : '搜索本地文件内容...'
+              }
               className="flex-1 min-w-0 text-[11px] bg-transparent outline-none text-slate-700 dark:text-slate-200 placeholder:text-slate-400"
             />
             <button
               type="button"
-              onClick={() => setCaseSensitive((v) => !v)}
+              onClick={toggleCaseSensitive}
               className={`px-1 h-4.5 rounded text-[10px] font-mono leading-none transition-colors shrink-0 ${
                 caseSensitive
                   ? 'bg-blue-100 dark:bg-blue-900/60 text-blue-700 dark:text-blue-200 font-semibold'
@@ -1177,6 +1249,44 @@ export const LocalFolderExplorer: React.FC = () => {
                 <X className="w-3 h-3" />
               </button>
             )}
+          </div>
+          <div className="flex items-center gap-1 px-0.5">
+            <button
+              type="button"
+              onClick={toggleSearchFilename}
+              className={`px-1.5 py-0.5 rounded border text-[10.5px] leading-none transition-colors ${
+                searchFilename
+                  ? 'bg-blue-100/90 dark:bg-blue-900/50 text-blue-700 dark:text-blue-200 border-blue-200/80 dark:border-blue-800/70 font-medium'
+                  : 'bg-transparent text-slate-400 dark:text-slate-500 border-slate-200/80 dark:border-neutral-800 hover:text-slate-600 dark:hover:text-slate-300'
+              }`}
+              title={
+                searchFilename && !searchContent
+                  ? '至少保留一项搜索范围'
+                  : searchFilename
+                  ? '已启用文件名搜索（点击取消）'
+                  : '点击启用文件名搜索'
+              }
+            >
+              文件名
+            </button>
+            <button
+              type="button"
+              onClick={toggleSearchContent}
+              className={`px-1.5 py-0.5 rounded border text-[10.5px] leading-none transition-colors ${
+                searchContent
+                  ? 'bg-blue-100/90 dark:bg-blue-900/50 text-blue-700 dark:text-blue-200 border-blue-200/80 dark:border-blue-800/70 font-medium'
+                  : 'bg-transparent text-slate-400 dark:text-slate-500 border-slate-200/80 dark:border-neutral-800 hover:text-slate-600 dark:hover:text-slate-300'
+              }`}
+              title={
+                searchContent && !searchFilename
+                  ? '至少保留一项搜索范围'
+                  : searchContent
+                  ? '已启用文件内容搜索（点击取消）'
+                  : '点击启用文件内容搜索'
+              }
+            >
+              文件内容
+            </button>
           </div>
         </div>
       )}
