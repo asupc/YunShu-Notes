@@ -244,7 +244,7 @@ body,
   margin: 0.75rem 0;
   border: 1px solid var(--border-subtle);
 }
-.ProseMirror img.ProseMirror-selectednode {
+.ProseMirror:focus-within img.ProseMirror-selectednode {
   outline: 2px solid #2563eb;
   outline-offset: 2px;
 }
