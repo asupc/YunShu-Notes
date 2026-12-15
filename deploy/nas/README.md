@@ -87,7 +87,7 @@ ONLYOFFICE_INTERNAL_API_BASE=http://yunshu-server:3001
 ### 首次部署前置
 
 1. 本机 Docker Desktop 已启动，且 SSH 免密可登录飞牛：`ssh-keygen -t ed25519 && ssh-copy-id fnos`
-2. 飞牛侧目录与 `.env`（`JWT_SECRET` 必须随机且妥善保存，修改会让所有登录态失效）：
+2. 飞牛侧目录与 `.env`（`JWT_SECRET` 必须随机且妥善保存，用于文件签名 URL 与旧版 JWT 兼容；当前登录态已持久化在 SQLite `auth_sessions` 中，只要用户不主动退出即使服务端升级或重启也不会过期）：
 
    ```bash
    ssh fnos 'mkdir -p /vol2/1000/docker/yunshu-notes/{data,tars} && cd /vol2/1000/docker/yunshu-notes && \
@@ -136,7 +136,7 @@ ssh fnos 'cd /vol2/1000/docker/yunshu-notes && sed -i "s/^ALLOW_REGISTRATION=.*/
 ssh fnos 'cd /vol2/1000/docker/yunshu-notes && sed -i "s/^ALLOW_REGISTRATION=.*/ALLOW_REGISTRATION=false/" .env && docker compose up -d'
 ```
 
-已有账号的登录态不受影响（`JWT_SECRET` 不变）。
+已有账号的登录态持久化在 SQLite `auth_sessions` 中，只要用户不主动退出就不会因服务端升级或重启而失效。
 
 ## 客户端连接
 
@@ -178,4 +178,4 @@ ssh fnos 'tar czf - -C /vol2/1000/docker/yunshu-notes data' > yunshu-data-$(date
 ## 说明
 
 - 服务端仅监听 `127.0.0.1:3001`（API）与 `127.0.0.1:3002`（Yjs WebSocket），由宿主 nginx 暴露。
-- `JWT_SECRET` 同时用于登录令牌与文件签名 URL，修改会导致所有登录态与旧下载链接失效。
+- 登录凭证已持久化保存在 SQLite `auth_sessions` 表中（用户不主动退出即永不过期，服务端更新版本、重建容器或调整 `JWT_SECRET` 均不受影响）；`JWT_SECRET` 主要用于文件签名 URL 与旧版客户端历史 JWT 令牌的向后兼容。
