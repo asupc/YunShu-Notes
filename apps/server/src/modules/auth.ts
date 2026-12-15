@@ -19,18 +19,88 @@ function verifyPassword(password: string, stored: string): boolean {
   return crypto.timingSafeEqual(derived, keyBuf);
 }
 
+export const SESSION_TOKEN_PREFIX = 'ys_';
+
 export interface AuthPayload {
   userId: string;
   email: string;
+  sessionId?: string;
+  tokenType?: 'session' | 'legacy_jwt';
+}
+
+function hashToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
+function createPersistentSession(userId: string): { sessionId: string; token: string } {
+  const sessionId = crypto.randomUUID();
+  const token = `${SESSION_TOKEN_PREFIX}${crypto.randomBytes(32).toString('hex')}`;
+  db.prepare('INSERT INTO auth_sessions (id, user_id, token_hash) VALUES (?, ?, ?)').run(
+    sessionId,
+    userId,
+    hashToken(token)
+  );
+  return { sessionId, token };
+}
+
+export function extractBearerToken(req: FastifyRequest): string | null {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return null;
+  const match = header.trim().match(/^Bearer\s+(\S+)$/i);
+  return match?.[1] ?? null;
+}
+
+export function verifyAuthToken(app: FastifyInstance, rawToken: string): AuthPayload | null {
+  const token = rawToken.trim();
+  if (!token) return null;
+
+  if (token.startsWith(SESSION_TOKEN_PREFIX)) {
+    const row = db
+      .prepare(
+        `SELECT s.id AS session_id, u.id AS user_id, u.email AS email
+         FROM auth_sessions s
+         JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ? AND s.revoked_at IS NULL`
+      )
+      .get(hashToken(token)) as { session_id: string; user_id: string; email: string } | undefined;
+    if (!row) return null;
+    return {
+      userId: row.user_id,
+      email: row.email,
+      sessionId: row.session_id,
+      tokenType: 'session',
+    };
+  }
+
+  try {
+    const decoded = app.jwt.verify<{ userId?: unknown; email?: unknown }>(token);
+    if (!decoded || typeof decoded.userId !== 'string' || !decoded.userId) return null;
+    const revoked = db
+      .prepare('SELECT 1 FROM revoked_legacy_tokens WHERE token_hash = ?')
+      .get(hashToken(token));
+    if (revoked) return null;
+    const user = db
+      .prepare('SELECT id, email FROM users WHERE id = ?')
+      .get(decoded.userId) as { id: string; email: string } | undefined;
+    if (!user) return null;
+    return {
+      userId: user.id,
+      email: user.email,
+      tokenType: 'legacy_jwt',
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function requireAuth(req: FastifyRequest, reply: FastifyReply): Promise<AuthPayload | undefined> {
-  try {
-    return await req.jwtVerify<AuthPayload>();
-  } catch {
-    reply.code(401).send({ error: '未登录或登录已过期，请重新登录' });
-    return undefined;
+  const rawToken = extractBearerToken(req);
+  if (rawToken) {
+    const payload = verifyAuthToken(req.server, rawToken);
+    if (payload) return payload;
   }
+  reply.code(401).send({ error: '未登录或登录已失效，请重新登录' });
+  return undefined;
 }
 
 interface UserRow {
@@ -75,7 +145,7 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
       .prepare('SELECT id, email, display_name, created_at FROM users WHERE id = ?')
       .get(id) as UserRow;
 
-    const token = app.jwt.sign({ userId: user.id, email: user.email }, { expiresIn: '7d' });
+    const { token } = createPersistentSession(user.id);
     return {
       token,
       user: {
@@ -106,7 +176,7 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
       return reply.code(401).send({ error: '邮箱或密码不正确' });
     }
 
-    const token = app.jwt.sign({ userId: user.id, email: user.email }, { expiresIn: '7d' });
+    const { token } = createPersistentSession(user.id);
     return {
       token,
       user: {
@@ -121,6 +191,9 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/v1/auth/me', async (req, reply) => {
     const auth = await requireAuth(req, reply);
     if (!auth) return;
+    if (auth.sessionId) {
+      db.prepare("UPDATE auth_sessions SET last_used_at = datetime('now') WHERE id = ?").run(auth.sessionId);
+    }
     const user = db
       .prepare('SELECT id, email, display_name, created_at FROM users WHERE id = ?')
       .get(auth.userId) as UserRow | undefined;
@@ -131,5 +204,36 @@ export async function registerAuthRoutes(app: FastifyInstance): Promise<void> {
       displayName: user.display_name,
       createdAt: user.created_at,
     };
+  });
+
+  app.post('/api/v1/auth/session/upgrade', async (req, reply) => {
+    const auth = await requireAuth(req, reply);
+    if (!auth) return;
+    const rawToken = extractBearerToken(req)!;
+    if (auth.tokenType === 'session') {
+      return { token: rawToken, upgraded: false };
+    }
+    const { token } = createPersistentSession(auth.userId);
+    return { token, upgraded: true };
+  });
+
+  app.post('/api/v1/auth/logout', async (req) => {
+    const rawToken = extractBearerToken(req);
+    if (rawToken) {
+      if (rawToken.startsWith(SESSION_TOKEN_PREFIX)) {
+        db.prepare("UPDATE auth_sessions SET revoked_at = datetime('now') WHERE token_hash = ? AND revoked_at IS NULL").run(
+          hashToken(rawToken)
+        );
+      } else {
+        const auth = verifyAuthToken(app, rawToken);
+        if (auth && auth.tokenType === 'legacy_jwt') {
+          db.prepare('INSERT OR IGNORE INTO revoked_legacy_tokens (token_hash, user_id) VALUES (?, ?)').run(
+            hashToken(rawToken),
+            auth.userId
+          );
+        }
+      }
+    }
+    return { ok: true };
   });
 }

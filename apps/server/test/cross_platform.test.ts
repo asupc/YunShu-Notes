@@ -41,6 +41,8 @@ test.after(async () => {
   if (app) {
     await app.close();
   }
+  const { db } = await import('../src/db');
+  db.close();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
 
@@ -63,6 +65,7 @@ test('A2: /api/health 返回稳定的 instanceId 与 capabilities', async () => 
   assert.ok(body1.instanceId && body1.instanceId.length >= 8);
   assert.ok(body1.capabilities.includes('durableSyncV1'));
   assert.ok(body1.capabilities.includes('inboxV1'));
+  assert.ok(body1.capabilities.includes('persistentAuthV1'));
 
   const res2 = await app.inject({ method: 'GET', url: '/api/health' });
   assert.equal(res2.statusCode, 200);
@@ -738,4 +741,170 @@ test('对抗式安全回归：SVG 资产强制 sandbox CSP、ReDoS 正则拦截�
   const evilDetail = await app.inject({ method: 'GET', url: `/api/v1/nodes/${evilNode.id}`, headers: authHeaders() });
   const sanitized = (evilDetail.json() as { contentHtml: string }).contentHtml;
   assert.ok(!/onclick|javascript:|<iframe/i.test(sanitized), `Sanitization failed: ${sanitized}`);
+});
+
+test('持久身份认证：不退出永不过期、服务端更新/换密钥兼容、旧版过期 JWT 兼容与静默升级、单端退出隔离', async () => {
+  const { SESSION_TOKEN_PREFIX, registerAuthRoutes, verifyAuthToken } = await import('../src/modules/auth');
+  const { buildApp } = await import('../src/app');
+  const Fastify = (await import('fastify')).default;
+  const jwt = (await import('@fastify/jwt')).default;
+
+  // 1. 注册与登录颁发 ys_ 前缀持久会话令牌
+  assert.ok(token.startsWith(SESSION_TOKEN_PREFIX));
+  const loginA = await app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/login',
+    payload: { email: 'tester@yunshu.local', password: 'password123' },
+  });
+  assert.equal(loginA.statusCode, 200, loginA.body);
+  const sessionA = (loginA.json() as { token: string }).token;
+  assert.ok(sessionA.startsWith(SESSION_TOKEN_PREFIX));
+
+  const loginB = await app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/login',
+    payload: { email: 'tester@yunshu.local', password: 'password123' },
+  });
+  assert.equal(loginB.statusCode, 200, loginB.body);
+  const sessionB = (loginB.json() as { token: string }).token;
+  assert.ok(sessionB.startsWith(SESSION_TOKEN_PREFIX));
+  assert.notEqual(sessionA, sessionB);
+
+  const meRes = await app.inject({
+    method: 'GET',
+    url: '/api/v1/auth/me',
+    headers: { authorization: `Bearer ${sessionA}` },
+  });
+  assert.equal(meRes.statusCode, 200, meRes.body);
+  assert.equal((meRes.json() as { id: string }).id, userId);
+
+  // 2. 服务端重启（新建 Fastify 实例）与 JWT_SECRET 变更后，持久会话仍有效
+  const restartedApp = await buildApp({ logger: false });
+  const rotatedSecretApp = Fastify({ logger: false });
+  try {
+    const meRestarted = await restartedApp.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${sessionA}` },
+    });
+    assert.equal(meRestarted.statusCode, 200, meRestarted.body);
+
+    await rotatedSecretApp.register(jwt, {
+      secret: 'rotated-secret-after-server-upgrade',
+      verify: { ignoreExpiration: true },
+    });
+    await registerAuthRoutes(rotatedSecretApp);
+
+    const meRotated = await rotatedSecretApp.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${sessionA}` },
+    });
+    assert.equal(meRotated.statusCode, 200, meRotated.body);
+
+    // 3. 向后兼容旧版 7d JWT（含已过期 JWT），同时拦截篡改签名
+    const expiredLegacyJwt = app.jwt.sign({
+      userId,
+      email: 'tester@yunshu.local',
+      exp: Math.floor(Date.now() / 1000) - 3600,
+    });
+    const legacyMe = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${expiredLegacyJwt}` },
+    });
+    assert.equal(legacyMe.statusCode, 200, legacyMe.body);
+
+    const tamperedJwt = `${expiredLegacyJwt.slice(0, -4)}xxxx`;
+    const tamperedMe = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${tamperedJwt}` },
+    });
+    assert.equal(tamperedMe.statusCode, 401);
+
+    // 4. 静默升级旧版 JWT 为持久会话令牌（幂等）
+    const upgradeRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/session/upgrade',
+      headers: { authorization: `Bearer ${expiredLegacyJwt}` },
+      payload: {},
+    });
+    assert.equal(upgradeRes.statusCode, 200, upgradeRes.body);
+    const upgradeJson = upgradeRes.json() as { token: string; upgraded: boolean };
+    assert.equal(upgradeJson.upgraded, true);
+    assert.ok(upgradeJson.token.startsWith(SESSION_TOKEN_PREFIX));
+
+    const upgradeAgain = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/session/upgrade',
+      headers: { authorization: `Bearer ${upgradeJson.token}` },
+      payload: {},
+    });
+    assert.equal(upgradeAgain.statusCode, 200, upgradeAgain.body);
+    const upgradeAgainJson = upgradeAgain.json() as { token: string; upgraded: boolean };
+    assert.equal(upgradeAgainJson.upgraded, false);
+    assert.equal(upgradeAgainJson.token, upgradeJson.token);
+
+    const meUpgradedRotated = await rotatedSecretApp.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${upgradeJson.token}` },
+    });
+    assert.equal(meUpgradedRotated.statusCode, 200, meUpgradedRotated.body);
+
+    // 5. 显式退出仅吊销当前会话（HTTP 与 WebSocket verifyAuthToken 同步失效），不影响同账号其他设备
+    const logoutARes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      headers: { authorization: `Bearer ${sessionA}` },
+      payload: {},
+    });
+    assert.equal(logoutARes.statusCode, 200);
+    assert.deepEqual(logoutARes.json(), { ok: true });
+
+    const meAfterLogoutA = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${sessionA}` },
+    });
+    assert.equal(meAfterLogoutA.statusCode, 401);
+    assert.equal(verifyAuthToken(app, sessionA), null);
+
+    const meBStillAlive = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${sessionB}` },
+    });
+    assert.equal(meBStillAlive.statusCode, 200, meBStillAlive.body);
+    const wsPayloadB = verifyAuthToken(app, sessionB);
+    assert.ok(wsPayloadB);
+    assert.equal(wsPayloadB.userId, userId);
+
+    // 退出旧版 JWT 会话也仅吊销该旧版 JWT
+    const logoutLegacyRes = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/logout',
+      headers: { authorization: `Bearer ${expiredLegacyJwt}` },
+      payload: {},
+    });
+    assert.equal(logoutLegacyRes.statusCode, 200);
+
+    const legacyAfterLogout = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${expiredLegacyJwt}` },
+    });
+    assert.equal(legacyAfterLogout.statusCode, 401);
+
+    const meBStillAlive2 = await app.inject({
+      method: 'GET',
+      url: '/api/v1/auth/me',
+      headers: { authorization: `Bearer ${sessionB}` },
+    });
+    assert.equal(meBStillAlive2.statusCode, 200, meBStillAlive2.body);
+  } finally {
+    await rotatedSecretApp.close();
+    await restartedApp.close();
+  }
 });

@@ -18,14 +18,17 @@ export async function buildApp(options?: { logger?: boolean }): Promise<FastifyI
     origin: config.corsOrigins.length > 0 ? config.corsOrigins : true,
     credentials: true,
   });
-  await app.register(jwt, { secret: config.jwtSecret });
+  await app.register(jwt, {
+    secret: config.jwtSecret,
+    verify: { ignoreExpiration: true },
+  });
 
   app.get('/api/health', async () => ({
     status: 'ok',
     service: 'yunshu-server',
     storage: 'sqlite+local-disk',
     instanceId: getInstanceId(),
-    capabilities: ['durableSyncV1', 'inboxV1'],
+    capabilities: ['durableSyncV1', 'inboxV1', 'persistentAuthV1'],
   }));
 
   await registerAuthRoutes(app);
