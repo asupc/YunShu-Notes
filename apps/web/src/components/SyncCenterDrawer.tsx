@@ -230,7 +230,7 @@ export const SyncCenterDrawer: React.FC = () => {
           </div>
           {authExpired && (
             <div className="mt-2 p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2">
-              <span>登录凭证已过期，本地修改已安全保留。</span>
+              <span>登录凭证已失效，本地修改已安全保留。</span>
               <button
                 type="button"
                 onClick={() => logout()}

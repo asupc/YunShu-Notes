@@ -91,6 +91,12 @@ export async function testApiBase(value: string): Promise<{ status: string; serv
   }
 }
 
+export const PERSISTENT_TOKEN_PREFIX = 'ys_';
+
+export function isPersistentSessionToken(token: string | null | undefined): boolean {
+  return Boolean(token && token.startsWith(PERSISTENT_TOKEN_PREFIX));
+}
+
 export function getToken(): string | null {
   return localStorage.getItem('yunshu_token');
 }
@@ -199,6 +205,20 @@ export const api = {
   health: (apiBaseOverride?: string) => request<ServerHealthInfo>('/api/health', { apiBaseOverride, tokenOverride: null }),
 
   me: (opts?: RequestOptions) => request<UserProfile>('/api/v1/auth/me', opts),
+
+  upgradeSession: (opts?: RequestOptions) =>
+    request<{ token: string; upgraded: boolean }>('/api/v1/auth/session/upgrade', {
+      method: 'POST',
+      body: JSON.stringify({}),
+      ...opts,
+    }),
+
+  logout: (opts?: RequestOptions) =>
+    request<{ ok: boolean }>('/api/v1/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({}),
+      ...opts,
+    }),
 
   getTree: (deleted = false) =>
     request<{ nodes: NodeMeta[]; serverTime: string }>(`/api/v1/nodes/tree?deleted=${deleted}`),

@@ -14,7 +14,7 @@ import {
   type UserProfile,
   type WorkspaceSection,
 } from '@yunshu/shared';
-import { api, getApiBase, getToken, isOfflineError, setToken, type ApiError } from '../lib/api';
+import { api, getApiBase, getToken, isOfflineError, isPersistentSessionToken, setToken, type ApiError } from '../lib/api';
 import { createTempNodeId, isTempNodeId } from '../lib/offlineCache';
 import {
   migrateLocalMarkdownLinkNodeId,
@@ -300,6 +300,34 @@ function overlayPendingOpsOnNodes(remoteNodes: NodeMeta[], ops: DurableOperation
   return list;
 }
 
+async function upgradeLegacyTokenIfNeeded(
+  apiBase: string,
+  currentToken: string,
+  capabilities: string[],
+  isStillCurrent: () => boolean
+): Promise<string> {
+  if (isPersistentSessionToken(currentToken)) return currentToken;
+  if (!capabilities.includes('persistentAuthV1')) return currentToken;
+  try {
+    const res = await api.upgradeSession({
+      apiBaseOverride: apiBase,
+      tokenOverride: currentToken,
+    });
+    if (
+      isStillCurrent() &&
+      getToken() === currentToken &&
+      res?.token &&
+      isPersistentSessionToken(res.token)
+    ) {
+      setToken(res.token);
+      return res.token;
+    }
+  } catch {
+    // 静默忽略：不影响当前已认证会话，下次启动或重连再升级
+  }
+  return currentToken;
+}
+
 type EditorFlusher = () => Promise<boolean>;
 
 interface AppState {
@@ -354,7 +382,7 @@ interface AppState {
   initAuth: () => Promise<void>;
   showTip: (text: string, tone?: 'info' | 'error') => void;
   setUser: (user: UserProfile | null, token?: string | null) => void;
-  logout: () => void;
+  logout: (opts?: { revokeRemote?: boolean }) => void;
   enterLocalOnlyMode: () => void;
   exitLocalOnlyMode: () => void;
   registerEditorFlusher: (flusher: EditorFlusher | null) => void;
@@ -675,16 +703,40 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
 
     try {
-      const [health, user] = await Promise.all([
+      const [initialHealth, user] = await Promise.all([
         api.health(currentApiBase).catch(() => null),
         api.me({ apiBaseOverride: currentApiBase, tokenOverride: token }),
       ]);
       if (get().sessionGeneration !== myGen) return;
 
-      const instanceId = health?.instanceId || 'legacy-server';
-      const capabilities = Array.isArray(health?.capabilities) ? health!.capabilities! : [];
+      const health = initialHealth ?? (await api.health(currentApiBase).catch(() => null));
+      if (get().sessionGeneration !== myGen) return;
+
+      let instanceId = 'legacy-server';
+      let capabilities: string[] = [];
+      if (health) {
+        instanceId = health.instanceId || 'legacy-server';
+        capabilities = Array.isArray(health.capabilities) ? health.capabilities : [];
+      } else {
+        const lastWk = getLastVerifiedWorkspaceKey();
+        const lastMeta = lastWk ? await loadWorkspaceMeta(lastWk).catch(() => null) : null;
+        if (get().sessionGeneration !== myGen) return;
+        if (lastMeta && lastMeta.apiBase === (currentApiBase || location.origin) && lastMeta.user.id === user.id) {
+          instanceId = lastMeta.instanceId || 'legacy-server';
+          capabilities = Array.isArray(lastMeta.capabilities) ? lastMeta.capabilities : [];
+        }
+      }
+
       const wk = buildWorkspaceKey(currentApiBase, instanceId, user.id);
       setLastVerifiedWorkspaceKey(wk);
+
+      await upgradeLegacyTokenIfNeeded(
+        currentApiBase,
+        token,
+        capabilities,
+        () => get().sessionGeneration === myGen
+      );
+      if (get().sessionGeneration !== myGen) return;
 
       await resetSendingOpsOnStartup(wk).catch(() => {});
       const ops = await listDurableOperations(wk).catch(() => []);
@@ -794,8 +846,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
   },
 
-  logout: () => {
+  logout: (opts) => {
+    const prevToken = getToken();
+    const prevApiBase = getApiBase();
     cancelActiveRequests();
+    if (opts?.revokeRemote !== false && prevToken) {
+      void api.logout({ apiBaseOverride: prevApiBase, tokenOverride: prevToken }).catch(() => {});
+    }
     // 显式退出必须清掉旧令牌，从 UI 隐藏当前账号缓存，但保留 IndexedDB 中按 workspaceKey 隔离的草稿供原账号重登
     setToken(null);
     saveLocalOnlyMode(false);
@@ -1162,9 +1219,9 @@ export const useAppStore = create<AppState>((set, get) => ({
                 ...sendingOp,
                 status: 'pending',
                 nextRetryAt: 0,
-                lastError: '登录凭证已过期，重新登录后继续同步',
+                lastError: '登录凭证已失效，重新登录后继续同步',
               });
-              set({ authExpired: true, syncError: '登录已过期，请重新登录' });
+              set({ authExpired: true, syncError: '登录凭证已失效，请重新登录' });
               break;
             }
 
@@ -1351,27 +1408,52 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   tryReconnect: async (silent = true) => {
-    if (reconnectInFlight || !getToken() || get().authExpired) return false;
+    const token = getToken();
+    if (reconnectInFlight || !token || get().authExpired) return false;
     reconnectInFlight = true;
     const myGen = get().sessionGeneration;
     try {
       const apiBase = getApiBase();
-      const [health, user] = await Promise.all([
+      const [initialHealth, user] = await Promise.all([
         api.health(apiBase).catch(() => null),
-        api.me({ apiBaseOverride: apiBase, tokenOverride: getToken() }),
+        api.me({ apiBaseOverride: apiBase, tokenOverride: token }),
       ]);
       if (get().sessionGeneration !== myGen) return false;
 
-      const instanceId = health?.instanceId || 'legacy-server';
-      const capabilities = Array.isArray(health?.capabilities) ? health!.capabilities! : [];
-      const expectedWk = buildWorkspaceKey(apiBase, instanceId, user.id);
-
-      // 实例 ID 或身份变更时，不自动认领旧作用域队列
-      if (get().workspaceKey && get().workspaceKey !== expectedWk) {
-        get().showTip('检测到服务端实例或账号已变化，请重新登录确认工作区', 'error');
-        get().logout();
+      const health = initialHealth ?? (await api.health(apiBase).catch(() => null));
+      if (get().sessionGeneration !== myGen) return false;
+      if (!health) {
+        set({ isOffline: true });
         return false;
       }
+
+      const instanceId = health.instanceId || 'legacy-server';
+      const capabilities = Array.isArray(health.capabilities) ? health.capabilities : [];
+      const expectedWk = buildWorkspaceKey(apiBase, instanceId, user.id);
+
+      const curWk = get().workspaceKey;
+      const upgradedFromLegacyServer =
+        get().serverInstanceId === 'legacy-server' &&
+        instanceId !== 'legacy-server' &&
+        get().user?.id === user.id;
+
+      // 实例 ID 或身份变更时，不自动认领旧作用域队列
+      if (curWk && curWk !== expectedWk && !upgradedFromLegacyServer) {
+        get().showTip('检测到服务端实例或账号已变化，请重新登录确认工作区', 'error');
+        get().logout({ revokeRemote: false });
+        return false;
+      }
+      if (upgradedFromLegacyServer) {
+        setLastVerifiedWorkspaceKey(expectedWk);
+      }
+
+      await upgradeLegacyTokenIfNeeded(
+        apiBase,
+        token,
+        capabilities,
+        () => get().sessionGeneration === myGen
+      );
+      if (get().sessionGeneration !== myGen) return false;
 
       const wasOffline = get().isOffline;
       const needsUpgrade = !capabilities.includes('durableSyncV1');
@@ -1400,8 +1482,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       const status = (err as ApiError)?.status;
       if (status === 401) {
-        set({ authExpired: true, syncError: '登录已过期，请重新登录' });
-        get().showTip('登录状态已过期，本地修改已保留，请重新登录后同步', 'error');
+        set({ authExpired: true, syncError: '登录凭证已失效，请重新登录' });
+        get().showTip('登录凭证已失效，本地修改已保留，请重新登录后同步', 'error');
         return false;
       }
       set({ isOffline: true });
@@ -1421,7 +1503,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         return;
       }
       if (get().authExpired) {
-        get().showTip('登录已过期，请先重新登录以同步本地修改', 'error');
+        get().showTip('登录凭证已失效，请先重新登录以同步本地修改', 'error');
         return;
       }
       if (get().needsServerUpgrade) {
