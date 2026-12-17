@@ -88,7 +88,15 @@ export function resolveLocalLinkPath(rawHref: string, baseLocalPath?: string | n
     return isAbs ? `/${segments.join('/')}` : segments.join(sep);
   }
 
-  // 2. Windows 绝对路径（D:\... 或 D:/...）
+  // 2. Windows UNC / SMB 绝对路径（\\server\share\...）
+  const uncAbs = targetPart.match(/^\\\\([^\\/]+)[\\/]([^\\/]+)(?:[\\/](.*))?$/);
+  if (uncAbs) {
+    const uncRoot = `\\\\${uncAbs[1]}\\${uncAbs[2]}`;
+    const segments = normalizePathSegments((uncAbs[3] ?? '').split(/[\\/]+/), false, uncRoot);
+    return segments.length > 0 ? `${uncRoot}\\${segments.join('\\')}` : uncRoot;
+  }
+
+  // 3. Windows 盘符绝对路径（D:\... 或 D:/...）
   const winAbs = targetPart.match(/^([a-zA-Z]:)[\\/](.*)$/);
   if (winAbs) {
     const drive = winAbs[1];
@@ -96,18 +104,27 @@ export function resolveLocalLinkPath(rawHref: string, baseLocalPath?: string | n
     return `${drive}${sep}${segments.join(sep)}`;
   }
 
-  // 3. POSIX 绝对路径（/Users/...）
+  // 4. POSIX 绝对路径（/Users/...）
   if (targetPart.startsWith('/')) {
     const segments = normalizePathSegments(targetPart.split(/[\\/]+/), true, '');
     return `/${segments.join('/')}`;
   }
 
-  // 4. 相对路径：基于当前文档的本地目录解析
+  // 5. 相对路径：基于当前文档的本地目录解析
   if (!baseLocalPath) return null;
   const normalizedBase = baseLocalPath.trim();
   const lastSlashIdx = Math.max(normalizedBase.lastIndexOf('/'), normalizedBase.lastIndexOf('\\'));
   if (lastSlashIdx < 0) return null;
   const baseDir = normalizedBase.slice(0, lastSlashIdx);
+
+  const baseUncMatch = baseDir.match(/^\\\\([^\\/]+)[\\/]([^\\/]+)(?:[\\/](.*))?$/);
+  if (baseUncMatch) {
+    const uncRoot = `\\\\${baseUncMatch[1]}\\${baseUncMatch[2]}`;
+    const baseParts = (baseUncMatch[3] ?? '').split(/[\\/]+/).filter(Boolean);
+    const relParts = targetPart.split(/[\\/]+/);
+    const merged = normalizePathSegments([...baseParts, ...relParts], false, uncRoot);
+    return merged.length > 0 ? `${uncRoot}\\${merged.join('\\')}` : uncRoot;
+  }
 
   const baseDriveMatch = baseDir.match(/^([a-zA-Z]:)(?:[\\/](.*))?$/);
   if (baseDriveMatch) {

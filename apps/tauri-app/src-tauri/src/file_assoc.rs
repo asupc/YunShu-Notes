@@ -416,12 +416,18 @@ pub fn read_local_open_file(path: String) -> Result<LocalOpenFilePayload, String
 }
 
 
-/// 规范化本地路径（去除 Windows \\?\ 前缀）
+/// 规范化本地路径（去除 Windows \\?\ 前缀，并将 \\?\UNC\ 还原为标准 \\server\share）
 pub fn normalize_local_path(p: &Path) -> String {
     let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let mut text = resolved.to_string_lossy().to_string();
+    let text = resolved.to_string_lossy().to_string();
+    if let Some(unc_rest) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\?\unc\"))
+    {
+        return format!(r"\\{unc_rest}");
+    }
     if let Some(stripped) = text.strip_prefix(r"\\?\") {
-        text = stripped.to_string();
+        return stripped.to_string();
     }
     text
 }
@@ -550,12 +556,16 @@ pub fn write_local_markdown_file(path: String, content: String) -> Result<LocalM
         .unwrap_or("note.md");
     let tmp_path = file_path.with_file_name(format!(".{file_name}.yunshu-tmp"));
 
-    std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入本地临时文件失败：{e}"))?;
-    if let Err(rename_err) = std::fs::rename(&tmp_path, &file_path) {
-        // Windows 目标文件已存在时 rename 可能失败，回退为直接覆写后删临时文件
-        std::fs::write(&file_path, bytes)
-            .map_err(|e| format!("覆盖写入本地文件失败：{e}（rename: {rename_err}）"))?;
-        let _ = std::fs::remove_file(&tmp_path);
+    if std::fs::write(&tmp_path, bytes).is_ok() {
+        if let Err(rename_err) = std::fs::rename(&tmp_path, &file_path) {
+            // Windows / SMB 目标文件已存在时 rename 可能失败，回退为直接覆写后删临时文件
+            std::fs::write(&file_path, bytes)
+                .map_err(|e| format!("覆盖写入本地文件失败：{e}（rename: {rename_err}）"))?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        // 部分 SMB 共享禁止创建临时点文件，回退为直接写入目标文件
+        std::fs::write(&file_path, bytes).map_err(|e| format!("写入本地文件失败：{e}"))?;
     }
 
     Ok(LocalMarkdownWriteResult {
@@ -1546,11 +1556,14 @@ pub fn write_local_workspace_text_file(path: String, content: String) -> Result<
         .and_then(|n| n.to_str())
         .unwrap_or("file.txt");
     let tmp_path = file_path.with_file_name(format!(".{file_name}.yunshu-tmp"));
-    std::fs::write(&tmp_path, bytes).map_err(|e| format!("写入本地临时文件失败：{e}"))?;
-    if let Err(rename_err) = std::fs::rename(&tmp_path, &file_path) {
-        std::fs::write(&file_path, bytes)
-            .map_err(|e| format!("覆盖写入本地文件失败：{e}（rename: {rename_err}）"))?;
-        let _ = std::fs::remove_file(&tmp_path);
+    if std::fs::write(&tmp_path, bytes).is_ok() {
+        if let Err(rename_err) = std::fs::rename(&tmp_path, &file_path) {
+            std::fs::write(&file_path, bytes)
+                .map_err(|e| format!("覆盖写入本地文件失败：{e}（rename: {rename_err}）"))?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    } else {
+        std::fs::write(&file_path, bytes).map_err(|e| format!("写入本地文件失败：{e}"))?;
     }
     Ok(LocalMarkdownWriteResult {
         ok: true,
