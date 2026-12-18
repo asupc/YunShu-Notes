@@ -314,7 +314,7 @@ export const CanvasBlockEditor: React.FC<CanvasBlockEditorProps> = ({
         top: `${block.y}px`,
         width: `${block.width}px`,
         minHeight: block.minHeight > 0 ? `${block.minHeight}px` : undefined,
-        zIndex: dragging || resizing ? 40 : block.zIndex,
+        zIndex: dragging || resizing ? 9999 : block.zIndex,
       }}
       className={`group/box absolute flex flex-col rounded-lg border transition-colors ${
         dragging || resizing

@@ -66,6 +66,9 @@ export const SyncCenterDrawer: React.FC = () => {
   const setOpen = useAppStore((s) => s.setSyncDrawerOpen);
   const workspaceKey = useAppStore((s) => s.workspaceKey);
   const durableOps = useAppStore((s) => s.durableOps);
+  const localMdConflicts = useAppStore((s) => s.localMdConflicts);
+  const nodes = useAppStore((s) => s.nodes);
+  const setLocalNavActive = useAppStore((s) => s.setLocalNavActive);
   const isOffline = useAppStore((s) => s.isOffline);
   const authExpired = useAppStore((s) => s.authExpired);
   const needsServerUpgrade = useAppStore((s) => s.needsServerUpgrade);
@@ -89,6 +92,9 @@ export const SyncCenterDrawer: React.FC = () => {
   const [clearLegacyConfirm, setClearLegacyConfirm] = useState(false);
 
   if (!open) return null;
+
+  const localMdConflictList = Object.values(localMdConflicts);
+  const totalPendingCount = durableOps.length + localMdConflictList.length;
 
   const handleSaveConflictCopy = async (op: DurableOperation) => {
     if (!workspaceKey) return;
@@ -180,14 +186,14 @@ export const SyncCenterDrawer: React.FC = () => {
           <div className="flex items-center gap-2 min-w-0">
             {isOffline ? (
               <CloudOff className="w-4 h-4 text-amber-500 shrink-0" />
-            ) : durableOps.some((o) => o.status === 'conflict' || o.status === 'failed') ? (
+            ) : durableOps.some((o) => o.status === 'conflict' || o.status === 'failed') || localMdConflictList.length > 0 ? (
               <AlertTriangle className="w-4 h-4 text-red-500 shrink-0" />
             ) : (
               <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
             )}
             <h3 className="text-sm font-bold text-slate-900 dark:text-slate-100">同步中心</h3>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-neutral-900 text-slate-500 dark:text-slate-400">
-              {durableOps.length} 项待处理
+              {totalPendingCount} 项待处理
             </span>
           </div>
 
@@ -249,7 +255,57 @@ export const SyncCenterDrawer: React.FC = () => {
 
         {/* 待同步 / 失败 / 冲突列表 */}
         <div className="flex-1 overflow-y-auto p-3 space-y-2.5 bg-slate-50/40 dark:bg-black">
-          {durableOps.length === 0 ? (
+          {localMdConflictList.length > 0 &&
+            localMdConflictList.map((conflict) => {
+              const matchedNode = nodes.find((n) => n.id === conflict.nodeId);
+              const docTitle = matchedNode?.title || '未命名文档';
+              const isMissing = conflict.kind === 'local_missing';
+              return (
+                <div
+                  key={`local-md-${conflict.nodeId}`}
+                  className="p-3 rounded-lg border border-red-200 dark:border-red-900/70 bg-white dark:bg-neutral-950 space-y-2"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                          {docTitle}
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-neutral-900 text-slate-500">
+                          本地 Markdown
+                        </span>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded font-medium bg-red-100 text-red-700 dark:bg-red-950/80 dark:text-red-300">
+                          {isMissing ? '本地文件已移动/删除' : '双向修改冲突'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-1 break-all font-mono">
+                        {conflict.localPath}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                    {isMissing
+                      ? '原本地关联文件已不存在，请打开文档后选择重新关联本地文件或解除关联。'
+                      : '本地文件与云端版本均已修改，请打开文档选择保留云端、采用本地或对比合并。'}
+                  </div>
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLocalNavActive(false);
+                        selectNode(conflict.nodeId);
+                        setOpen(false);
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-red-600 hover:bg-red-700 text-white"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      打开文档处理
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          {totalPendingCount === 0 ? (
             <div className="py-16 text-center text-xs text-slate-400 leading-relaxed">
               <CheckCircle2 className="w-9 h-9 mx-auto mb-2.5 text-emerald-500/70" />
               所有本地修改均已收到服务端确认

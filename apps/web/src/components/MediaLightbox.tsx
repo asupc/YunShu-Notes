@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Image as ImageIcon, Minimize2, Network, X, ZoomIn, ZoomOut } from 'lucide-react';
 
 interface MediaLightboxProps {
@@ -142,7 +143,7 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
     window.addEventListener('pointercancel', onUp);
   };
 
-  return (
+  const content = (
     <div
       contentEditable={false}
       className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-sm flex flex-col select-none safe-area-shell"
@@ -237,4 +238,6 @@ export const MediaLightbox: React.FC<MediaLightboxProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 };

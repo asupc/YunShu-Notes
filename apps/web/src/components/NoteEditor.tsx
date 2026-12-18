@@ -1746,7 +1746,7 @@ export const NoteEditor: React.FC<Props> = ({ node }) => {
             minWidth: `${stageSize.minWidth}px`,
             minHeight: `${stageSize.minHeight}px`,
           }}
-          className="relative w-full h-full mx-4 sm:mx-6 lg:mx-8 my-4"
+          className="relative isolate z-0 w-full h-full mx-4 sm:mx-6 lg:mx-8 my-4"
         >
           {loadedNodeId === node.id &&
             blocks.map((block) => (

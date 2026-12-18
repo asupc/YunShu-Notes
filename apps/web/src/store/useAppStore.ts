@@ -377,10 +377,20 @@ interface AppState {
   lastWriteConfirmedAt: string | null;
   syncError: string | null;
   legacySnapshot: LegacyOfflineSnapshot;
-  statusTip: { id: number; text: string; tone: 'info' | 'error' } | null;
+  statusTip: {
+    id: number;
+    text: string;
+    tone: 'info' | 'error';
+    action?: { label: string; onClick: () => void };
+  } | null;
 
   initAuth: () => Promise<void>;
-  showTip: (text: string, tone?: 'info' | 'error') => void;
+  showTip: (
+    text: string,
+    tone?: 'info' | 'error',
+    opts?: { action?: { label: string; onClick: () => void }; durationMs?: number }
+  ) => void;
+  dismissTip: () => void;
   setUser: (user: UserProfile | null, token?: string | null) => void;
   logout: (opts?: { revokeRemote?: boolean }) => void;
   enterLocalOnlyMode: () => void;
@@ -538,13 +548,17 @@ export const useAppStore = create<AppState>((set, get) => ({
   legacySnapshot: inspectLegacyLocalStorageOfflineData(),
   statusTip: null,
 
-  showTip: (text, tone = 'info') => {
+  showTip: (text, tone = 'info', opts) => {
     const id = Date.now() + Math.random();
-    set({ statusTip: { id, text, tone } });
+    const action = opts?.action;
+    const durationMs = opts?.durationMs ?? (action ? 8000 : 3400);
+    set({ statusTip: { id, text, tone, action } });
     window.setTimeout(() => {
       set((s) => (s.statusTip?.id === id ? { statusTip: null } : s));
-    }, 3400);
+    }, durationMs);
   },
+
+  dismissTip: () => set({ statusTip: null }),
 
   registerEditorFlusher: (flusher) => {
     activeEditorFlusher = flusher;
@@ -999,7 +1013,28 @@ export const useAppStore = create<AppState>((set, get) => ({
                 for (const c of conflicts) next[c.nodeId] = c;
                 return { localMdConflicts: next };
               });
-              get().showTip(`检测到 ${conflicts.length} 个本地 Markdown 文件存在同步冲突，请打开文档处理`, 'error');
+              if (conflicts.length === 1) {
+                const first = conflicts[0];
+                const docTitle = byId.get(first.nodeId)?.title || '未命名文档';
+                get().showTip(`检测到本地 Markdown「${docTitle}」存在同步冲突`, 'error', {
+                  durationMs: 9000,
+                  action: {
+                    label: '去处理',
+                    onClick: () => {
+                      get().setLocalNavActive(false);
+                      get().selectNode(first.nodeId);
+                    },
+                  },
+                });
+              } else {
+                get().showTip(`检测到 ${conflicts.length} 个本地 Markdown 文件存在同步冲突`, 'error', {
+                  durationMs: 9000,
+                  action: {
+                    label: '查看冲突',
+                    onClick: () => get().setSyncDrawerOpen(true),
+                  },
+                });
+              }
             } else if (wroteLocalCount > 0) {
               get().showTip(`已将云端最新修改同步写回本机 ${wroteLocalCount} 个 Markdown 文件`);
             }

@@ -103,10 +103,12 @@ export const App: React.FC = () => {
   const authExpired = useAppStore((s) => s.authExpired);
   const needsServerUpgrade = useAppStore((s) => s.needsServerUpgrade);
   const durableOps = useAppStore((s) => s.durableOps);
+  const localMdConflicts = useAppStore((s) => s.localMdConflicts);
   const pendingCount = useAppStore((s) => s.pendingCount);
   const lastWriteConfirmedAt = useAppStore((s) => s.lastWriteConfirmedAt);
   const lastSyncedAt = useAppStore((s) => s.lastSyncedAt);
   const statusTip = useAppStore((s) => s.statusTip);
+  const dismissTip = useAppStore((s) => s.dismissTip);
   const homeVisible = useAppStore((s) => s.homeVisible);
 
   const initAuth = useAppStore((s) => s.initAuth);
@@ -204,9 +206,18 @@ export const App: React.FC = () => {
           if (!(silentRepeatConflict && isSameConflict)) {
             const msg =
               res.conflict.kind === 'local_missing'
-                ? `本地关联文件「${res.title}」已移动或删除，请打开文档重新关联或解除绑定`
-                : `本地文件「${res.title}」在外部被修改且与云端存在冲突，请打开文档处理`;
-            useAppStore.getState().showTip(msg, 'error');
+                ? `本地关联文件「${res.title}」已移动或删除`
+                : `本地文件「${res.title}」在外部被修改且与云端存在冲突`;
+            useAppStore.getState().showTip(msg, 'error', {
+              durationMs: 9000,
+              action: {
+                label: '去处理',
+                onClick: () => {
+                  useAppStore.getState().setLocalNavActive(false);
+                  useAppStore.getState().selectNode(nodeId);
+                },
+              },
+            });
           }
         }
       } catch {
@@ -679,7 +690,10 @@ export const App: React.FC = () => {
           ) : (
             <>
           {(() => {
-            const hasConflict = durableOps.some((o) => o.status === 'conflict');
+            const durableConflictCount = durableOps.filter((o) => o.status === 'conflict').length;
+            const localMdConflictCount = Object.keys(localMdConflicts).length;
+            const totalConflictCount = durableConflictCount + localMdConflictCount;
+            const hasConflict = totalConflictCount > 0;
             const hasFailed = durableOps.some((o) => o.status === 'failed' || o.status === 'blocked');
             let label = `已同步 ${formatSyncTime(lastWriteConfirmedAt || lastSyncedAt)}`;
             let cls = 'text-slate-500 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-neutral-900';
@@ -690,7 +704,7 @@ export const App: React.FC = () => {
               label = '● 需升级服务端';
               cls = 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800';
             } else if (hasConflict) {
-              label = `● 存在冲突（${pendingCount}）`;
+              label = `● 存在冲突（${totalConflictCount}）`;
               cls = 'bg-red-50 dark:bg-red-950/60 text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800';
             } else if (hasFailed) {
               label = `● 同步失败（${pendingCount}）`;
@@ -1176,13 +1190,43 @@ export const App: React.FC = () => {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-50 max-w-[90vw] px-4 py-2 rounded-lg text-xs font-medium shadow-xl border backdrop-blur-sm pointer-events-none ${
+          className={`fixed bottom-4 left-1/2 -translate-x-1/2 z-50 max-w-[92vw] px-4 py-2 rounded-lg text-xs font-medium shadow-xl border backdrop-blur-sm flex items-center gap-2.5 ${
+            statusTip.action ? 'pointer-events-auto' : 'pointer-events-none'
+          } ${
             statusTip.tone === 'error'
               ? 'bg-red-50/95 dark:bg-red-950/95 text-red-700 dark:text-red-200 border-red-200 dark:border-red-800'
               : 'bg-slate-900/92 dark:bg-neutral-900/95 text-white dark:text-slate-100 border-slate-700/80 dark:border-neutral-700'
           }`}
         >
-          {statusTip.text}
+          <span>{statusTip.text}</span>
+          {statusTip.action && (
+            <button
+              type="button"
+              onClick={() => {
+                const fn = statusTip.action?.onClick;
+                dismissTip();
+                fn?.();
+              }}
+              className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                statusTip.tone === 'error'
+                  ? 'bg-red-600 hover:bg-red-700 text-white'
+                  : 'bg-blue-600 hover:bg-blue-700 text-white'
+              }`}
+            >
+              {statusTip.action.label}
+            </button>
+          )}
+          {statusTip.action && (
+            <button
+              type="button"
+              onClick={() => dismissTip()}
+              className="shrink-0 p-0.5 rounded opacity-70 hover:opacity-100"
+              title="关闭提示"
+              aria-label="关闭提示"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       )}
     </div>
